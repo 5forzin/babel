@@ -1,0 +1,12 @@
+node_modules/
+dist/
+dist-electron/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.env
+.env.local
+.DS_Store
+Thumbs.db
+coverage/
+*.log

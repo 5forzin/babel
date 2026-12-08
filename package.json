@@ -1,0 +1,30 @@
+{
+  "name": "babel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "packageManager": "pnpm@10.34.9",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @babel-harness/daemon --filter @babel-harness/desktop run dev",
+    "dev:daemon": "pnpm --filter @babel-harness/daemon run dev",
+    "dev:desktop": "pnpm --filter @babel-harness/desktop run dev",
+    "dev:electron": "pnpm --filter @babel-harness/desktop run dev:electron",
+    "build": "pnpm -r --workspace-concurrency=1 run build",
+    "typecheck": "pnpm -r run typecheck",
+    "test": "pnpm -r run test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "electron",
+      "esbuild"
+    ]
+  }
+}
