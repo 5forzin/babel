@@ -1,0 +1,29 @@
+import { contextBridge, ipcRenderer } from "electron";
+
+contextBridge.exposeInMainWorld("babelDesktop", {
+  isElectron: true,
+  platform: process.platform,
+  serverUrl: `http://127.0.0.1:${process.env.PORT || "8780"}`,
+  apiToken: process.env.BABEL_TOKEN || "",
+  pickFolder: (): Promise<string | null> => ipcRenderer.invoke("workspace:pick-folder"),
+  getAppInfo: (): Promise<{
+    platform: string;
+    appVersion: string;
+    serverUrl: string;
+    isElectron: boolean;
+  }> => ipcRenderer.invoke("app:info"),
+  browserSetVisible: (
+    visible: boolean,
+    bounds?: { x: number; y: number; width: number; height: number }
+  ): Promise<boolean> => ipcRenderer.invoke("browser:set-visible", visible, bounds),
+  browserUpdateBounds: (bounds: { x: number; y: number; width: number; height: number }): Promise<boolean> =>
+    ipcRenderer.invoke("browser:update-bounds", bounds),
+  browserAction: (req: Record<string, unknown>): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke("browser:action", req),
+  browserToggleDevTools: (): Promise<boolean> => ipcRenderer.invoke("browser:devtools"),
+  onBrowserState: (cb: (state: { url: string; title: string; loading: boolean }) => void) => {
+    const handler = (_ev: unknown, state: { url: string; title: string; loading: boolean }) => cb(state);
+    ipcRenderer.on("browser:state", handler);
+    return () => ipcRenderer.removeListener("browser:state", handler);
+  }
+});

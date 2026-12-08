@@ -1,0 +1,306 @@
+import type {
+  AutomationRun,
+  AutomationSpec,
+  BootstrapManifest,
+  CatalogModel,
+  EffortLevel,
+  HandoffPacket,
+  KnowledgeSearchResult,
+  LibraryItem,
+  ModuleSummary,
+  NormalizedAgentEvent,
+  PermissionMode,
+  PlaybookRule,
+  ProviderConfig,
+  ProviderUpsertInput,
+  RemoteNodeRecord,
+  RuntimeId,
+  ToolLearningNote,
+  WorkspaceGitInfo
+} from "@babel-harness/contracts";
+
+export interface UserProfile {
+  name: string;
+  workspaceName: string;
+  defaultWorkspaceDir: string;
+  defaultModelId: string;
+  permissionMode: PermissionMode;
+  theme: "dark" | "light";
+  onboarded: boolean;
+}
+
+export interface StoredToolCall {
+  callId: string;
+  name: string;
+  inputSummary: string;
+  ok?: boolean;
+  durationMs?: number;
+  outputSummary?: string;
+}
+
+export interface SessionRecord {
+  id: string;
+  title: string;
+  workspaceDir: string;
+  nodeId: string;
+  modelId: string;
+  runtime: RuntimeId;
+  runtimeSessionId: string | null;
+  effort: EffortLevel;
+  permissionMode: PermissionMode;
+  gitRepo: string | null;
+  gitBranch: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MessageRecord {
+  id: string;
+  sessionId: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  thinking: string;
+  modelId: string | null;
+  runtime: RuntimeId | null;
+  toolCalls: StoredToolCall[];
+  usage: {
+    inputTokens?: number;
+    outputTokens?: number;
+    durationMs?: number;
+    costUsd?: number;
+    stopReason?: string;
+  } | null;
+  handoff: HandoffPacket | null;
+  createdAt: string;
+}
+
+export function getApiBase(): string {
+  if (window.babelDesktop?.serverUrl) return window.babelDesktop.serverUrl;
+  return "";
+}
+
+export function getWsBase(): string {
+  if (window.babelDesktop?.serverUrl) {
+    return window.babelDesktop.serverUrl.replace(/^http/, "ws");
+  }
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}`;
+}
+
+export function getAuthHeaders(): Record<string, string> {
+  const token = window.babelDesktop?.apiToken;
+  return token ? { authorization: `Bearer ${token}` } : {};
+}
+
+async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${getApiBase()}${path}`, {
+    ...init,
+    headers: {
+      "content-type": "application/json",
+      ...getAuthHeaders(),
+      ...(init?.headers ?? {})
+    }
+  });
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+export const babelApi = {
+  bootstrap: () =>
+    apiJson<{ manifest: BootstrapManifest; profile: UserProfile; browserState: { connected: boolean; url: string; title: string } }>("/api/bootstrap"),
+  updateProfile: (patch: Partial<UserProfile>) =>
+    apiJson<{ profile: UserProfile }>("/api/profile", { method: "PATCH", body: JSON.stringify(patch) }),
+
+  upsertProvider: (input: ProviderUpsertInput) =>
+    apiJson<{ provider: ProviderConfig; manifest: BootstrapManifest }>("/api/providers", {
+      method: "POST",
+      body: JSON.stringify(input)
+    }),
+  deleteProvider: (id: string) =>
+    apiJson<{ ok: boolean; manifest: BootstrapManifest }>(`/api/providers/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  testProvider: (id: string) =>
+    apiJson<{ ok: boolean; detail: string; modelCount?: number }>(`/api/providers/${encodeURIComponent(id)}/test`, {
+      method: "POST"
+    }),
+
+  listModules: () =>
+    apiJson<{
+      modules: ModuleSummary[];
+      userModulesDir: string;
+      knowledgeSources: Array<{ id: string; moduleId: string; name: string; description: string; domain: string }>;
+      sinks: Array<{ id: string; moduleId: string; name: string; description: string }>;
+    }>("/api/modules"),
+  reloadModules: () => apiJson<{ modules: ModuleSummary[] }>("/api/modules/reload", { method: "POST" }),
+  updateModule: (id: string, patch: { enabled?: boolean; settings?: Record<string, string | boolean | number> }) =>
+    apiJson<{ module: ModuleSummary; modules: ModuleSummary[] }>(`/api/modules/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch)
+    }),
+
+  listLibrary: (q = "", packId?: string) => {
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (packId) params.set("packId", packId);
+    const qs = params.toString();
+    return apiJson<{ items: LibraryItem[] }>(`/api/library${qs ? `?${qs}` : ""}`);
+  },
+  saveLibraryItem: (input: Partial<LibraryItem> & { title: string; code: string }) =>
+    apiJson<{ item: LibraryItem }>("/api/library", { method: "POST", body: JSON.stringify(input) }),
+  updateLibraryItem: (id: string, patch: Partial<LibraryItem>) =>
+    apiJson<{ item: LibraryItem }>(`/api/library/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  deleteLibraryItem: (id: string) =>
+    apiJson<{ ok: boolean }>(`/api/library/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  importLibraryFolder: (folderPath: string, packId?: string, tags?: string[]) =>
+    apiJson<{ importedCount: number; items: LibraryItem[] }>("/api/library/import-folder", {
+      method: "POST",
+      body: JSON.stringify({ folderPath, packId, tags })
+    }),
+
+  listPlaybooks: () => apiJson<{ playbooks: PlaybookRule[]; toolNotes: ToolLearningNote[] }>("/api/playbooks"),
+  savePlaybook: (input: { title: string; rule: string; scope?: "global" | "workspace" | "domain"; scopeTarget?: string | null; domain?: string | null }) =>
+    apiJson<{ playbook: PlaybookRule }>("/api/playbooks", { method: "POST", body: JSON.stringify(input) }),
+  updatePlaybook: (id: string, patch: Partial<PlaybookRule>) =>
+    apiJson<{ playbook: PlaybookRule }>(`/api/playbooks/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  deletePlaybook: (id: string) =>
+    apiJson<{ ok: boolean }>(`/api/playbooks/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  saveToolNote: (input: { toolName: string; note: string; exampleInput?: string }) =>
+    apiJson<{ toolNote: ToolLearningNote }>("/api/tool-notes", { method: "POST", body: JSON.stringify(input) }),
+  deleteToolNote: (id: string) =>
+    apiJson<{ ok: boolean }>(`/api/tool-notes/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  research: (query: string, sources?: string[]) =>
+    apiJson<{ results: KnowledgeSearchResult[] }>("/api/research", {
+      method: "POST",
+      body: JSON.stringify({ query, sources })
+    }),
+
+  listNodes: () => apiJson<{ nodes: RemoteNodeRecord[] }>("/api/nodes"),
+  registerNode: (input: {
+    name: string;
+    endpoint: string;
+    transport?: "ws" | "wss" | "ssh-tunnel" | "tailscale";
+    sshTarget?: string;
+    authToken: string;
+    defaultWorkspace?: string;
+  }) => apiJson<{ node: RemoteNodeRecord; nodes: RemoteNodeRecord[] }>("/api/nodes", { method: "POST", body: JSON.stringify(input) }),
+  connectNode: (id: string) =>
+    apiJson<{ node: RemoteNodeRecord; nodes: RemoteNodeRecord[] }>(`/api/nodes/${encodeURIComponent(id)}/connect`, {
+      method: "POST"
+    }),
+  spawnNodeCommand: (id: string, command: string, workspaceDir?: string) =>
+    apiJson<{ ok: boolean; output: string; exitCode?: number }>(`/api/nodes/${encodeURIComponent(id)}/spawn`, {
+      method: "POST",
+      body: JSON.stringify({ command, workspaceDir })
+    }),
+  deleteNode: (id: string) =>
+    apiJson<{ ok: boolean; nodes: RemoteNodeRecord[] }>(`/api/nodes/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  listAutomations: () => apiJson<{ automations: AutomationSpec[]; runs: AutomationRun[] }>("/api/automations"),
+  saveAutomation: (input: Partial<AutomationSpec> & { name: string; prompt: string; modelId: string }) =>
+    apiJson<{ automation: AutomationSpec; automations: AutomationSpec[] }>("/api/automations", {
+      method: "POST",
+      body: JSON.stringify(input)
+    }),
+  updateAutomation: (id: string, patch: Partial<AutomationSpec>) =>
+    apiJson<{ automation: AutomationSpec; automations: AutomationSpec[] }>(`/api/automations/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch)
+    }),
+  runAutomation: (id: string) =>
+    apiJson<{ run: AutomationRun; automations: AutomationSpec[]; runs: AutomationRun[] }>(
+      `/api/automations/${encodeURIComponent(id)}/run`,
+      { method: "POST" }
+    ),
+  deleteAutomation: (id: string) =>
+    apiJson<{ ok: boolean; automations: AutomationSpec[] }>(`/api/automations/${encodeURIComponent(id)}`, {
+      method: "DELETE"
+    }),
+
+  listSessions: () => apiJson<{ sessions: SessionRecord[] }>("/api/sessions"),
+  createSession: (input: { workspaceDir: string; modelId: string; nodeId?: string; effort?: EffortLevel; permissionMode?: PermissionMode }) =>
+    apiJson<{ session: SessionRecord }>("/api/sessions", { method: "POST", body: JSON.stringify(input) }),
+  getSessionMessages: (id: string) =>
+    apiJson<{ session: SessionRecord | null; messages: MessageRecord[] }>(`/api/sessions/${encodeURIComponent(id)}/messages`),
+  updateSession: (id: string, patch: Partial<SessionRecord>) =>
+    apiJson<{ session: SessionRecord }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  deleteSession: (id: string) => apiJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  abortSession: (id: string) => apiJson<{ aborted: boolean }>(`/api/sessions/${encodeURIComponent(id)}/abort`, { method: "POST" }),
+  handoffSession: (id: string, targetModelId: string) =>
+    apiJson<{ session: SessionRecord; packet: HandoffPacket }>(`/api/sessions/${encodeURIComponent(id)}/handoff`, {
+      method: "POST",
+      body: JSON.stringify({ targetModelId })
+    }),
+
+  getWorkspace: (dir: string) => apiJson<{ git: WorkspaceGitInfo }>(`/api/workspace?dir=${encodeURIComponent(dir)}`),
+  getDiff: (dir: string, file?: string | null) =>
+    apiJson<{ diff: string }>(`/api/diff?dir=${encodeURIComponent(dir)}${file ? `&file=${encodeURIComponent(file)}` : ""}`),
+
+  async streamSse(
+    path: string,
+    body: Record<string, unknown>,
+    onEvent: (ev: NormalizedAgentEvent | { type: "message.saved"; message: MessageRecord }) => void
+  ): Promise<void> {
+    const res = await fetch(`${getApiBase()}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...getAuthHeaders() },
+      body: JSON.stringify(body)
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`Stream request failed (${res.status})`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, idx).replace(/\r$/, "");
+        buffer = buffer.slice(idx + 1);
+        if (line.startsWith("data:")) {
+          const raw = line.slice(5).trim();
+          if (!raw) continue;
+          try {
+            onEvent(JSON.parse(raw) as NormalizedAgentEvent);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+  }
+};
+
+export function formatModelShortName(modelId: string, models?: CatalogModel[]): string {
+  if (!modelId) return "Select model";
+  const found = models?.find((m) => m.id === modelId);
+  if (found) return found.label;
+  const parts = modelId.split("::");
+  return parts[parts.length - 1] || modelId;
+}
+
+export function formatTokens(n?: number | null): string {
+  if (!n) return "";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`;
+  if (n >= 1000) return `${Math.round(n / 1000)}k`;
+  return String(n);
+}
+
+export function formatDuration(ms?: number | null): string {
+  if (!ms) return "";
+  if (ms < 1000) return `${ms}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+export function formatRelativeTime(iso: string): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (diffSec < 60) return "now";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
+  return `${Math.floor(diffSec / 86400)}d`;
+}

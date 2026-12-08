@@ -1,0 +1,9 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "./dist-electron",
+    "rootDir": "./electron",
+    "declaration": false
+  },
+  "include": ["electron/**/*.ts", "electron/**/*.cts"]
+}

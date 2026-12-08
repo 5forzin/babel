@@ -1,0 +1,92 @@
+:root,
+[data-theme="dark"] {
+  --bg-app-canvas:      #0D0E11;
+  --bg-surface-1:       oklch(0.195 0.006 260);
+  --bg-surface-2:       oklch(0.228 0.007 260);
+  --bg-surface-3:       oklch(0.265 0.008 260);
+  --bg-hover:           oklch(1 0 0 / 0.045);
+  --bg-active:          oklch(1 0 0 / 0.08);
+  --scrim:              oklch(0.10 0.01 260 / 0.64);
+
+  --text-ink-primary:   oklch(0.945 0.004 260);
+  --text-ink-secondary: oklch(0.720 0.008 260);
+  --text-ink-muted:     oklch(0.600 0.008 260);
+
+  --cta-primary-bg:       oklch(0.945 0.004 260);
+  --cta-primary-bg-hover: oklch(0.972 0.003 260);
+  --cta-primary-fg:       #0D0E11;
+
+  --accent-primary:     oklch(0.660 0.155 255);
+  --logo-fg:            oklch(0.955 0.004 260);
+  --provider-claude:    #D97757;
+  --provider-openai:    #F3F4F6;
+  --provider-grok:      #F3F4F6;
+  --provider-kimi-k:    #F3F4F6;
+  --provider-kimi-dot:  #1783FF;
+  --provider-deepseek:  #4D6BFE;
+  --star-red:           #EA4335;
+  --star-yellow:        #FBBC05;
+  --star-green:         #34A853;
+  --star-blue:          #4285F4;
+  --effort-low:         oklch(0.49 0.055 255);
+  --effort-medium:      oklch(0.58 0.130 255);
+  --effort-high:        oklch(0.67 0.130 248);
+  --effort-xhigh:       oklch(0.76 0.095 236);
+  --effort-rainbow:     linear-gradient(90deg, oklch(0.64 0.090 262) 0%, oklch(0.68 0.085 205) 22%, oklch(0.70 0.080 148) 46%, oklch(0.72 0.082 82) 68%, oklch(0.68 0.092 22) 86%, oklch(0.65 0.092 315) 100%);
+  --status-success:     oklch(0.720 0.140 150);
+  --status-warning:     oklch(0.780 0.140 75);
+  --status-danger:      oklch(0.660 0.175 25);
+
+  --border-hairline:    oklch(1 0 0 / 0.07);
+  --border-strong:      oklch(1 0 0 / 0.13);
+  --specular-top:       oklch(1 0 0 / 0.09);
+  --specular-focus:     oklch(1 0 0 / 0.16);
+
+  --shadow-sheet:          0 0 0 1px var(--border-hairline);
+  --shadow-capsule:        inset 0 1px 0 0 oklch(1 0 0 / 0.09), 0 0 0 1px oklch(1 0 0 / 0.06);
+  --shadow-composer:       inset 0 1px 0 0 var(--specular-top), 0 0 0 1px var(--border-hairline), 0 12px 32px oklch(0.10 0.01 260 / 0.44);
+  --shadow-composer-focus: inset 0 1px 0 0 var(--specular-focus), 0 0 0 1px oklch(1 0 0 / 0.15), 0 14px 36px oklch(0.10 0.01 260 / 0.52), 0 0 0 4px oklch(0.945 0.004 260 / 0.035);
+  --shadow-overlay:        inset 0 1px 0 0 oklch(1 0 0 / 0.10), 0 0 0 1px oklch(1 0 0 / 0.10), 0 24px 64px oklch(0.10 0.01 260 / 0.62);
+
+  --ease-out-snappy:    cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer:        cubic-bezier(0.32, 0.72, 0, 1);
+  --t-fast:             120ms;
+  --t-base:             180ms;
+  --t-drawer:           220ms;
+
+  --toggle-x:           8px;
+}
+
+[data-theme="light"] {
+  --bg-app-canvas:      #F3F4F6;
+  --bg-surface-1:       #FFFFFF;
+  --bg-surface-2:       #F7F8FA;
+  --bg-surface-3:       #FFFFFF;
+  --bg-hover:           rgba(15, 23, 42, 0.045);
+  --bg-active:          rgba(15, 23, 42, 0.08);
+  --scrim:              rgba(15, 23, 42, 0.35);
+
+  --text-ink-primary:   #0D0E11;
+  --text-ink-secondary: #4B5563;
+  --text-ink-muted:     #6B7280;
+
+  --cta-primary-bg:       #0D0E11;
+  --cta-primary-bg-hover: #1F242D;
+  --cta-primary-fg:       #FFFFFF;
+
+  --logo-fg:            #0D0E11;
+  --provider-openai:    #111215;
+  --provider-grok:      #111215;
+  --provider-kimi-k:    #111215;
+
+  --border-hairline:    rgba(15, 23, 42, 0.08);
+  --border-strong:      rgba(15, 23, 42, 0.15);
+  --specular-top:       rgba(255, 255, 255, 0.9);
+  --specular-focus:     rgba(15, 23, 42, 0.14);
+
+  --shadow-sheet:          0 0 0 1px var(--border-hairline), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --shadow-capsule:        0 0 0 1px var(--border-hairline);
+  --shadow-composer:       0 0 0 1px var(--border-hairline), 0 8px 24px rgba(15, 23, 42, 0.07);
+  --shadow-composer-focus: 0 0 0 1px rgba(15, 23, 42, 0.2), 0 10px 28px rgba(15, 23, 42, 0.1);
+  --shadow-overlay:        0 0 0 1px var(--border-hairline), 0 16px 40px rgba(15, 23, 42, 0.14);
+}
