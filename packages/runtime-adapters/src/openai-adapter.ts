@@ -1,0 +1,330 @@
+import {
+  extractLowerMaxTokensCeiling,
+  resolveMaxOutputTokens,
+  summarizeToolArgs,
+  type AdapterRunInput,
+  type AdapterRunResult,
+  type AgentToolSpec
+} from "./types.js";
+
+type OpenAiChatMessage =
+  | { role: "system"; content: string }
+  | { role: "user"; content: string }
+  | {
+      role: "assistant";
+      content: string | null;
+      tool_calls?: Array<{
+        id: string;
+        type: "function";
+        function: { name: string; arguments: string };
+      }>;
+    }
+  | { role: "tool"; tool_call_id: string; content: string };
+
+interface OpenAiPendingTool {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+  const startedAt = Date.now();
+  let firstTokenAt: number | undefined;
+  let totalText = "";
+  let totalThinking = "";
+  let stopReason = "stop";
+  let inputTokens = 0;
+  let outputTokens = 0;
+
+  const activeTools = input.enableTools === false ? [] : (input.tools ?? []);
+  const toolMap = new Map<string, AgentToolSpec>(activeTools.map((t) => [t.name, t]));
+  const maxRounds = Math.max(1, input.maxToolRounds ?? 8);
+  const modelToSend = input.upstreamModelId || input.modelId;
+
+  input.onEvent({
+    type: "session.init",
+    sessionId: input.sessionId,
+    runtime: input.runtime,
+    model: input.modelId,
+    tools: activeTools.map((t) => t.name)
+  });
+  input.onEvent({
+    type: "status",
+    status: "connecting",
+    detail: `Connecting (${modelToSend})`
+  });
+
+  const messages: OpenAiChatMessage[] = [];
+  if (input.systemContext?.trim()) {
+    messages.push({ role: "system", content: input.systemContext.trim() });
+  }
+  for (const h of input.history ?? []) {
+    if (h.content.trim()) {
+      messages.push({ role: h.role, content: h.content.trim() });
+    }
+  }
+  messages.push({ role: "user", content: input.prompt.trim() });
+
+  const trimmedBase = input.baseUrl.replace(/\/+$/, "");
+  const endpoint = trimmedBase.endsWith("/chat/completions")
+    ? trimmedBase
+    : trimmedBase.endsWith("/v1")
+      ? `${trimmedBase}/chat/completions`
+      : `${trimmedBase}/v1/chat/completions`;
+
+  let maxTokens = resolveMaxOutputTokens(input.effort, input.maxOutputTokens, input.contextTokens);
+
+  for (let round = 0; round < maxRounds; round += 1) {
+    let res: Response | null = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const payload: Record<string, unknown> = {
+        model: modelToSend,
+        stream: true,
+        max_tokens: maxTokens,
+        messages
+      };
+      if (activeTools.length > 0) {
+        payload.tools = activeTools.map((t) => ({
+          type: "function",
+          function: {
+            name: t.name,
+            description: t.description,
+            parameters: t.inputSchema
+          }
+        }));
+      }
+
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        ...(input.customHeaders ?? {})
+      };
+      if (input.apiKey) {
+        headers.authorization = `Bearer ${input.apiKey}`;
+      }
+
+      const candidate = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: input.signal
+      });
+
+      if (candidate.ok) {
+        res = candidate;
+        break;
+      }
+
+      const errText = await candidate.text().catch(() => `HTTP ${candidate.status}`);
+      let detail = errText.slice(0, 320);
+      try {
+        const parsed = JSON.parse(errText) as { error?: { message?: string } };
+        if (parsed.error?.message) detail = parsed.error.message;
+      } catch {
+        /* raw text */
+      }
+
+      if (candidate.status === 400 && attempt < 2) {
+        const lower = extractLowerMaxTokensCeiling(detail, maxTokens);
+        if (lower !== null && lower < maxTokens) {
+          maxTokens = lower;
+          continue;
+        }
+      }
+      throw new Error(`Provider HTTP ${candidate.status}: ${detail}`);
+    }
+
+    if (!res || !res.body) {
+      throw new Error("Provider returned empty response stream.");
+    }
+
+    let roundText = "";
+    const pendingByIndex = new Map<number, OpenAiPendingTool>();
+    let sawStreamingStatus = false;
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+
+    const handleChunk = (raw: string) => {
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed === "[DONE]") return;
+      let ev: Record<string, unknown>;
+      try {
+        ev = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (ev.usage && typeof ev.usage === "object") {
+        const u = ev.usage as Record<string, unknown>;
+        if (typeof u.prompt_tokens === "number") inputTokens = u.prompt_tokens;
+        if (typeof u.completion_tokens === "number") outputTokens = u.completion_tokens;
+      }
+
+      const choices = Array.isArray(ev.choices) ? ev.choices : [];
+      const first = choices[0] as Record<string, unknown> | undefined;
+      if (!first) return;
+
+      if (typeof first.finish_reason === "string" && first.finish_reason) {
+        stopReason = first.finish_reason;
+      }
+
+      const delta = first.delta as Record<string, unknown> | undefined;
+      if (!delta) return;
+
+      const reasoning =
+        typeof delta.reasoning_content === "string"
+          ? delta.reasoning_content
+          : typeof delta.reasoning === "string"
+            ? delta.reasoning
+            : "";
+      if (reasoning) {
+        if (!firstTokenAt) firstTokenAt = Date.now();
+        totalThinking += reasoning;
+        input.onEvent({ type: "thinking.delta", text: reasoning });
+      }
+
+      if (typeof delta.content === "string" && delta.content) {
+        if (!firstTokenAt) firstTokenAt = Date.now();
+        if (!sawStreamingStatus) {
+          sawStreamingStatus = true;
+          input.onEvent({ type: "status", status: "streaming" });
+        }
+        roundText += delta.content;
+        totalText += delta.content;
+        input.onEvent({ type: "text.delta", text: delta.content });
+      }
+
+      if (Array.isArray(delta.tool_calls)) {
+        for (const item of delta.tool_calls) {
+          if (!item || typeof item !== "object") continue;
+          const tc = item as Record<string, unknown>;
+          const idx = typeof tc.index === "number" ? tc.index : 0;
+          const existing = pendingByIndex.get(idx) ?? {
+            id: typeof tc.id === "string" ? tc.id : `call_${round}_${idx}`,
+            name: "",
+            arguments: ""
+          };
+          if (typeof tc.id === "string" && tc.id) existing.id = tc.id;
+          if (tc.function && typeof tc.function === "object") {
+            const fn = tc.function as Record<string, unknown>;
+            if (typeof fn.name === "string") existing.name += fn.name;
+            if (typeof fn.arguments === "string") existing.arguments += fn.arguments;
+          }
+          pendingByIndex.set(idx, existing);
+        }
+      }
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, nl).replace(/\r$/, "");
+          buffer = buffer.slice(nl + 1);
+          if (line.startsWith("data:")) handleChunk(line.slice(5));
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.startsWith("data:")) handleChunk(buffer.slice(5));
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+
+    const toolCalls = Array.from(pendingByIndex.values()).filter((t) => t.name.length > 0);
+    if (toolCalls.length === 0) {
+      break;
+    }
+
+    messages.push({
+      role: "assistant",
+      content: roundText || null,
+      tool_calls: toolCalls.map((tc) => ({
+        id: tc.id,
+        type: "function",
+        function: { name: tc.name, arguments: tc.arguments || "{}" }
+      }))
+    });
+
+    for (const tc of toolCalls) {
+      let parsedArgs: Record<string, unknown> = {};
+      if (tc.arguments.trim()) {
+        try {
+          parsedArgs = JSON.parse(tc.arguments) as Record<string, unknown>;
+        } catch {
+          parsedArgs = { raw: tc.arguments };
+        }
+      }
+
+      const toolStarted = Date.now();
+      input.onEvent({ type: "status", status: "running_tool", detail: tc.name });
+      input.onEvent({
+        type: "tool.start",
+        callId: tc.id,
+        name: tc.name,
+        inputSummary: summarizeToolArgs(parsedArgs)
+      });
+
+      const spec = toolMap.get(tc.name);
+      let ok = false;
+      let output = `Unknown tool: ${tc.name}`;
+      if (spec) {
+        try {
+          const resTool = await spec.execute(parsedArgs);
+          ok = resTool.ok;
+          output = resTool.output;
+        } catch (err) {
+          ok = false;
+          output = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      input.onEvent({
+        type: "tool.end",
+        callId: tc.id,
+        name: tc.name,
+        ok,
+        durationMs: Date.now() - toolStarted,
+        outputSummary: output.slice(0, 400)
+      });
+
+      messages.push({
+        role: "tool",
+        tool_call_id: tc.id,
+        content: output.slice(0, 24000)
+      });
+    }
+  }
+
+  const durationMs = Date.now() - startedAt;
+  const ttftMs = firstTokenAt ? firstTokenAt - startedAt : durationMs;
+
+  input.onEvent({
+    type: "usage.update",
+    inputTokens,
+    outputTokens,
+    ttftMs,
+    durationMs
+  });
+  input.onEvent({
+    type: "turn.complete",
+    stopReason,
+    resultText: totalText
+  });
+
+  return {
+    runtime: input.runtime,
+    text: totalText,
+    thinking: totalThinking,
+    stopReason,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    ttftMs,
+    durationMs
+  };
+}
