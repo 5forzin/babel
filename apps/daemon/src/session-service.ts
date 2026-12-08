@@ -1,0 +1,806 @@
+import crypto from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import type {
+  EffortLevel,
+  HandoffPacket,
+  KnowledgeSearchResult,
+  NormalizedAgentEvent,
+  PermissionMode,
+  RuntimeId
+} from "@babel-harness/contracts";
+import { createWorkspaceTools, runAgentTurn, type AgentToolSpec } from "@babel-harness/runtime-adapters";
+import type { BabelModuleHost } from "@babel-harness/sdk";
+import { evaluateSendPolicy } from "@babel-harness/secret-guard";
+import type { BrowserBridge } from "./browser-bridge.js";
+import { getWorkspaceDiff, inspectWorkspaceGit } from "./git-service.js";
+import type { LearningService } from "./learning-service.js";
+import type { LibraryService } from "./library-service.js";
+import type { NodeHubService } from "./node-hub.js";
+import type { ProviderRegistry } from "./provider-registry.js";
+import type { TerminalService } from "./terminal-service.js";
+
+export interface StoredToolCall {
+  callId: string;
+  name: string;
+  inputSummary: string;
+  ok?: boolean;
+  durationMs?: number;
+  outputSummary?: string;
+}
+
+export interface SessionRecord {
+  id: string;
+  title: string;
+  workspaceDir: string;
+  nodeId: string;
+  modelId: string;
+  runtime: RuntimeId;
+  runtimeSessionId: string | null;
+  effort: EffortLevel;
+  permissionMode: PermissionMode;
+  gitRepo: string | null;
+  gitBranch: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MessageRecord {
+  id: string;
+  sessionId: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  thinking: string;
+  modelId: string | null;
+  runtime: RuntimeId | null;
+  toolCalls: StoredToolCall[];
+  usage: {
+    inputTokens?: number;
+    outputTokens?: number;
+    durationMs?: number;
+    costUsd?: number;
+    stopReason?: string;
+  } | null;
+  handoff: HandoffPacket | null;
+  createdAt: string;
+}
+
+export class SessionService {
+  private readonly activeAborts = new Map<string, AbortController>();
+
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly providers: ProviderRegistry,
+    private readonly moduleHost: BabelModuleHost,
+    private readonly library: LibraryService,
+    private readonly learning: LearningService,
+    private readonly browserBridge: BrowserBridge,
+    private readonly terminalService: TerminalService,
+    private readonly nodeHub: NodeHubService
+  ) {}
+
+  listSessions(): SessionRecord[] {
+    const rows = this.db.prepare("SELECT * FROM sessions ORDER BY updated_at DESC LIMIT 100").all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      title: String(r.title),
+      workspaceDir: String(r.workspace_dir),
+      nodeId: String(r.node_id || "local"),
+      modelId: String(r.model_id),
+      runtime: String(r.runtime) as RuntimeId,
+      runtimeSessionId: r.runtime_session_id ? String(r.runtime_session_id) : null,
+      effort: (String(r.effort || "high")) as EffortLevel,
+      permissionMode: (String(r.permission_mode || "ask")) as PermissionMode,
+      gitRepo: r.git_repo ? String(r.git_repo) : null,
+      gitBranch: r.git_branch ? String(r.git_branch) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at)
+    }));
+  }
+
+  getSession(id: string): SessionRecord | null {
+    return this.listSessions().find((s) => s.id === id) ?? null;
+  }
+
+  listMessages(sessionId: string): MessageRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC")
+      .all(sessionId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      sessionId: String(r.session_id),
+      role: String(r.role) as MessageRecord["role"],
+      content: String(r.content),
+      thinking: String(r.thinking || ""),
+      modelId: r.model_id ? String(r.model_id) : null,
+      runtime: r.runtime ? (String(r.runtime) as RuntimeId) : null,
+      toolCalls: (() => {
+        try {
+          return JSON.parse(String(r.tool_calls_json || "[]")) as StoredToolCall[];
+        } catch {
+          return [];
+        }
+      })(),
+      usage: r.usage_json ? (JSON.parse(String(r.usage_json)) as MessageRecord["usage"]) : null,
+      handoff: r.handoff_json ? (JSON.parse(String(r.handoff_json)) as HandoffPacket) : null,
+      createdAt: String(r.created_at)
+    }));
+  }
+
+  createSession(input: {
+    title?: string;
+    workspaceDir: string;
+    nodeId?: string;
+    modelId: string;
+    effort?: EffortLevel;
+    permissionMode?: PermissionMode;
+  }): SessionRecord {
+    const now = new Date().toISOString();
+    const id = `sess_${crypto.randomBytes(6).toString("hex")}`;
+    const resolved = this.providers.resolveModelSelection(input.modelId);
+    const git = inspectWorkspaceGit(input.workspaceDir);
+
+    this.db
+      .prepare(`
+        INSERT INTO sessions (id, title, workspace_dir, node_id, model_id, runtime, effort, permission_mode, git_repo, git_branch, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        id,
+        input.title?.trim() || "New conversation",
+        input.workspaceDir,
+        input.nodeId?.trim() || "local",
+        input.modelId,
+        resolved.runtime,
+        input.effort ?? "high",
+        input.permissionMode ?? "ask",
+        git.repo,
+        git.branch,
+        now,
+        now
+      );
+
+    return this.getSession(id)!;
+  }
+
+  updateSession(id: string, patch: Partial<Pick<SessionRecord, "title" | "modelId" | "nodeId" | "effort" | "permissionMode" | "workspaceDir">>): SessionRecord | null {
+    const existing = this.getSession(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const nextModel = patch.modelId ?? existing.modelId;
+    const resolved = this.providers.resolveModelSelection(nextModel);
+
+    this.db
+      .prepare(`
+        UPDATE sessions
+        SET title = ?, workspace_dir = ?, node_id = ?, model_id = ?, runtime = ?, effort = ?, permission_mode = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        patch.title ?? existing.title,
+        patch.workspaceDir ?? existing.workspaceDir,
+        patch.nodeId ?? existing.nodeId,
+        nextModel,
+        resolved.runtime,
+        patch.effort ?? existing.effort,
+        patch.permissionMode ?? existing.permissionMode,
+        now,
+        id
+      );
+
+    return this.getSession(id);
+  }
+
+  deleteSession(id: string): boolean {
+    this.abortSession(id);
+    return this.db.prepare("DELETE FROM sessions WHERE id = ?").run(id).changes > 0;
+  }
+
+  abortSession(id: string): boolean {
+    const ctrl = this.activeAborts.get(id);
+    if (!ctrl) return false;
+    ctrl.abort();
+    this.activeAborts.delete(id);
+    return true;
+  }
+
+  async researchAcrossSources(query: string, sourceIds?: string[], limit = 6): Promise<KnowledgeSearchResult[]> {
+    const sources = this.moduleHost
+      .getKnowledgeSources()
+      .filter((s) => !sourceIds || sourceIds.length === 0 || sourceIds.includes(s.id));
+
+    const results: KnowledgeSearchResult[] = [];
+    await Promise.all(
+      sources.map(async (src) => {
+        try {
+          const hits = await src.search(query, {
+            limit,
+            getSetting: this.moduleHost.getSettingGetter(src.moduleId)
+          });
+          results.push(...hits);
+        } catch {
+          // isolate single source errors
+        }
+      })
+    );
+    return results.slice(0, limit * 3);
+  }
+
+  buildAgentTools(options: {
+    workspaceDir: string;
+    sessionId?: string;
+    permissionMode: PermissionMode;
+    onEvent?: (ev: NormalizedAgentEvent) => void;
+    knowledgeSourceIds?: string[];
+  }): AgentToolSpec[] {
+    const allowWrite = options.permissionMode === "auto" || options.permissionMode === "full";
+    const tools: AgentToolSpec[] = [
+      ...createWorkspaceTools(options.workspaceDir, { allowWrite }),
+      {
+        name: "babel_library_search",
+        description: "Search the user's Living Component & Pattern Library via SQLite FTS5.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Keywords, component type, or tags (e.g. 'pricing tailwind' or 'spotlight card')" },
+            packId: { type: "string", description: "Optional library pack ID filter" },
+            limit: { type: "number", description: "Max results (default 6)" }
+          },
+          required: ["query"]
+        },
+        execute: async (args) => {
+          const q = typeof args.query === "string" ? args.query : "";
+          const hits = this.library.search(q, {
+            packId: typeof args.packId === "string" ? args.packId : undefined,
+            limit: typeof args.limit === "number" ? args.limit : 6
+          });
+          const output =
+            hits.length === 0
+              ? "No matching components found in the user's library."
+              : hits
+                  .map(
+                    (h) =>
+                      `- [${h.id}] ${h.title} (${h.framework}/${h.language}) tags=[${h.tags.join(", ")}] — ${h.description}`
+                  )
+                  .join("\n");
+          return { ok: true, output };
+        }
+      },
+      {
+        name: "babel_library_get",
+        description: "Fetch the full source code and usage notes of a specific item from Babel's Living Library.",
+        inputSchema: {
+          type: "object",
+          properties: { id: { type: "string", description: "Library item ID returned by babel_library_search" } },
+          required: ["id"]
+        },
+        execute: async (args) => {
+          const item = typeof args.id === "string" ? this.library.getById(args.id) : null;
+          if (!item) return { ok: false, output: `Library item not found: ${String(args.id)}` };
+          return {
+            ok: true,
+            output: `Title: ${item.title}\nFramework: ${item.framework}\nDependencies: ${item.dependencies.join(", ") || "none"}\nNotes: ${item.usageNotes}\n\n\`\`\`${item.language}\n${item.code}\n\`\`\``
+          };
+        }
+      },
+      {
+        name: "babel_research",
+        description:
+          "Search enabled Knowledge Source modules in parallel (NVD CVEs, GitHub Security Advisories, CISA KEV, configured security forums, local docs, RSS feeds).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Search query or CVE identifier" },
+            sources: { type: "array", items: { type: "string" }, description: "Optional source IDs to query" },
+            limit: { type: "number" }
+          },
+          required: ["query"]
+        },
+        execute: async (args) => {
+          const q = typeof args.query === "string" ? args.query : "";
+          const srcFilter = Array.isArray(args.sources)
+            ? args.sources.filter((x): x is string => typeof x === "string")
+            : options.knowledgeSourceIds;
+          const hits = await this.researchAcrossSources(q, srcFilter, typeof args.limit === "number" ? args.limit : 6);
+          if (hits.length === 0) return { ok: true, output: "No results found across enabled knowledge sources." };
+          return {
+            ok: true,
+            output: hits
+              .map((h) => `[${h.sourceName}] ${h.title}${h.url ? ` (${h.url})` : ""}\n${h.snippet}`)
+              .join("\n\n")
+          };
+        }
+      },
+      {
+        name: "babel_browser_navigate",
+        description: "Navigate Babel's built-in Embedded Browser pane to a URL (e.g. http://127.0.0.1:5173 or docs page).",
+        inputSchema: {
+          type: "object",
+          properties: { url: { type: "string" } },
+          required: ["url"]
+        },
+        execute: async (args) => {
+          const res = await this.browserBridge.execute({ action: "navigate", url: String(args.url ?? "") });
+          return { ok: res.ok, output: res.ok ? `Navigated to ${res.url} (${res.title ?? ""})` : res.error ?? "Failed" };
+        }
+      },
+      {
+        name: "babel_browser_snapshot",
+        description: "Inspect the current page in Babel's Embedded Browser (URL, title, visible text & interactive elements).",
+        inputSchema: { type: "object", properties: {} },
+        execute: async () => {
+          const res = await this.browserBridge.execute({ action: "snapshot" });
+          return { ok: res.ok, output: res.ok ? (res.snapshot ?? `${res.title} (${res.url})`) : res.error ?? "Failed" };
+        }
+      },
+      {
+        name: "babel_browser_click",
+        description: "Click a CSS selector inside Babel's Embedded Browser pane.",
+        inputSchema: {
+          type: "object",
+          properties: { selector: { type: "string" } },
+          required: ["selector"]
+        },
+        execute: async (args) => {
+          const res = await this.browserBridge.execute({ action: "click", selector: String(args.selector ?? "") });
+          return { ok: res.ok, output: res.ok ? `Clicked ${String(args.selector)}` : res.error ?? "Failed" };
+        }
+      },
+      {
+        name: "babel_browser_type",
+        description: "Type text into an input selector inside Babel's Embedded Browser pane.",
+        inputSchema: {
+          type: "object",
+          properties: { selector: { type: "string" }, text: { type: "string" } },
+          required: ["selector", "text"]
+        },
+        execute: async (args) => {
+          const res = await this.browserBridge.execute({
+            action: "type",
+            selector: String(args.selector ?? ""),
+            text: String(args.text ?? "")
+          });
+          return { ok: res.ok, output: res.ok ? `Typed into ${String(args.selector)}` : res.error ?? "Failed" };
+        }
+      },
+      {
+        name: "babel_browser_console",
+        description: "Read recent browser console logs and runtime errors from Babel's Embedded Browser pane.",
+        inputSchema: { type: "object", properties: {} },
+        execute: async () => {
+          const res = await this.browserBridge.execute({ action: "console" });
+          const text = (res.consoleLogs ?? []).map((l) => `[${l.level}] ${l.text}`).join("\n");
+          return { ok: res.ok, output: res.ok ? text || "(no console messages)" : res.error ?? "Failed" };
+        }
+      },
+      {
+        name: "babel_terminal_read",
+        description: "Read recent output from Babel's active Integrated Terminal tab.",
+        inputSchema: {
+          type: "object",
+          properties: { maxChars: { type: "number" } }
+        },
+        execute: async (args) => {
+          const out = this.terminalService.readRecentOutput(undefined, typeof args.maxChars === "number" ? args.maxChars : 4000);
+          return { ok: true, output: out.output };
+        }
+      },
+      {
+        name: "babel_remote_spawn",
+        description: "Delegate and run a command or agent task on a paired remote Babel Node machine.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Target paired node ID (check connected nodes list)" },
+            command: { type: "string", description: "Shell command to run inside the remote node's allowed workspace" },
+            prompt: { type: "string", description: "Optional high-level task prompt for remote agent execution" },
+            workspaceDir: { type: "string", description: "Optional allowed workspace path on the remote node" }
+          },
+          required: ["nodeId"]
+        },
+        execute: async (args) => {
+          const nodeId = String(args.nodeId ?? "");
+          const node = this.nodeHub.getNode(nodeId);
+          const taskId = `rt_${crypto.randomBytes(4).toString("hex")}`;
+          options.onEvent?.({
+            type: "subagent.progress",
+            taskId,
+            nodeId,
+            nodeName: node?.name ?? nodeId,
+            status: "running",
+            detail: String(args.command || args.prompt || "Executing remote task")
+          });
+          try {
+            const res = await this.nodeHub.spawnRemoteTask({
+              nodeId,
+              command: typeof args.command === "string" ? args.command : undefined,
+              prompt: typeof args.prompt === "string" ? args.prompt : undefined,
+              workspaceDir: typeof args.workspaceDir === "string" ? args.workspaceDir : undefined,
+              onProgress: (detail) => {
+                options.onEvent?.({
+                  type: "subagent.progress",
+                  taskId,
+                  nodeId,
+                  nodeName: node?.name ?? nodeId,
+                  status: "running",
+                  detail
+                });
+              }
+            });
+            options.onEvent?.({
+              type: "subagent.progress",
+              taskId,
+              nodeId,
+              nodeName: node?.name ?? nodeId,
+              status: res.ok ? "done" : "error",
+              detail: res.output.slice(0, 180)
+            });
+            return { ok: res.ok, output: res.output };
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            options.onEvent?.({
+              type: "subagent.progress",
+              taskId,
+              nodeId,
+              nodeName: node?.name ?? nodeId,
+              status: "error",
+              detail: msg
+            });
+            return { ok: false, output: msg };
+          }
+        }
+      }
+    ];
+
+    // Append every tool contributed by enabled @babel-harness/sdk modules
+    for (const modTool of this.moduleHost.getTools()) {
+      tools.push({
+        name: modTool.name,
+        description: modTool.description,
+        inputSchema: modTool.inputSchema,
+        execute: async (args) => {
+          const res = await modTool.execute(args, {
+            workspaceDir: options.workspaceDir,
+            sessionId: options.sessionId,
+            getSetting: this.moduleHost.getSettingGetter(modTool.moduleId)
+          });
+          if (res.ok) {
+            this.learning.recordSuccessfulToolExample(modTool.name, JSON.stringify(args));
+          }
+          return { ok: res.ok, output: res.output };
+        }
+      });
+    }
+
+    return tools;
+  }
+
+  private buildSystemContext(options: {
+    workspaceDir: string;
+    activeToolNames: string[];
+    libraryPackIds?: string[];
+  }): string {
+    const parts: string[] = [
+      "You are Babel, a modular, local-first AI agent harness assisting the user directly inside their engineering workspace.",
+      "Be direct, accurate, and practical. Prefer reusing the user's curated components and learned rules."
+    ];
+
+    const nodes = this.nodeHub.listNodes().filter((n) => !n.isLocal);
+    if (nodes.length > 0) {
+      parts.push(
+        `[Connected Babel Nodes]\n` +
+          nodes.map((n) => `- ${n.id} (${n.name}): status=${n.status}, workspace=${n.defaultWorkspace ?? "default"}`).join("\n")
+      );
+    }
+
+    const libManifest = this.library.buildPromptManifest(options.libraryPackIds);
+    if (libManifest) parts.push(libManifest);
+
+    const learned = this.learning.buildPromptContext(options.workspaceDir, options.activeToolNames);
+    if (learned) parts.push(learned);
+
+    return parts.join("\n\n");
+  }
+
+  async runSessionTurn(input: {
+    sessionId: string;
+    prompt: string;
+    modelId?: string;
+    effort?: EffortLevel;
+    permissionMode?: PermissionMode;
+    nodeId?: string;
+    allowWithFindings?: boolean;
+    onEvent: (event: NormalizedAgentEvent) => void;
+  }): Promise<{ message: MessageRecord }> {
+    const session = this.getSession(input.sessionId);
+    if (!session) throw new Error(`Session not found: ${input.sessionId}`);
+
+    const modelId = input.modelId || session.modelId;
+    const effort = input.effort || session.effort;
+    const permissionMode = input.permissionMode || session.permissionMode;
+    const nodeId = input.nodeId || session.nodeId || "local";
+    const resolved = this.providers.resolveModelSelection(modelId);
+
+    const policy = evaluateSendPolicy(input.prompt, resolved.provider?.trustTier ?? "trusted");
+    if (!policy.allowed || (policy.requiresConfirmation && !input.allowWithFindings)) {
+      throw new Error(policy.reason || "Prompt blocked by Secret Guard.");
+    }
+
+    const history = this.listMessages(session.id)
+      .filter((m) => m.role === "user" || m.role === "assistant")
+      .slice(-24)
+      .map((m) => ({ role: m.role as "user" | "assistant", content: m.content }));
+
+    const now = new Date().toISOString();
+    const userMsgId = `msg_${crypto.randomBytes(6).toString("hex")}`;
+    this.db
+      .prepare("INSERT INTO messages (id, session_id, role, content, created_at) VALUES (?, ?, 'user', ?, ?)")
+      .run(userMsgId, session.id, input.prompt, now);
+
+    // Auto-title new session from first prompt
+    if (session.title === "New conversation" || session.title === "Nova conversa") {
+      const title = input.prompt.replace(/\s+/g, " ").trim().slice(0, 56);
+      if (title) this.updateSession(session.id, { title, modelId, effort, permissionMode, nodeId });
+    } else {
+      this.updateSession(session.id, { modelId, effort, permissionMode, nodeId });
+    }
+
+    const ctrl = new AbortController();
+    this.activeAborts.set(session.id, ctrl);
+
+    const recordedCalls: StoredToolCall[] = [];
+    const wrappedEvent = (ev: NormalizedAgentEvent) => {
+      if (ev.type === "tool.start") {
+        recordedCalls.push({ callId: ev.callId, name: ev.name, inputSummary: ev.inputSummary });
+      } else if (ev.type === "tool.end") {
+        const found = recordedCalls.find((c) => c.callId === ev.callId);
+        if (found) {
+          found.ok = ev.ok;
+          found.durationMs = ev.durationMs;
+          found.outputSummary = ev.outputSummary;
+        }
+        if (ev.ok && found?.inputSummary) {
+          this.learning.recordSuccessfulToolExample(ev.name, found.inputSummary);
+        }
+      }
+      input.onEvent(ev);
+    };
+
+    try {
+      const tools = this.buildAgentTools({
+        workspaceDir: session.workspaceDir,
+        sessionId: session.id,
+        permissionMode,
+        onEvent: wrappedEvent
+      });
+      const systemContext = this.buildSystemContext({
+        workspaceDir: session.workspaceDir,
+        activeToolNames: tools.map((t) => t.name)
+      });
+
+      // If this session targets a remote Babel Node and has no configured LLM key, allow direct remote task execution
+      if (nodeId !== "local" && !resolved.provider) {
+        wrappedEvent({ type: "status", status: "running_tool", detail: `Dispatching to node ${nodeId}` });
+        const remoteRes = await this.nodeHub.spawnRemoteTask({
+          nodeId,
+          prompt: input.prompt,
+          workspaceDir: session.workspaceDir
+        });
+        wrappedEvent({ type: "text.delta", text: remoteRes.output });
+        wrappedEvent({ type: "turn.complete", stopReason: "end_turn", resultText: remoteRes.output });
+        const msg = this.saveAssistantMessage(session.id, remoteRes.output, "", modelId, "remote-node", recordedCalls, {
+          stopReason: "end_turn"
+        });
+        return { message: msg };
+      }
+
+      if (!resolved.provider && resolved.protocol !== "cli") {
+        throw new Error("No LLM provider is configured yet. Open Settings -> Providers to add an API key or Ollama.");
+      }
+
+      const result = await runAgentTurn({
+        sessionId: session.id,
+        runtimeSessionId: session.runtimeSessionId ?? undefined,
+        runtime: resolved.runtime,
+        protocol: resolved.protocol,
+        modelId,
+        upstreamModelId: resolved.upstreamModelId,
+        prompt: input.prompt,
+        history,
+        systemContext,
+        workspaceDir: session.workspaceDir,
+        effort,
+        enableTools: true,
+        tools,
+        baseUrl: resolved.provider?.baseUrl ?? "",
+        apiKey: resolved.provider?.apiKey ?? "",
+        customHeaders: resolved.provider?.customHeaders,
+        caCertPath: resolved.provider?.caCertPath ?? undefined,
+        allowInsecureTls: resolved.provider?.allowInsecureTls,
+        signal: ctrl.signal,
+        onEvent: wrappedEvent
+      });
+
+      if (result.runtimeSessionId) {
+        this.db.prepare("UPDATE sessions SET runtime_session_id = ?, updated_at = ? WHERE id = ?").run(
+          result.runtimeSessionId,
+          new Date().toISOString(),
+          session.id
+        );
+      }
+
+      const assistantMsg = this.saveAssistantMessage(
+        session.id,
+        result.text,
+        result.thinking,
+        modelId,
+        result.runtime,
+        recordedCalls,
+        {
+          inputTokens: result.inputTokens,
+          outputTokens: result.outputTokens,
+          durationMs: result.durationMs,
+          costUsd: result.costUsd,
+          stopReason: result.stopReason
+        }
+      );
+
+      return { message: assistantMsg };
+    } finally {
+      this.activeAborts.delete(session.id);
+    }
+  }
+
+  private saveAssistantMessage(
+    sessionId: string,
+    content: string,
+    thinking: string,
+    modelId: string,
+    runtime: RuntimeId,
+    toolCalls: StoredToolCall[],
+    usage: MessageRecord["usage"]
+  ): MessageRecord {
+    const id = `msg_${crypto.randomBytes(6).toString("hex")}`;
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(`
+        INSERT INTO messages (id, session_id, role, content, thinking, model_id, runtime, tool_calls_json, usage_json, created_at)
+        VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(id, sessionId, content, thinking, modelId, runtime, JSON.stringify(toolCalls), JSON.stringify(usage), createdAt);
+    this.db.prepare("UPDATE sessions SET updated_at = ? WHERE id = ?").run(createdAt, sessionId);
+    return this.listMessages(sessionId).find((m) => m.id === id)!;
+  }
+
+  async runDualReview(input: {
+    sessionId: string;
+    reviewerModelId: string;
+    onEvent: (ev: NormalizedAgentEvent) => void;
+  }): Promise<{ text: string }> {
+    const session = this.getSession(input.sessionId);
+    if (!session) throw new Error("Session not found.");
+    const diff = getWorkspaceDiff(session.workspaceDir);
+    const messages = this.listMessages(session.id);
+    const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
+
+    const prompt = diff.trim()
+      ? `Perform a concise, rigorous security and engineering review of these uncommitted git changes. Highlight real bugs, security risks, or missing edge cases:\n\n\`\`\`diff\n${diff.slice(0, 24000)}\n\`\`\``
+      : `Review the previous assistant response critically and highlight gaps, risks, or improvements:\n\n${lastAssistant?.content.slice(0, 12000) ?? "(no content)"}`;
+
+    const resolved = this.providers.resolveModelSelection(input.reviewerModelId);
+    const res = await runAgentTurn({
+      sessionId: `${session.id}_review`,
+      runtime: resolved.runtime,
+      protocol: resolved.protocol,
+      modelId: input.reviewerModelId,
+      upstreamModelId: resolved.upstreamModelId,
+      prompt,
+      workspaceDir: session.workspaceDir,
+      effort: "high",
+      enableTools: false,
+      baseUrl: resolved.provider?.baseUrl ?? "",
+      apiKey: resolved.provider?.apiKey ?? "",
+      customHeaders: resolved.provider?.customHeaders,
+      onEvent: input.onEvent
+    });
+    return { text: res.text };
+  }
+
+  createHandoff(sessionId: string, targetModelId: string): { session: SessionRecord; packet: HandoffPacket } {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error("Session not found.");
+    const messages = this.listMessages(sessionId);
+    const git = inspectWorkspaceGit(session.workspaceDir);
+    const target = this.providers.resolveModelSelection(targetModelId);
+
+    const packet: HandoffPacket = {
+      parentSessionId: session.id,
+      sourceRuntime: session.runtime,
+      sourceModel: session.modelId,
+      targetRuntime: target.runtime,
+      targetModel: targetModelId,
+      createdAt: new Date().toISOString(),
+      summary: `Handoff from ${session.modelId} (${messages.length} messages).`,
+      decisions: messages
+        .filter((m) => m.role === "user")
+        .slice(-4)
+        .map((m) => m.content.slice(0, 120)),
+      touchedFiles: git.changedFiles.map((f) => f.path),
+      openQuestions: [],
+      gitBranch: git.branch,
+      gitDiffStat: git.diffStat
+    };
+
+    const updated = this.updateSession(sessionId, { modelId: targetModelId })!;
+    this.db.prepare("UPDATE sessions SET runtime_session_id = NULL WHERE id = ?").run(sessionId);
+    this.db
+      .prepare("INSERT INTO messages (id, session_id, role, content, handoff_json, created_at) VALUES (?, ?, 'system', ?, ?, ?)")
+      .run(
+        `msg_${crypto.randomBytes(6).toString("hex")}`,
+        sessionId,
+        `Transferred context to ${targetModelId}`,
+        JSON.stringify(packet),
+        new Date().toISOString()
+      );
+
+    return { session: updated, packet };
+  }
+
+  async runAutomationHeadless(input: {
+    prompt: string;
+    workspaceDir: string;
+    nodeId: string;
+    modelId: string;
+    effort: EffortLevel;
+    permissionMode: PermissionMode;
+    libraryPackIds: string[];
+    knowledgeSourceIds: string[];
+  }): Promise<{ ok: boolean; outputText: string; errorText?: string }> {
+    const resolved = this.providers.resolveModelSelection(input.modelId);
+    if (input.nodeId !== "local" && !resolved.provider) {
+      const r = await this.nodeHub.spawnRemoteTask({
+        nodeId: input.nodeId,
+        prompt: input.prompt,
+        workspaceDir: input.workspaceDir
+      });
+      return { ok: r.ok, outputText: r.output };
+    }
+    if (!resolved.provider && resolved.protocol !== "cli") {
+      return {
+        ok: false,
+        outputText: "",
+        errorText: "No provider configured for automation model. Configure a provider in Settings."
+      };
+    }
+
+    const tools = this.buildAgentTools({
+      workspaceDir: input.workspaceDir || process.cwd(),
+      permissionMode: input.permissionMode,
+      knowledgeSourceIds: input.knowledgeSourceIds
+    });
+    const systemContext = this.buildSystemContext({
+      workspaceDir: input.workspaceDir || process.cwd(),
+      activeToolNames: tools.map((t) => t.name),
+      libraryPackIds: input.libraryPackIds
+    });
+
+    const result = await runAgentTurn({
+      sessionId: `auto_${crypto.randomBytes(4).toString("hex")}`,
+      runtime: resolved.runtime,
+      protocol: resolved.protocol,
+      modelId: input.modelId,
+      upstreamModelId: resolved.upstreamModelId,
+      prompt: input.prompt,
+      systemContext,
+      workspaceDir: input.workspaceDir || process.cwd(),
+      effort: input.effort,
+      enableTools: true,
+      tools,
+      baseUrl: resolved.provider?.baseUrl ?? "",
+      apiKey: resolved.provider?.apiKey ?? "",
+      customHeaders: resolved.provider?.customHeaders,
+      onEvent: () => {}
+    });
+
+    return { ok: true, outputText: result.text };
+  }
+}

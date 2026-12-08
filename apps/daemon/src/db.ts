@@ -1,0 +1,214 @@
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+export function openBabelDatabase(sqlitePath: string): DatabaseSync {
+  fs.mkdirSync(path.dirname(sqlitePath), { recursive: true });
+  const db = new DatabaseSync(sqlitePath);
+  db.exec("PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA foreign_keys = ON;");
+  db.exec("PRAGMA busy_timeout = 5000;");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS user_profile (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      name TEXT NOT NULL DEFAULT 'Developer',
+      workspace_name TEXT NOT NULL DEFAULT 'Babel Studio',
+      default_workspace_dir TEXT NOT NULL DEFAULT '',
+      default_model_id TEXT NOT NULL DEFAULT '',
+      permission_mode TEXT NOT NULL DEFAULT 'ask',
+      theme TEXT NOT NULL DEFAULT 'dark',
+      onboarded INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS providers (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      protocol TEXT NOT NULL,
+      base_url TEXT NOT NULL DEFAULT '',
+      api_key_enc TEXT NOT NULL DEFAULT '',
+      api_key_hint TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      trust_tier TEXT NOT NULL DEFAULT 'trusted',
+      default_models_json TEXT NOT NULL DEFAULT '[]',
+      custom_headers_json TEXT NOT NULL DEFAULT '{}',
+      ca_cert_path TEXT,
+      allow_insecure_tls INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      workspace_dir TEXT NOT NULL,
+      node_id TEXT NOT NULL DEFAULT 'local',
+      model_id TEXT NOT NULL,
+      runtime TEXT NOT NULL,
+      runtime_session_id TEXT,
+      effort TEXT NOT NULL DEFAULT 'high',
+      permission_mode TEXT NOT NULL DEFAULT 'ask',
+      git_repo TEXT,
+      git_branch TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS messages (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      thinking TEXT NOT NULL DEFAULT '',
+      model_id TEXT,
+      runtime TEXT,
+      tool_calls_json TEXT NOT NULL DEFAULT '[]',
+      usage_json TEXT,
+      handoff_json TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS modules_state (
+      module_id TEXT PRIMARY KEY,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      settings_enc TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS library_items (
+      id TEXT PRIMARY KEY,
+      pack_id TEXT NOT NULL DEFAULT 'user-library',
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL DEFAULT 'component',
+      language TEXT NOT NULL DEFAULT 'tsx',
+      framework TEXT NOT NULL DEFAULT 'react',
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      tags_text TEXT NOT NULL DEFAULT '',
+      code TEXT NOT NULL,
+      usage_notes TEXT NOT NULL DEFAULT '',
+      dependencies_json TEXT NOT NULL DEFAULT '[]',
+      source_ref TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS library_fts USING fts5(
+      id UNINDEXED,
+      title,
+      description,
+      tags_text,
+      framework,
+      usage_notes,
+      code,
+      content='library_items',
+      content_rowid='rowid'
+    );
+
+    CREATE TRIGGER IF NOT EXISTS library_items_ai AFTER INSERT ON library_items BEGIN
+      INSERT INTO library_fts(rowid, id, title, description, tags_text, framework, usage_notes, code)
+      VALUES (new.rowid, new.id, new.title, new.description, new.tags_text, new.framework, new.usage_notes, new.code);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS library_items_ad AFTER DELETE ON library_items BEGIN
+      INSERT INTO library_fts(library_fts, rowid, id, title, description, tags_text, framework, usage_notes, code)
+      VALUES ('delete', old.rowid, old.id, old.title, old.description, old.tags_text, old.framework, old.usage_notes, old.code);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS library_items_au AFTER UPDATE ON library_items BEGIN
+      INSERT INTO library_fts(library_fts, rowid, id, title, description, tags_text, framework, usage_notes, code)
+      VALUES ('delete', old.rowid, old.id, old.title, old.description, old.tags_text, old.framework, old.usage_notes, old.code);
+      INSERT INTO library_fts(rowid, id, title, description, tags_text, framework, usage_notes, code)
+      VALUES (new.rowid, new.id, new.title, new.description, new.tags_text, new.framework, new.usage_notes, new.code);
+    END;
+
+    CREATE TABLE IF NOT EXISTS playbooks (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      rule TEXT NOT NULL,
+      scope TEXT NOT NULL DEFAULT 'global',
+      scope_target TEXT,
+      domain TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      source_message_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS tool_notes (
+      id TEXT PRIMARY KEY,
+      tool_name TEXT NOT NULL,
+      note TEXT NOT NULL,
+      example_input TEXT,
+      success_count INTEGER NOT NULL DEFAULT 1,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_tool_notes_name ON tool_notes(tool_name);
+
+    CREATE TABLE IF NOT EXISTS nodes (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      endpoint TEXT NOT NULL,
+      transport TEXT NOT NULL DEFAULT 'ws',
+      ssh_target TEXT,
+      auth_token_enc TEXT NOT NULL DEFAULT '',
+      default_workspace TEXT,
+      telemetry_json TEXT,
+      last_seen_at TEXT,
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS automations (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      trigger_kind TEXT NOT NULL,
+      trigger_config_json TEXT NOT NULL DEFAULT '{}',
+      prompt TEXT NOT NULL,
+      workspace_dir TEXT NOT NULL DEFAULT '',
+      node_id TEXT NOT NULL DEFAULT 'local',
+      model_id TEXT NOT NULL,
+      effort TEXT NOT NULL DEFAULT 'medium',
+      permission_mode TEXT NOT NULL DEFAULT 'ask',
+      library_pack_ids_json TEXT NOT NULL DEFAULT '[]',
+      knowledge_source_ids_json TEXT NOT NULL DEFAULT '[]',
+      sink_ids_json TEXT NOT NULL DEFAULT '[]',
+      last_run_at TEXT,
+      last_run_status TEXT NOT NULL DEFAULT 'idle',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS automation_runs (
+      id TEXT PRIMARY KEY,
+      automation_id TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+      trigger_reason TEXT NOT NULL,
+      status TEXT NOT NULL,
+      node_id TEXT NOT NULL,
+      model_id TEXT NOT NULL,
+      output_text TEXT NOT NULL DEFAULT '',
+      error_text TEXT,
+      started_at TEXT NOT NULL,
+      finished_at TEXT,
+      duration_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_auto_runs_auto ON automation_runs(automation_id, started_at DESC);
+  `);
+
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT OR IGNORE INTO user_profile (id, name, workspace_name, default_workspace_dir, default_model_id, permission_mode, theme, onboarded, updated_at)
+    VALUES (1, 'Developer', 'Babel', '', '', 'ask', 'dark', 0, ?)
+  `).run(now);
+
+  return db;
+}

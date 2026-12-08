@@ -1,0 +1,27 @@
+{
+  "name": "@babel-harness/daemon",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "scripts": {
+    "dev": "tsc -p tsconfig.json && node dist/index.js",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --experimental-strip-types --test src/**/*.test.ts"
+  },
+  "dependencies": {
+    "@babel-harness/contracts": "workspace:*",
+    "@babel-harness/module-pack-frontend-ui": "workspace:*",
+    "@babel-harness/module-source-cyber-intel": "workspace:*",
+    "@babel-harness/module-source-docs-git": "workspace:*",
+    "@babel-harness/runtime-adapters": "workspace:*",
+    "@babel-harness/sdk": "workspace:*",
+    "@babel-harness/secret-guard": "workspace:*",
+    "ws": "^8.18.2",
+    "zod": "^3.24.4"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.1"
+  }
+}
