@@ -1,6 +1,4 @@
 import {
-  Archive,
-  ArchiveRestore,
   ArrowLeft,
   ArrowRight,
   Check,
@@ -23,6 +21,8 @@ import { createPortal } from "react-dom";
 import { formatRelativeTime, type ProjectRecord, type SessionRecord } from "../lib/api";
 import { useBabelStore, type PrimaryView } from "../store/useBabelStore";
 import {
+  IconArchive,
+  IconArchiveRestore,
   IconAutomations,
   IconFilter,
   IconFolder,
@@ -335,45 +335,43 @@ export function Sidebar() {
             <button
               type="button"
               onClick={() => void selectSession(session.id)}
-              className="flex min-w-0 flex-1 flex-col px-2.5 py-2 text-left"
+              className="flex min-w-0 flex-1 flex-col px-3 py-2.5 text-left"
             >
-              <div className="flex w-full items-center justify-between gap-2">
-                <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                  {isRunning && <ThinkingOrbit size={13} />}
-                  {!isRunning && session.unread && (
-                    <span
-                      title="Unread"
-                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent shadow-[0_0_6px_var(--accent-primary)]"
-                    />
-                  )}
+              <div className="flex w-full items-center gap-2">
+                {isRunning && <ThinkingOrbit size={13} />}
+                {!isRunning && session.unread && (
                   <span
-                    className={`truncate text-[13px] leading-[18px] ${
-                      active || session.unread
-                        ? "font-medium text-ink-1"
-                        : "font-normal text-ink-1/85 group-hover:text-ink-1"
-                    }`}
-                  >
-                    {session.title}
-                  </span>
-                </div>
+                    title="Unread"
+                    className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent shadow-[0_0_6px_var(--accent-primary)]"
+                  />
+                )}
                 <span
-                  className={`shrink-0 text-[11px] text-ink-3 tabular-nums transition-opacity ${
-                    menuOpenForRow ? "opacity-0" : "group-hover:opacity-0"
+                  className={`session-card__title text-[13.5px] leading-[19px] tracking-[-0.01em] ${
+                    active || session.unread
+                      ? "font-medium text-ink-1"
+                      : "font-normal text-ink-1/85 group-hover:text-ink-1"
+                  }`}
+                >
+                  {session.title}
+                </span>
+                <span
+                  className={`shrink-0 text-[12px] leading-[19px] text-ink-3 tabular-nums ${
+                    menuOpenForRow ? "hidden" : "group-hover:hidden"
                   }`}
                 >
                   {formatRelativeTime(session.updatedAt)}
                 </span>
               </div>
               {(matchedProject || remoteNode) && (
-                <div className="mt-1 flex items-center gap-1.5 text-[11px] text-ink-3">
+                <div className="mt-1.5 flex items-center gap-2 text-[12.5px] leading-[17px] text-ink-3">
                   {matchedProject && (
                     <>
-                      <IconFolder size={12} className="shrink-0 opacity-75" />
+                      <IconFolder size={14} className="shrink-0 opacity-80" />
                       <span className="truncate">{matchedProject.name}</span>
                     </>
                   )}
                   {remoteNode && (
-                    <span className="ml-auto shrink-0 rounded bg-surface-3 px-1.5 py-0.5 text-[10px] text-accent">
+                    <span className="ml-auto shrink-0 rounded bg-surface-3 px-1.5 py-0.5 text-[10.5px] text-accent">
                       {remoteNode.name}
                     </span>
                   )}
@@ -381,18 +379,13 @@ export function Sidebar() {
               )}
             </button>
 
-            {/* Hover action strip: soft gradient fade + Archive/Unarchive + 3-dots menu (never direct delete) */}
+            {/* Hover actions: Archive / Unarchive + 3-dots menu (title fades via CSS mask-image) */}
             <div
-              className={`pointer-events-none absolute right-1 top-1.5 flex items-center gap-0.5 rounded-r-[7px] pl-6 pr-0.5 transition-opacity ${
+              className={`pointer-events-none absolute right-2 top-[8px] flex items-center gap-0.5 transition-opacity ${
                 menuOpenForRow
                   ? "pointer-events-auto opacity-100"
                   : "opacity-0 group-hover:pointer-events-auto group-hover:opacity-100"
               }`}
-              style={{
-                background: active
-                  ? "linear-gradient(90deg, transparent 0%, var(--bg-surface-2) 38%, var(--bg-surface-2) 100%)"
-                  : "linear-gradient(90deg, transparent 0%, var(--bg-hover) 38%, var(--bg-hover) 100%)"
-              }}
             >
               <button
                 type="button"
@@ -403,13 +396,9 @@ export function Sidebar() {
                   if (isArchived) void unarchiveSession(session.id);
                   else void archiveSession(session.id);
                 }}
-                className="flex h-6 w-6 items-center justify-center rounded-tiny text-ink-2 transition-colors hover:bg-active hover:text-ink-1"
+                className="flex h-6 w-6 items-center justify-center rounded-[6px] text-ink-2 transition-colors hover:bg-active hover:text-ink-1"
               >
-                {isArchived ? (
-                  <ArchiveRestore className="h-3.5 w-3.5" strokeWidth={1.7} />
-                ) : (
-                  <Archive className="h-3.5 w-3.5" strokeWidth={1.7} />
-                )}
+                {isArchived ? <IconArchiveRestore size={15} /> : <IconArchive size={15} />}
               </button>
               <button
                 type="button"
@@ -426,7 +415,7 @@ export function Sidebar() {
                   const rect = e.currentTarget.getBoundingClientRect();
                   openMenuForSession(session.id, rect.right - 14, rect.bottom + 6);
                 }}
-                className={`flex h-6 w-6 items-center justify-center rounded-tiny transition-colors ${
+                className={`flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors ${
                   menuOpenForRow ? "bg-active text-ink-1" : "text-ink-2 hover:bg-active hover:text-ink-1"
                 }`}
               >
@@ -624,9 +613,9 @@ export function Sidebar() {
       <div className="mt-5 flex-1 overflow-y-auto px-3 pb-3">
         {runningSessions.length > 0 && (
           <div className="mb-4">
-            <div className="flex items-center justify-between px-1.5 pb-1.5">
-              <span className="text-[12px] font-medium text-accent">Running</span>
-              <span className="text-[11px] text-ink-3 tabular-nums">{runningSessions.length}</span>
+            <div className="flex items-center justify-between px-3 pb-2">
+              <span className="text-[12.5px] font-medium text-accent">Running</span>
+              <span className="text-[11.5px] text-ink-3 tabular-nums">{runningSessions.length}</span>
             </div>
             <div className="space-y-1">{runningSessions.map((s) => renderSessionRow(s, true))}</div>
           </div>
@@ -634,20 +623,20 @@ export function Sidebar() {
 
         {pinnedSessions.length > 0 && (
           <div className="mb-4">
-            <div className="flex items-center justify-between px-1.5 pb-1.5">
-              <span className="flex items-center gap-1.5 text-[12px] font-medium text-ink-3">
+            <div className="flex items-center justify-between px-3 pb-2">
+              <span className="flex items-center gap-1.5 text-[12.5px] font-medium text-ink-3">
                 <Pin className="h-3 w-3" strokeWidth={1.7} />
                 <span>Pinned</span>
               </span>
-              <span className="text-[11px] text-ink-3 tabular-nums">{pinnedSessions.length}</span>
+              <span className="text-[11.5px] text-ink-3 tabular-nums">{pinnedSessions.length}</span>
             </div>
-            <div className="space-y-0.5">{pinnedSessions.map((s) => renderSessionRow(s, false))}</div>
+            <div className="space-y-1">{pinnedSessions.map((s) => renderSessionRow(s, false))}</div>
           </div>
         )}
 
-        <div className="flex items-center justify-between px-1.5 pb-1.5">
+        <div className="flex items-center justify-between px-3 pb-2">
           <div className="flex min-w-0 items-center gap-1.5">
-            <span className="text-[12px] font-medium text-ink-3">
+            <span className="text-[12.5px] font-medium text-ink-3">
               {showArchivedSessions ? "Archived" : "Idle"}
             </span>
             {hasActiveFilter && (
@@ -658,7 +647,7 @@ export function Sidebar() {
                   setShowArchivedSessions(false);
                   setSelectedProjectFilter(null);
                 }}
-                className="inline-flex max-w-[130px] items-center gap-1 rounded-full bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-ink-2 hover:bg-surface-3 hover:text-ink-1"
+                className="inline-flex max-w-[130px] items-center gap-1 rounded-full bg-surface-2 px-1.5 py-0.5 text-[10.5px] font-medium text-ink-2 hover:bg-surface-3 hover:text-ink-1"
               >
                 <span className="truncate">
                   {activeFilterProject
@@ -679,13 +668,13 @@ export function Sidebar() {
             aria-haspopup="menu"
             aria-expanded={filterOpen}
             onClick={() => setFilterOpen((v) => !v)}
-            className={`relative flex h-6 w-6 items-center justify-center rounded-tiny transition-colors ${
+            className={`relative -mr-1 flex h-6 w-6 items-center justify-center rounded-tiny transition-colors ${
               filterOpen || hasActiveFilter
                 ? "bg-surface-2 text-ink-1"
                 : "text-ink-3 hover:bg-hover hover:text-ink-1"
             }`}
           >
-            <IconFilter size={14} />
+            <IconFilter size={15} />
             {hasActiveFilter && (
               <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-accent" />
             )}
@@ -693,7 +682,7 @@ export function Sidebar() {
         </div>
 
         {idleSessions.length === 0 && runningSessions.length === 0 && pinnedSessions.length === 0 ? (
-          <div className="px-1.5 pt-1 text-[12px] text-ink-3">
+          <div className="px-3 pt-1 text-[12.5px] text-ink-3">
             {showArchivedSessions
               ? "No archived conversations."
               : selectedProjectFilter
@@ -701,7 +690,7 @@ export function Sidebar() {
                 : "Your conversations will appear here."}
           </div>
         ) : (
-          <div className="space-y-0.5">{idleSessions.map((s) => renderSessionRow(s, false))}</div>
+          <div className="space-y-1">{idleSessions.map((s) => renderSessionRow(s, false))}</div>
         )}
       </div>
 
@@ -995,9 +984,9 @@ export function Sidebar() {
                 className="flex h-8.5 w-full items-center gap-2.5 rounded-[7px] px-2.5 text-[13px] text-ink-1 transition-colors hover:bg-hover"
               >
                 {menuSession.archivedAt ? (
-                  <ArchiveRestore className="h-3.5 w-3.5 text-ink-2" strokeWidth={1.7} />
+                  <IconArchiveRestore size={15} className="text-ink-2" />
                 ) : (
-                  <Archive className="h-3.5 w-3.5 text-ink-2" strokeWidth={1.7} />
+                  <IconArchive size={15} className="text-ink-2" />
                 )}
                 <span>{menuSession.archivedAt ? "Unarchive" : "Archive"}</span>
                 <span className="ml-auto text-[11px] text-ink-3">Ctrl+Alt+A</span>

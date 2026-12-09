@@ -229,14 +229,34 @@
     position: relative;
     display: flex;
     align-items: stretch;
-    border-radius: 8px;
+    border-radius: 10px;
     border: 1px solid transparent;
     color: var(--text-ink-secondary);
     transition: background-color var(--t-fast) var(--ease-out-snappy), border-color var(--t-fast) var(--ease-out-snappy), color var(--t-fast) var(--ease-out-snappy);
   }
   .session-card:hover { background-color: var(--bg-hover); color: var(--text-ink-primary); }
-  .session-card[data-active="true"] { background-color: var(--bg-surface-2); border-color: var(--border-strong); color: var(--text-ink-primary); }
+  .session-card[data-active="true"] {
+    background-color: color-mix(in srgb, var(--bg-surface-2) 86%, transparent);
+    border-color: var(--border-strong);
+    color: var(--text-ink-primary);
+  }
+  .session-card[data-active="true"]:hover {
+    background-color: var(--bg-surface-2);
+  }
   .session-card--running { overflow: hidden; border-color: oklch(0.66 0.155 255 / 0.24); }
+  .session-card__title {
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .session-card:hover .session-card__title,
+  .session-card[data-menu-open="true"] .session-card__title {
+    text-overflow: clip;
+    -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 76px), transparent calc(100% - 48px));
+    mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 76px), transparent calc(100% - 48px));
+  }
 
   .composer {
     position: relative;

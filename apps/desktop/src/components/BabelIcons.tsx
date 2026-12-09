@@ -172,6 +172,30 @@ export function IconFilter({ size = 14, className, ...props }: IconProps) {
   );
 }
 
+/** Crisp rounded archive box with downward arrow */
+export function IconArchive({ size = 15, className, ...props }: IconProps) {
+  return (
+    <svg {...base(size, className)} {...props}>
+      <rect x="3.2" y="3.4" width="13.6" height="13.2" rx="2.4" />
+      <path d="M3.4 7H16.6" />
+      <path d="M10 9.1V13.9" />
+      <path d="M7.8 11.8L10 14L12.2 11.8" />
+    </svg>
+  );
+}
+
+/** Crisp rounded archive box with upward restore arrow */
+export function IconArchiveRestore({ size = 15, className, ...props }: IconProps) {
+  return (
+    <svg {...base(size, className)} {...props}>
+      <rect x="3.2" y="3.4" width="13.6" height="13.2" rx="2.4" />
+      <path d="M3.4 7H16.6" />
+      <path d="M10 13.9V9.1" />
+      <path d="M7.8 11.2L10 9L12.2 11.2" />
+    </svg>
+  );
+}
+
 /** Subtle compose plus icon */
 export function IconPlus({ size = 15, className, ...props }: IconProps) {
   return (
