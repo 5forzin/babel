@@ -225,8 +225,74 @@ export const KnowledgeSearchResultSchema = z.object({
 });
 export type KnowledgeSearchResult = z.infer<typeof KnowledgeSearchResultSchema>;
 
-export const NodeTransportSchema = z.enum(["ws", "wss", "ssh-tunnel", "tailscale"]);
+export const NodeTransportSchema = z.enum(["ws", "wss", "ssh-tunnel", "tailscale", "relay"]);
 export type NodeTransport = z.infer<typeof NodeTransportSchema>;
+
+export const BabelPlanSchema = z.enum(["free", "plus", "pro"]);
+export type BabelPlan = z.infer<typeof BabelPlanSchema>;
+
+export const CloudAccountSchema = z.object({
+  id: z.string(),
+  email: z.string().email(),
+  name: z.string(),
+  role: z.enum(["user", "admin"]).default("user"),
+  plan: BabelPlanSchema.default("free"),
+  relayNodeLimit: z.number().int().nonnegative(),
+  cloudSyncEnabled: z.boolean(),
+  cloudAutomationsEnabled: z.boolean(),
+  createdAt: z.string()
+});
+export type CloudAccount = z.infer<typeof CloudAccountSchema>;
+
+export const CloudRegistryItemSchema = z.object({
+  id: z.string(),
+  slug: z.string(),
+  packId: z.string(),
+  title: z.string(),
+  description: z.string(),
+  kind: LibraryItemKindSchema.default("component"),
+  language: z.string().default("tsx"),
+  framework: z.string().default("react"),
+  tags: z.array(z.string()).default([]),
+  code: z.string().nullable().optional(),
+  previewHtml: z.string().nullable().optional(),
+  usageNotes: z.string().default(""),
+  dependencies: z.array(z.string()).default([]),
+  requiredPlan: BabelPlanSchema.default("free"),
+  locked: z.boolean().default(false),
+  authorName: z.string().default("Babel"),
+  downloads: z.number().int().nonnegative().default(0),
+  createdAt: z.string(),
+  updatedAt: z.string()
+});
+export type CloudRegistryItem = z.infer<typeof CloudRegistryItemSchema>;
+
+export const PairingPayloadSchema = z.object({
+  name: z.string().min(1),
+  endpoint: z.string().min(1),
+  transport: NodeTransportSchema.default("ws"),
+  authToken: z.string().default(""),
+  sshTarget: z.string().optional(),
+  defaultWorkspace: z.string().optional(),
+  nodeId: z.string().optional()
+});
+export type PairingPayload = z.infer<typeof PairingPayloadSchema>;
+
+export function encodePairingLink(payload: PairingPayload): string {
+  const json = JSON.stringify(payload);
+  const b64 = Buffer.from(json, "utf8").toString("base64url");
+  return `babel-pair://${b64}`;
+}
+
+export function decodePairingLink(raw: string): PairingPayload {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("babel-pair://")) {
+    throw new Error("Invalid pairing code (must start with babel-pair://).");
+  }
+  const b64 = trimmed.slice("babel-pair://".length).trim();
+  const parsed = JSON.parse(Buffer.from(b64, "base64url").toString("utf8")) as unknown;
+  return PairingPayloadSchema.parse(parsed);
+}
 
 export const NodeStatusSchema = z.enum(["online", "offline", "connecting", "error"]);
 export type NodeStatus = z.infer<typeof NodeStatusSchema>;

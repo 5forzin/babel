@@ -15,6 +15,22 @@ importers:
         specifier: ^5.8.3
         version: 5.9.3
 
+  apps/cloud:
+    dependencies:
+      '@babel-harness/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      ws:
+        specifier: ^8.18.2
+        version: 8.23.1
+      zod:
+        specifier: ^3.24.4
+        version: 3.25.76
+    devDependencies:
+      '@types/ws':
+        specifier: ^8.18.1
+        version: 8.18.2
+
   apps/daemon:
     dependencies:
       '@babel-harness/contracts':

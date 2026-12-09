@@ -1,0 +1,29 @@
+services:
+  babel-cloud:
+    build:
+      context: ../..
+      dockerfile: apps/cloud/Dockerfile
+    container_name: babel-cloud
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8788:8788"
+    environment:
+      PORT: "8788"
+      BIND_HOST: "0.0.0.0"
+      SQLITE_PATH: "/data/babel-cloud.sqlite"
+      BABEL_PUBLIC_URL: "${BABEL_PUBLIC_URL:-https://babel.sforzin.dev}"
+      BABEL_ADMIN_EMAIL: "${BABEL_ADMIN_EMAIL:-}"
+      BABEL_ADMIN_PASSWORD: "${BABEL_ADMIN_PASSWORD:-}"
+      STRIPE_SECRET_KEY: "${STRIPE_SECRET_KEY:-}"
+      STRIPE_PRICE_PLUS: "${STRIPE_PRICE_PLUS:-}"
+      STRIPE_PRICE_PRO: "${STRIPE_PRICE_PRO:-}"
+    volumes:
+      - babel_cloud_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8788/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  babel_cloud_data:

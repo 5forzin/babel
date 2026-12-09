@@ -1,0 +1,11 @@
+babel.sforzin.dev {
+    encode zstd gzip
+    header {
+        X-Content-Type-Options "nosniff"
+        Strict-Transport-Security "max-age=31536000"
+        -Server
+    }
+    reverse_proxy 127.0.0.1:8788 {
+        flush_interval -1
+    }
+}
