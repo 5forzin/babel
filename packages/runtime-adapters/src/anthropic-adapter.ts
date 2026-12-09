@@ -123,6 +123,11 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
           continue;
         }
       }
+      if (/only authorized for use with claude code/i.test(detail)) {
+        throw new Error(
+          `This Claude credential only authorizes official Claude Code CLI requests. Install "claude" CLI on PATH (Babel routes Claude Code API models through it automatically) or configure a standard Anthropic Console API key.`
+        );
+      }
       throw new Error(`Provider HTTP ${candidate.status}: ${detail}`);
     }
 

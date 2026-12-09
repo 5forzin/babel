@@ -31,10 +31,21 @@ function findBinaryOnPath(names: string[], extraCandidates: string[] = []): stri
   return null;
 }
 
+const cliDetectCache = new Map<
+  string,
+  { checkedAt: number; result: { available: boolean; version: string; binaryPath: string | null } }
+>();
+
 export function detectCliBinary(
   cli: "claude" | "codex" | "opencode",
   explicitPath?: string
 ): { available: boolean; version: string; binaryPath: string | null } {
+  const cacheKey = `${cli}::${explicitPath?.trim() || ""}`;
+  const cached = cliDetectCache.get(cacheKey);
+  if (cached && Date.now() - cached.checkedAt < 30_000) {
+    return cached.result;
+  }
+
   const home = os.homedir();
   const extras: string[] = [];
   if (explicitPath?.trim()) extras.push(explicitPath.trim());
@@ -50,14 +61,22 @@ export function detectCliBinary(
   }
 
   const bin = findBinaryOnPath([cli], extras);
-  if (!bin) return { available: false, version: "not-installed", binaryPath: null };
+  if (!bin) {
+    const res = { available: false, version: "not-installed", binaryPath: null };
+    cliDetectCache.set(cacheKey, { checkedAt: Date.now(), result: res });
+    return res;
+  }
 
   try {
     const out = execFileSync(bin, ["--version"], { encoding: "utf8", timeout: 3500, windowsHide: true });
     const match = out.match(/(\d+\.\d+\.\d+)/);
-    return { available: true, version: match?.[1] ?? out.trim().slice(0, 32), binaryPath: bin };
+    const res = { available: true, version: match?.[1] ?? out.trim().slice(0, 32), binaryPath: bin };
+    cliDetectCache.set(cacheKey, { checkedAt: Date.now(), result: res });
+    return res;
   } catch {
-    return { available: true, version: "installed", binaryPath: bin };
+    const res = { available: true, version: "installed", binaryPath: bin };
+    cliDetectCache.set(cacheKey, { checkedAt: Date.now(), result: res });
+    return res;
   }
 }
 
@@ -109,29 +128,59 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
     "--model", modelToSend
   ];
   if (input.effort) {
-    args.push("--effort", input.effort === "xhigh" ? "max" : input.effort);
+    args.push("--effort", input.effort);
   }
   if (input.runtimeSessionId) {
     args.push("--resume", input.runtimeSessionId);
   }
   if (input.systemContext?.trim()) {
-    args.push("--append-system-prompt", input.systemContext.trim());
+    // Cap appended system prompt length safely for Windows CreateProcess limits
+    args.push("--append-system-prompt", input.systemContext.trim().slice(0, 8000));
   }
   if (input.enableTools === false) {
-    args.push("--tools", "");
+    args.push("--permission-mode", "plan", "--max-turns", "1");
   } else {
-    args.push("--permission-mode", "acceptEdits");
+    const cliPerm =
+      input.permissionMode === "review"
+        ? "plan"
+        : input.permissionMode === "full"
+          ? "bypassPermissions"
+          : "acceptEdits";
+    args.push("--permission-mode", cliPerm);
   }
 
   const childEnv: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(childEnv)) {
     if (key.startsWith("ELECTRON_")) delete childEnv[key];
   }
-  if (input.baseUrl) childEnv.ANTHROPIC_BASE_URL = input.baseUrl;
+  if (input.baseUrl) {
+    // Claude Code CLI appends /v1/messages itself, so strip any OpenAI-style /v1 suffix
+    const cleanBase = input.baseUrl
+      .trim()
+      .replace(/\/v1(\/(messages|chat\/completions))?\/?$/i, "")
+      .replace(/\/+$/, "");
+    if (cleanBase) childEnv.ANTHROPIC_BASE_URL = cleanBase;
+  }
   if (input.apiKey) childEnv.ANTHROPIC_AUTH_TOKEN = input.apiKey;
   if (input.caCertPath) childEnv.NODE_EXTRA_CA_CERTS = input.caCertPath;
 
+  // If continuing a conversation that started on a different model/runtime, carry prior turns into stdin
+  let promptToSend = input.prompt;
+  if (!input.runtimeSessionId && input.history && input.history.length > 0) {
+    const recent = input.history
+      .slice(-10)
+      .filter((m) => m.content.trim())
+      .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content.trim().slice(0, 3000)}`)
+      .join("\n\n");
+    if (recent) {
+      promptToSend = `Prior conversation context:\n${recent}\n\nCurrent user message:\n${input.prompt}`;
+    }
+  }
+
   const startedAt = Date.now();
+  let firstTokenAt: number | undefined;
+  let sawThinkingStatus = false;
+  let sawStreamingStatus = false;
   let runtimeSessionId: string | undefined;
   let streamedText = "";
   let streamedThinking = "";
@@ -207,9 +256,19 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
         if (ev.type === "content_block_delta" && ev.delta && typeof ev.delta === "object") {
           const d = ev.delta as Record<string, unknown>;
           if (d.type === "thinking_delta" && typeof d.thinking === "string") {
+            if (!firstTokenAt) firstTokenAt = Date.now();
+            if (!sawThinkingStatus) {
+              sawThinkingStatus = true;
+              input.onEvent({ type: "status", status: "thinking", detail: "Reasoning" });
+            }
             streamedThinking += d.thinking;
             input.onEvent({ type: "thinking.delta", text: d.thinking });
           } else if (d.type === "text_delta" && typeof d.text === "string") {
+            if (!firstTokenAt) firstTokenAt = Date.now();
+            if (!sawStreamingStatus) {
+              sawStreamingStatus = true;
+              input.onEvent({ type: "status", status: "streaming" });
+            }
             streamedText += d.text;
             input.onEvent({ type: "text.delta", text: d.text });
           }
@@ -226,6 +285,7 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
           if (b.type === "tool_use" && typeof b.id === "string" && typeof b.name === "string") {
             if (!activeTools.has(b.id)) {
               activeTools.set(b.id, { name: b.name, startedAt: Date.now() });
+              input.onEvent({ type: "status", status: "running_tool", detail: b.name });
               input.onEvent({
                 type: "tool.start",
                 callId: b.id,
@@ -301,7 +361,7 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
       }
     });
 
-    child.stdin.write(input.prompt, "utf8");
+    child.stdin.write(promptToSend, "utf8");
     child.stdin.end();
 
     child.on("error", (err) => {
@@ -329,7 +389,7 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
         cacheReadTokens,
         cacheWriteTokens,
         costUsd,
-        ttftMs,
+        ttftMs: ttftMs ?? (firstTokenAt ? firstTokenAt - startedAt : undefined),
         durationMs: durationMs ?? Date.now() - startedAt
       });
     });

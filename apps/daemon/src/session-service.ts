@@ -805,7 +805,7 @@ export class SessionService {
 
       const result = await runAgentTurn({
         sessionId: session.id,
-        runtimeSessionId: session.runtimeSessionId ?? undefined,
+        runtimeSessionId: resolved.protocol === "cli" ? (session.runtimeSessionId ?? undefined) : undefined,
         runtime: resolved.runtime,
         protocol: resolved.protocol,
         modelId,
@@ -815,6 +815,7 @@ export class SessionService {
         systemContext,
         workspaceDir: session.workspaceDir,
         effort,
+        permissionMode,
         enableTools: true,
         tools,
         baseUrl: resolved.provider?.baseUrl ?? "",
@@ -829,6 +830,12 @@ export class SessionService {
       if (result.runtimeSessionId) {
         this.db.prepare("UPDATE sessions SET runtime_session_id = ?, updated_at = ? WHERE id = ?").run(
           result.runtimeSessionId,
+          new Date().toISOString(),
+          session.id
+        );
+      } else if (session.runtimeSessionId && result.runtime !== "claude-code") {
+        // Clear stale CLI session id after a turn on a different model so returning to Claude carries full history
+        this.db.prepare("UPDATE sessions SET runtime_session_id = NULL, updated_at = ? WHERE id = ?").run(
           new Date().toISOString(),
           session.id
         );
@@ -902,10 +909,13 @@ export class SessionService {
       prompt,
       workspaceDir: session.workspaceDir,
       effort: "high",
+      permissionMode: "review",
       enableTools: false,
       baseUrl: resolved.provider?.baseUrl ?? "",
       apiKey: resolved.provider?.apiKey ?? "",
       customHeaders: resolved.provider?.customHeaders,
+      caCertPath: resolved.provider?.caCertPath ?? undefined,
+      allowInsecureTls: resolved.provider?.allowInsecureTls,
       onEvent: input.onEvent
     });
     return { text: res.text };
@@ -1001,11 +1011,14 @@ export class SessionService {
       systemContext,
       workspaceDir: input.workspaceDir || process.cwd(),
       effort: input.effort,
+      permissionMode: input.permissionMode,
       enableTools: true,
       tools,
       baseUrl: resolved.provider?.baseUrl ?? "",
       apiKey: resolved.provider?.apiKey ?? "",
       customHeaders: resolved.provider?.customHeaders,
+      caCertPath: resolved.provider?.caCertPath ?? undefined,
+      allowInsecureTls: resolved.provider?.allowInsecureTls,
       onEvent: () => {}
     });
 

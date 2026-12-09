@@ -1,4 +1,4 @@
-import type { EffortLevel, NormalizedAgentEvent, ProviderProtocol, RuntimeId } from "@babel-harness/contracts";
+import type { EffortLevel, NormalizedAgentEvent, PermissionMode, ProviderProtocol, RuntimeId } from "@babel-harness/contracts";
 
 export interface ConversationMessage {
   role: "user" | "assistant";
@@ -24,6 +24,7 @@ export interface AdapterRunInput {
   systemContext?: string;
   workspaceDir: string;
   effort?: EffortLevel;
+  permissionMode?: PermissionMode;
   maxOutputTokens?: number;
   contextTokens?: number;
   enableTools?: boolean;

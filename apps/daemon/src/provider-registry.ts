@@ -145,6 +145,10 @@ interface ProviderRow {
   updated_at: string;
 }
 
+function isClaudeCodeGatewayModel(modelId: string): boolean {
+  return /^claude\s*code\s*api\//i.test(modelId.trim());
+}
+
 export class ProviderRegistry {
   private readonly discoveredCache = new Map<string, { fetchedAt: number; models: CatalogModel[] }>();
 
@@ -341,6 +345,7 @@ export class ProviderRegistry {
         });
         if (res.ok) {
           const data = (await res.json()) as { data?: Array<{ id?: string; name?: string }> };
+          const claudeCliAvailable = detectCliBinary("claude").available;
           for (const m of (data.data ?? []).slice(0, 60)) {
             if (!m.id) continue;
             discovered.push({
@@ -350,7 +355,8 @@ export class ProviderRegistry {
               provider: provider.name,
               providerKind: provider.kind,
               kind: "fixed",
-              defaultRuntime: preset.runtime,
+              defaultRuntime:
+                claudeCliAvailable && isClaudeCodeGatewayModel(m.id) ? "claude-code" : preset.runtime,
               trustTier: provider.trustTier,
               supportsTools: true
             });
@@ -378,6 +384,7 @@ export class ProviderRegistry {
       }
 
       const modelIds = p.defaultModels.length > 0 ? p.defaultModels : preset.models.map((m) => m.id);
+      const claudeCliAvailable = p.kind === "custom-gateway" ? detectCliBinary("claude").available : false;
       for (const rawId of modelIds) {
         const meta = preset.models.find((m) => m.id === rawId);
         out.push({
@@ -387,7 +394,8 @@ export class ProviderRegistry {
           provider: p.name,
           providerKind: p.kind,
           kind: "fixed",
-          defaultRuntime: preset.runtime,
+          defaultRuntime:
+            claudeCliAvailable && isClaudeCodeGatewayModel(rawId) ? "claude-code" : preset.runtime,
           trustTier: p.trustTier,
           contextTokens: meta?.contextTokens ?? 128000,
           maxOutputTokens: meta?.maxOutputTokens ?? 32768,
@@ -434,6 +442,20 @@ export class ProviderRegistry {
       }
       const provider = this.getById(providerId);
       if (provider) {
+        // Route gateway models backed by Claude Code OAuth (e.g. "Claude Code API/*")
+        // through the official local Claude Code CLI binary when installed.
+        if (
+          provider.kind === "custom-gateway" &&
+          isClaudeCodeGatewayModel(upstreamModelId) &&
+          detectCliBinary("claude").available
+        ) {
+          return {
+            provider,
+            upstreamModelId,
+            runtime: "claude-code",
+            protocol: "cli"
+          };
+        }
         return {
           provider,
           upstreamModelId,
