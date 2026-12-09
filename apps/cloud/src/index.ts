@@ -281,17 +281,17 @@ export function createBabelCloudServer(overrides?: Partial<CloudServerConfig>) {
         });
       }
 
-      // Auth
+      // Auth (supports both username e.g. "anthony.sforzin" and email)
       if (pathname === "/api/auth/register" && req.method === "POST") {
         const body = await readJson(req);
-        const email = String(body.email || "").trim().toLowerCase();
+        const email = String(body.username || body.email || "").trim().toLowerCase();
         const password = String(body.password || "");
         const name = String(body.name || email.split("@")[0] || "Developer").trim();
-        if (!email.includes("@") || password.length < 8) {
-          return sendJson(res, 400, { error: "Valid email and password (min 8 characters) are required." });
+        if (email.length < 3 || /\s/.test(email) || password.length < 8) {
+          return sendJson(res, 400, { error: "Valid username/email (min 3 chars, no spaces) and password (min 8 characters) are required." });
         }
         const exists = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
-        if (exists) return sendJson(res, 409, { error: "Account already exists for this email." });
+        if (exists) return sendJson(res, 409, { error: "Account already exists for this username or email." });
 
         const userCountRow = db.prepare("SELECT COUNT(*) as c FROM users").get() as { c: number };
         const isFirstUser = (userCountRow?.c ?? 0) === 0;
@@ -309,11 +309,11 @@ export function createBabelCloudServer(overrides?: Partial<CloudServerConfig>) {
 
       if (pathname === "/api/auth/login" && req.method === "POST") {
         const body = await readJson(req);
-        const email = String(body.email || "").trim().toLowerCase();
+        const email = String(body.username || body.email || "").trim().toLowerCase();
         const password = String(body.password || "");
         const row = db.prepare("SELECT * FROM users WHERE email = ?").get(email) as Record<string, unknown> | undefined;
         if (!row || !verifyPassword(password, String(row.password_hash || ""))) {
-          return sendJson(res, 401, { error: "Invalid email or password." });
+          return sendJson(res, 401, { error: "Invalid username/email or password." });
         }
         return sendJson(res, 200, { token: issueToken(String(row.id)), account: rowToAccount(row) });
       }

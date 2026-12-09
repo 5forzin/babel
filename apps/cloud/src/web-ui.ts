@@ -209,7 +209,7 @@ export function renderCloudPortalHtml(publicUrl: string): string {
     <div class="modal">
       <h3 id="authTitle" style="margin:0">Sign in to Babel Cloud</h3>
       <input id="authName" class="input hidden" placeholder="Your name" />
-      <input id="authEmail" class="input" type="email" placeholder="Email" />
+      <input id="authEmail" class="input" type="text" placeholder="Username or email" />
       <input id="authPass" class="input" type="password" placeholder="Password (min 8 chars)" />
       <div id="authErr" style="color:#f87171;font-size:12px"></div>
       <div style="display:flex;justify-content:space-between;align-items:center">

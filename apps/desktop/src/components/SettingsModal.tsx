@@ -1280,7 +1280,7 @@ export function SettingsModal() {
                         {authMode === "register" && (
                           <input value={authName} onChange={(e) => setAuthName(e.target.value)} placeholder="Your name" className="babel-input h-9 px-3 text-[13px] sm:col-span-2" />
                         )}
-                        <input type="email" value={authEmail} onChange={(e) => setAuthEmail(e.target.value)} placeholder="Email" className="babel-input h-9 px-3 text-[13px]" />
+                        <input type="text" value={authEmail} onChange={(e) => setAuthEmail(e.target.value)} placeholder="Username or email" className="babel-input h-9 px-3 text-[13px]" />
                         <input type="password" value={authPass} onChange={(e) => setAuthPass(e.target.value)} placeholder="Password (min 8 chars)" className="babel-input h-9 px-3 text-[13px]" />
                       </div>
                       <div className="flex justify-end">
