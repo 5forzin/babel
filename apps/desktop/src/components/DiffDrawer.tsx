@@ -22,7 +22,7 @@ export function DiffDrawer({ embedded = false, onBackToMenu }: { embedded?: bool
   const files = workspaceGit?.changedFiles ?? [];
 
   return (
-    <aside className="sheet anim-drawer-in flex w-[clamp(360px,42%,640px)] shrink-0 flex-col">
+    <aside className={`sheet flex shrink-0 flex-col ${embedded ? "h-full w-full" : "anim-drawer-in w-[clamp(360px,42%,640px)]"}`}>
       <div className="flex h-10 shrink-0 items-center justify-between border-b border-hairline p-1 pl-2">
         <div className="flex items-center gap-1.5">
           {onBackToMenu && <RightSidebarBackButton onClick={onBackToMenu} />}

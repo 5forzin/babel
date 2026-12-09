@@ -141,9 +141,70 @@
     min-height: 0;
     min-width: 0;
     gap: 6px;
-    padding: 0 6px 6px 6px;
+    padding: 2px 6px 6px 6px;
   }
   .shell[data-rail="open"] .workspace { padding-left: 0; }
+
+  /* Silky-smooth width + glide slots for inline Overview card and Right Sidebar */
+  .overview-slot {
+    width: 0px;
+    flex-shrink: 0;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
+    will-change: width, opacity;
+    transition:
+      width 340ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .overview-slot[data-open="true"] {
+    width: 312px;
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .overview-slot__inner {
+    width: 312px;
+    height: 100%;
+    transform: translateX(16px) scale(0.985);
+    transform-origin: top right;
+    transition: transform 340ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .overview-slot[data-open="true"] .overview-slot__inner {
+    transform: translateX(0) scale(1);
+  }
+
+  .right-rail-slot {
+    width: 0px;
+    flex-shrink: 0;
+    overflow: hidden;
+    opacity: 0;
+    margin-left: -6px;
+    pointer-events: none;
+    will-change: width, opacity;
+    transition:
+      width 340ms cubic-bezier(0.22, 1, 0.36, 1),
+      margin-left 340ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .right-rail-slot[data-open="true"] {
+    width: 312px;
+    margin-left: 0px;
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .right-rail-slot[data-open="true"][data-wide="true"] {
+    width: clamp(400px, 44%, 680px);
+  }
+  .right-rail-slot__inner {
+    width: 100%;
+    min-width: 312px;
+    height: 100%;
+    transform: translateX(18px);
+    transition: transform 340ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .right-rail-slot[data-open="true"] .right-rail-slot__inner {
+    transform: translateX(0);
+  }
 
   .sheet {
     position: relative;

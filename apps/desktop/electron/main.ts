@@ -114,7 +114,7 @@ async function createWindow(): Promise<void> {
     ...(isWin
       ? {
           titleBarStyle: "hidden" as const,
-          titleBarOverlay: { color: "#0D0E11", symbolColor: "#A2A5AA", height: 44 }
+          titleBarOverlay: { color: "#0D0E11", symbolColor: "#A2A5AA", height: 38 }
         }
       : isMac
         ? {
@@ -207,6 +207,21 @@ ipcMain.handle("workspace:pick-folder", async () => {
   });
   if (result.canceled || result.filePaths.length === 0) return null;
   return result.filePaths[0];
+});
+
+ipcMain.handle("window:set-titlebar-overlay", (_ev, opts: { color: string; symbolColor: string }) => {
+  if (process.platform === "win32" && mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.setTitleBarOverlay({
+        color: opts.color,
+        symbolColor: opts.symbolColor,
+        height: 38
+      });
+    } catch {
+      /* ignore */
+    }
+  }
+  return true;
 });
 
 ipcMain.handle("app:info", () => ({

@@ -14,6 +14,8 @@ contextBridge.exposeInMainWorld("babelDesktop", {
   serverUrl: bootConfig.serverUrl || `http://127.0.0.1:${process.env.PORT || "8780"}`,
   apiToken: bootConfig.apiToken || "",
   pickFolder: (): Promise<string | null> => ipcRenderer.invoke("workspace:pick-folder"),
+  setTitleBarOverlay: (color: string, symbolColor: string): Promise<boolean> =>
+    ipcRenderer.invoke("window:set-titlebar-overlay", { color, symbolColor }),
   getAppInfo: (): Promise<{
     platform: string;
     appVersion: string;

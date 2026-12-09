@@ -106,7 +106,7 @@ export function BrowserPane({ embedded = false, onBackToMenu }: { embedded?: boo
   };
 
   return (
-    <aside className="sheet anim-drawer-in flex w-[clamp(380px,46%,720px)] shrink-0 flex-col">
+    <aside className={`sheet flex shrink-0 flex-col ${embedded ? "h-full w-full" : "anim-drawer-in w-[clamp(380px,46%,720px)]"}`}>
       <div className="flex h-10 shrink-0 items-center justify-between gap-1 border-b border-hairline px-2">
         <div className="flex items-center gap-0.5">
           {onBackToMenu && <RightSidebarBackButton onClick={onBackToMenu} />}

@@ -326,12 +326,43 @@ export const babelApi = {
   }
 };
 
+export function prettifyModelLabel(raw: string): string {
+  const afterColon = raw.includes("::") ? raw.split("::").slice(1).join("::") : raw;
+  const segment = afterColon.includes("/") ? afterColon.split("/").pop() || afterColon : afterColon;
+  const cleaned = segment.replace(/^~/, "").trim();
+  if (!cleaned) return raw;
+  if (/^auto$/i.test(cleaned)) return "Auto (Fusion)";
+  if (/^ccr-free$/i.test(cleaned)) return "CCR Free";
+
+  // Turn slugged IDs like claude-sonnet-5-5, gpt-6.2-sol, grok-4.7-build-fast into clean titles
+  if (/^[a-z0-9._-]+$/i.test(cleaned) && cleaned.includes("-")) {
+    const tokens = cleaned
+      .replace(/(\d+)-(\d+)(?!\d)/g, "$1.$2")
+      .split("-")
+      .filter(Boolean)
+      .map((tok) => {
+        const lower = tok.toLowerCase();
+        if (lower === "gpt") return "GPT";
+        if (lower === "ccr") return "CCR";
+        if (lower === "cli") return "CLI";
+        if (lower === "api") return "API";
+        if (lower === "for" || lower === "of") return lower;
+        if (lower === "deepseek") return "DeepSeek";
+        if (lower === "latest") return "";
+        if (/^[a-z]/.test(tok)) return tok[0].toUpperCase() + tok.slice(1);
+        return tok;
+      })
+      .filter(Boolean);
+    return tokens.join(" ").replace(/^GPT (\d)/, "GPT-$1");
+  }
+  return cleaned;
+}
+
 export function formatModelShortName(modelId: string, models?: CatalogModel[]): string {
   if (!modelId) return "Select model";
   const found = models?.find((m) => m.id === modelId);
-  if (found) return found.label;
-  const parts = modelId.split("::");
-  return parts[parts.length - 1] || modelId;
+  if (found) return prettifyModelLabel(found.label);
+  return prettifyModelLabel(modelId);
 }
 
 export function formatTokens(n?: number | null): string {

@@ -25,8 +25,6 @@ export function OverviewPopover() {
   const selectSession = useBabelStore((s) => s.selectSession);
   const createNewSession = useBabelStore((s) => s.createNewSession);
 
-  if (!overviewOpen) return null;
-
   const changedCount = workspaceGit?.changedFiles.length ?? 0;
   const remoteNodes = nodes.filter((n) => !n.isLocal);
   const runningSession =
@@ -34,10 +32,11 @@ export function OverviewPopover() {
   const activeTaskCount = (runningSession ? 1 : 0) + streaming.subagents.length + automationRuns.length;
 
   return (
-    <aside
-      aria-label="Workspace Overview"
-      className="anim-drawer-in flex w-[312px] shrink-0 flex-col overflow-y-auto pt-4 pr-3.5 pb-4 pl-2 select-none"
-    >
+    <div className="overview-slot" data-open={overviewOpen ? "true" : "false"} aria-hidden={!overviewOpen}>
+      <aside
+        aria-label="Workspace Overview"
+        className="overview-slot__inner flex flex-col overflow-y-auto pt-4 pr-3.5 pb-4 pl-2 select-none"
+      >
       <div className="overflow-hidden rounded-[14px] border border-hairline bg-surface-2/45">
         {/* Header + Primary Actions */}
         <div className="border-b border-hairline px-2 pt-2.5 pb-2">
@@ -223,5 +222,6 @@ export function OverviewPopover() {
         </div>
       </div>
     </aside>
+    </div>
   );
 }

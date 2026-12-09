@@ -84,6 +84,16 @@ function applyUiPrefsToDom(prefs: UiPreferences): "dark" | "light" {
   el.dataset.contrast = prefs.contrast;
   el.dataset.darkPreset = prefs.darkPreset;
   el.style.setProperty("--app-font-size", `${prefs.fontSize}px`);
+
+  const bgMap: Record<DarkPreset, string> = {
+    obsidian: "#0D0E11",
+    pitch: "#070708",
+    slate: "#0F131A"
+  };
+  const overlayBg = resolved === "light" ? "#F3F4F6" : bgMap[prefs.darkPreset];
+  const overlaySymbol = resolved === "light" ? "#4B5563" : "#A2A5AA";
+  void window.babelDesktop?.setTitleBarOverlay?.(overlayBg, overlaySymbol);
+
   return resolved;
 }
 

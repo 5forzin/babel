@@ -1,5 +1,5 @@
 import type { PermissionMode } from "@babel-harness/contracts";
-import { Check, ChevronDown, Eye, Info, Lock, Shield, ShieldAlert } from "lucide-react";
+import { Check, ChevronDown, Eye, Lock, Shield, ShieldAlert } from "lucide-react";
 import React, { useRef } from "react";
 import { useBabelStore } from "../store/useBabelStore";
 import { AnchoredPopover } from "./AnchoredPopover";
@@ -13,10 +13,10 @@ export interface PermissionOption {
 }
 
 export const PERMISSION_OPTIONS: PermissionOption[] = [
-  { id: "review", label: "Review", triggerLabel: "Review", description: "Read-only; every edit or command asks first.", icon: Eye },
-  { id: "ask", label: "Standard", triggerLabel: "Standard", description: "Asks before sensitive writes or shell actions.", icon: Lock },
-  { id: "auto", label: "Auto", triggerLabel: "Auto", description: "Edits files and invokes safe tools automatically.", icon: Shield },
-  { id: "full", label: "Turbo", triggerLabel: "Turbo", description: "Full autonomy across workspace tools and nodes.", icon: ShieldAlert }
+  { id: "review", label: "Review", triggerLabel: "Review", description: "Read-only · asks before any edit", icon: Eye },
+  { id: "ask", label: "Standard", triggerLabel: "Standard", description: "Asks before writes or shell runs", icon: Lock },
+  { id: "auto", label: "Auto", triggerLabel: "Auto", description: "Edits files & runs safe tools", icon: Shield },
+  { id: "full", label: "Turbo", triggerLabel: "Turbo", description: "Full autonomy across workspace", icon: ShieldAlert }
 ];
 
 export function PermissionPicker({ onSelectDone }: { onSelectDone?: () => void }) {
@@ -40,30 +40,27 @@ export function PermissionPicker({ onSelectDone }: { onSelectDone?: () => void }
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setComposerPopover(open ? null : "mode")}
-        className={`flex h-8 min-w-0 shrink items-center gap-2 rounded-ctl px-2 text-[13px] leading-none transition-[background-color,color] duration-120 ease-snappy ${
+        className={`flex h-8 min-w-0 shrink items-center gap-1.5 rounded-ctl px-2 text-[12.5px] leading-none transition-[background-color,color] duration-120 ease-snappy ${
           open ? "bg-active text-ink-1" : "text-ink-2 hover:bg-hover hover:text-ink-1"
         }`}
       >
         <TriggerIcon className="h-3.5 w-3.5 shrink-0 text-ink-2" strokeWidth={1.65} />
-        <span className="truncate">{current.triggerLabel}</span>
-        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-ink-3" strokeWidth={1.6} />
+        <span className="truncate font-medium">{current.triggerLabel}</span>
+        <ChevronDown className="h-3 w-3 shrink-0 text-ink-3" strokeWidth={1.7} />
       </button>
 
       <AnchoredPopover
         open={open}
         anchorRef={triggerRef}
         onClose={() => setComposerPopover(null)}
-        width={340}
-        maxHeight={340}
-        minSpaceAbove={240}
-        ariaLabel="Session permission mode"
+        width={248}
+        maxHeight={260}
+        minSpaceAbove={200}
+        ariaLabel="Agent permission mode"
       >
-        <div role="listbox" className="p-2">
-          <div className="flex items-center gap-2 px-3 pb-2 pt-1 text-[12px] font-medium text-ink-3">
-            <span>This conversation</span>
-            <Info className="h-3.5 w-3.5" strokeWidth={1.6} />
-          </div>
-          <div className="space-y-1">
+        <div role="listbox" className="p-1.5 select-none">
+          <div className="px-2 pb-1.5 pt-1 text-[11px] font-medium text-ink-3">Agent Mode</div>
+          <div className="space-y-0.5">
             {PERMISSION_OPTIONS.map((opt) => {
               const Icon = opt.icon;
               const selected = opt.id === permissionMode;
@@ -79,27 +76,30 @@ export function PermissionPicker({ onSelectDone }: { onSelectDone?: () => void }
                     setComposerPopover(null);
                     onSelectDone?.();
                   }}
-                  className="flex w-full items-center justify-between gap-3 rounded-ctl px-3 py-2 text-left transition-colors hover:bg-hover"
+                  className={`flex w-full items-center justify-between gap-2 rounded-ctl px-2 py-1.5 text-left transition-colors ${
+                    selected ? "bg-surface-2" : "hover:bg-hover"
+                  }`}
                 >
-                  <div className="flex min-w-0 items-center gap-3">
-                    <Icon className={`h-4 w-4 shrink-0 ${selected ? "text-ink-1" : "text-ink-2"}`} strokeWidth={1.65} />
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <Icon
+                      className={`h-3.5 w-3.5 shrink-0 ${selected ? "text-ink-1" : "text-ink-3"}`}
+                      strokeWidth={1.7}
+                    />
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className={`text-[13px] leading-[18px] ${selected ? "font-semibold text-ink-1" : "font-medium text-ink-1/85"}`}>
+                      <div className="flex items-center gap-1.5">
+                        <span className={`text-[12.5px] leading-[16px] ${selected ? "font-medium text-ink-1" : "text-ink-1/85"}`}>
                           {opt.label}
                         </span>
                         {isDefault && (
-                          <span className="rounded-full border border-hairline bg-surface-2 px-2 py-0.5 text-[10px] leading-none text-ink-3">
+                          <span className="rounded-full bg-surface-3 px-1.5 py-0.5 text-[9.5px] leading-none text-ink-3">
                             Default
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 text-[12px] leading-[16px] text-ink-3">{opt.description}</div>
+                      <div className="truncate text-[11px] leading-[15px] text-ink-3">{opt.description}</div>
                     </div>
                   </div>
-                  <span className="flex w-4 shrink-0 justify-center">
-                    {selected && <Check className="h-4 w-4 text-ink-1" strokeWidth={1.8} />}
-                  </span>
+                  {selected && <Check className="h-3.5 w-3.5 shrink-0 text-ink-1" strokeWidth={2} />}
                 </button>
               );
             })}

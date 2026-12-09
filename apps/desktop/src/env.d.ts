@@ -6,6 +6,7 @@ interface BabelDesktopBridge {
   serverUrl: string;
   apiToken: string;
   pickFolder: () => Promise<string | null>;
+  setTitleBarOverlay?: (color: string, symbolColor: string) => Promise<boolean>;
   getAppInfo: () => Promise<{
     platform: string;
     appVersion: string;

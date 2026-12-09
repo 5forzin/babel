@@ -53,17 +53,7 @@ export function RightSidebar() {
     return remoteNodes.filter((n) => n.name.toLowerCase().includes(q) || n.endpoint.toLowerCase().includes(q));
   }, [remoteNodes, q]);
 
-  if (!rightSidebarOpen) return null;
-
-  if (rightSidebarMode === "browser") {
-    return <BrowserPane embedded onBackToMenu={() => setRightSidebarMode("menu")} />;
-  }
-  if (rightSidebarMode === "diff") {
-    return <DiffDrawer embedded onBackToMenu={() => setRightSidebarMode("menu")} />;
-  }
-  if (rightSidebarMode === "review") {
-    return <ReviewDrawer embedded onBackToMenu={() => setRightSidebarMode("menu")} />;
-  }
+  const isWide = rightSidebarMode !== "menu";
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -126,7 +116,21 @@ export function RightSidebar() {
     : null;
 
   return (
-    <aside className="sheet anim-drawer-in flex w-[310px] shrink-0 flex-col select-none">
+    <div
+      className="right-rail-slot"
+      data-open={rightSidebarOpen ? "true" : "false"}
+      data-wide={isWide ? "true" : "false"}
+      aria-hidden={!rightSidebarOpen}
+    >
+      <div className="right-rail-slot__inner flex">
+        {rightSidebarOpen && rightSidebarMode === "browser" ? (
+          <BrowserPane embedded onBackToMenu={() => setRightSidebarMode("menu")} />
+        ) : rightSidebarOpen && rightSidebarMode === "diff" ? (
+          <DiffDrawer embedded onBackToMenu={() => setRightSidebarMode("menu")} />
+        ) : rightSidebarOpen && rightSidebarMode === "review" ? (
+          <ReviewDrawer embedded onBackToMenu={() => setRightSidebarMode("menu")} />
+        ) : (
+          <aside className="sheet flex h-full w-full flex-col select-none">
       {/* Top Search / URL Pill Bar */}
       <div className="flex items-center gap-1.5 px-3 pt-3 pb-2">
         <form
@@ -330,6 +334,9 @@ export function RightSidebar() {
         </div>
       </div>
     </aside>
+        )}
+      </div>
+    </div>
   );
 }
 
