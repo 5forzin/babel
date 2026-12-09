@@ -12,12 +12,65 @@ import {
   Server,
   X
 } from "lucide-react";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { formatDuration, formatModelShortName, formatTokens, type MessageRecord, type StoredToolCall } from "../lib/api";
 import { useBabelStore } from "../store/useBabelStore";
 import { Composer } from "./Composer";
 import { MarkdownView } from "./MarkdownView";
 import { ThinkingOrbit } from "./ThinkingIndicator";
+
+const TIME_GREETINGS = {
+  lateNight: [
+    "Quiet hours. What are we shipping tonight?",
+    "Burning the midnight oil?",
+    "Late night build — where do we start?",
+    "Midnight focus. What's on your mind?",
+    "Still up? Let's craft something sharp."
+  ],
+  morning: [
+    "Good morning. What are we building today?",
+    "Fresh start — what's first on the board?",
+    "Morning. Ready to ship something great?",
+    "New day, clean slate. Where do we begin?",
+    "Coffee in hand. What are we tackling?"
+  ],
+  afternoon: [
+    "Good afternoon. What's next on the list?",
+    "Keeping the momentum — what are we building?",
+    "Afternoon sprint. What can I help you ship?",
+    "Deep in the flow — where should we dive in?",
+    "What are we crafting this afternoon?"
+  ],
+  evening: [
+    "Good evening. Wrapping up or starting fresh?",
+    "Evening session — what are we working on?",
+    "Quiet evening. What should we build next?",
+    "One more push before calling it a day?",
+    "How can I help this evening?"
+  ],
+  night: [
+    "Night owl mode. What are we creating?",
+    "Late session — let's make it count.",
+    "Winding down or shipping one last thing?",
+    "Night build. Where do we pick up?",
+    "What are we building tonight?"
+  ]
+} as const;
+
+function pickGreetingForNow(): string {
+  const hour = new Date().getHours();
+  const bucket =
+    hour < 5
+      ? TIME_GREETINGS.lateNight
+      : hour < 12
+        ? TIME_GREETINGS.morning
+        : hour < 18
+          ? TIME_GREETINGS.afternoon
+          : hour < 22
+            ? TIME_GREETINGS.evening
+            : TIME_GREETINGS.night;
+  return bucket[Math.floor(Math.random() * bucket.length)] ?? bucket[0];
+}
 
 const SUGGESTION_CHIPS = [
   {
@@ -267,6 +320,7 @@ const MessageItem = React.memo(function MessageItem({
 
 export function ChatCanvas() {
   const manifest = useBabelStore((s) => s.manifest);
+  const activeSessionId = useBabelStore((s) => s.activeSessionId);
   const messages = useBabelStore((s) => s.messages);
   const streaming = useBabelStore((s) => s.streaming);
   const showMetrics = useBabelStore((s) => s.showMetrics);
@@ -283,6 +337,7 @@ export function ChatCanvas() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const isEmpty = messages.length === 0 && !streaming.active;
   const changedCount = workspaceGit?.changedFiles.length ?? 0;
+  const emptyHeading = useMemo(() => pickGreetingForNow(), [activeSessionId, isEmpty]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -314,8 +369,8 @@ export function ChatCanvas() {
             </div>
           )}
 
-          <h1 className="mb-8 text-center text-[28px] font-medium leading-[36px] tracking-[-0.025em] text-ink-1">
-            What are we building?
+          <h1 className="mb-8 text-center text-[27px] font-normal leading-[35px] tracking-[-0.02em] text-ink-1/95">
+            {emptyHeading}
           </h1>
 
           <Composer autoFocus />
