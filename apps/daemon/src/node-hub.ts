@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import os from "node:os";
 import type { DatabaseSync } from "node:sqlite";
-import type { NodeTelemetry, NodeTransport, RemoteNodeRecord } from "@babel-harness/contracts";
+import { decodePairingLink, type NodeTelemetry, type NodeTransport, type RemoteNodeRecord } from "@babel-harness/contracts";
 import WebSocket from "ws";
 import type { LocalSecretVault } from "./crypto-vault.js";
 
@@ -154,6 +154,19 @@ export class NodeHubService {
     return this.getNode(id)!;
   }
 
+  pairFromCode(pairingLink: string): RemoteNodeRecord {
+    const payload = decodePairingLink(pairingLink);
+    return this.registerNode({
+      id: payload.nodeId,
+      name: payload.name,
+      endpoint: payload.endpoint,
+      transport: payload.transport,
+      sshTarget: payload.sshTarget ?? null,
+      authToken: payload.authToken,
+      defaultWorkspace: payload.defaultWorkspace ?? null
+    });
+  }
+
   deleteNode(id: string): boolean {
     if (id === "local") return false;
     this.disconnectNode(id);
@@ -194,7 +207,10 @@ export class NodeHubService {
     let wsUrl = row.endpoint;
     let sshTunnel: ChildProcess | undefined;
 
-    if (row.transport === "ssh-tunnel" && row.ssh_target) {
+    if (row.transport === "relay") {
+      const sep = row.endpoint.includes("?") ? "&" : "?";
+      wsUrl = `${row.endpoint}${sep}role=client&nodeId=${encodeURIComponent(row.id)}&token=${encodeURIComponent(token)}`;
+    } else if (row.transport === "ssh-tunnel" && row.ssh_target) {
       const localPort = 18790 + Math.floor(Math.random() * 800);
       const remotePort = Number(new URL(row.endpoint.replace(/^ws/, "http")).port || 8790);
       sshTunnel = spawn(

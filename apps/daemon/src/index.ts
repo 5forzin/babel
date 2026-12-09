@@ -16,6 +16,7 @@ import { BabelModuleHost } from "@babel-harness/sdk";
 import { WebSocketServer } from "ws";
 import { AutomationService } from "./automation-service.js";
 import { BrowserBridge } from "./browser-bridge.js";
+import { CloudClientService } from "./cloud-client.js";
 import { loadDaemonConfig, type DaemonConfig } from "./config.js";
 import { LocalSecretVault } from "./crypto-vault.js";
 import { openBabelDatabase } from "./db.js";
@@ -72,6 +73,7 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
   const browserBridge = new BrowserBridge();
   const terminalService = new TerminalService();
   const nodeHub = new NodeHubService(db, vault, config.defaultWorkspaceDir);
+  const cloudClient = new CloudClientService(db, vault, library, learning, nodeHub);
 
   const moduleHost = new BabelModuleHost({
     stateStore: {
@@ -215,8 +217,69 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         return sendJson(res, 200, {
           manifest: await buildManifest(),
           profile: getProfile(),
+          cloud: cloudClient.getStatus(),
           browserState: browserBridge.getState()
         });
+      }
+
+      // Babel Cloud Account, Plans, Registry, Sync & Managed Relay
+      if (pathname === "/api/cloud/status" && req.method === "GET") {
+        const status = await cloudClient.refreshAccount();
+        return sendJson(res, 200, { cloud: status });
+      }
+      if (pathname === "/api/cloud/hub-url" && req.method === "PATCH") {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, { cloud: cloudClient.setHubUrl(String(body.hubUrl || "")) });
+      }
+      if (pathname === "/api/cloud/register" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const cloud = await cloudClient.register(String(body.email || ""), String(body.password || ""), String(body.name || ""));
+        return sendJson(res, 201, { cloud });
+      }
+      if (pathname === "/api/cloud/login" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const cloud = await cloudClient.login(String(body.email || ""), String(body.password || ""));
+        return sendJson(res, 200, { cloud });
+      }
+      if (pathname === "/api/cloud/logout" && req.method === "POST") {
+        return sendJson(res, 200, { cloud: cloudClient.logout() });
+      }
+      if (pathname === "/api/cloud/redeem" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const cloud = await cloudClient.redeemInvite(String(body.code || ""));
+        return sendJson(res, 200, { cloud });
+      }
+      if (pathname === "/api/cloud/checkout" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const plan = body.plan === "pro" ? "pro" : "plus";
+        return sendJson(res, 200, await cloudClient.createCheckout(plan));
+      }
+      if (pathname === "/api/cloud/registry" && req.method === "GET") {
+        const q = url.searchParams.get("q") || "";
+        return sendJson(res, 200, await cloudClient.searchRegistry(q));
+      }
+      if (pathname === "/api/cloud/registry/install" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const item = await cloudClient.installRegistryItem(String(body.id || ""));
+        return sendJson(res, 200, { item });
+      }
+      if (pathname === "/api/cloud/registry/publish" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const plan = body.requiredPlan === "plus" || body.requiredPlan === "pro" ? body.requiredPlan : "free";
+        const item = await cloudClient.publishLocalItem(String(body.libraryItemId || ""), plan);
+        return sendJson(res, 201, { item });
+      }
+      if (pathname === "/api/cloud/sync" && req.method === "POST") {
+        const result = await cloudClient.syncNow();
+        return sendJson(res, 200, { ...result, cloud: cloudClient.getStatus() });
+      }
+      if (pathname === "/api/cloud/relay/create" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const result = await cloudClient.createManagedRelayNode(
+          String(body.name || "Remote Machine"),
+          typeof body.defaultWorkspace === "string" ? body.defaultWorkspace : undefined
+        );
+        return sendJson(res, 201, { ...result, nodes: nodeHub.listNodes() });
       }
 
       if (pathname === "/api/profile" && (req.method === "GET" || req.method === "PATCH")) {
@@ -460,6 +523,11 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
       if (pathname === "/api/nodes" && req.method === "GET") {
         return sendJson(res, 200, { nodes: nodeHub.listNodes() });
       }
+      if (pathname === "/api/nodes/pair-code" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const node = nodeHub.pairFromCode(String(body.pairingLink || ""));
+        return sendJson(res, 201, { node, nodes: nodeHub.listNodes() });
+      }
       if (pathname === "/api/nodes" && req.method === "POST") {
         const body = await readJsonBody(req);
         if (typeof body.name !== "string" || typeof body.endpoint !== "string") {
@@ -469,7 +537,7 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
           id: typeof body.id === "string" ? body.id : undefined,
           name: body.name,
           endpoint: body.endpoint,
-          transport: (body.transport as "ws" | "wss" | "ssh-tunnel" | "tailscale") ?? "ws",
+          transport: (body.transport as "ws" | "wss" | "ssh-tunnel" | "tailscale" | "relay") ?? "ws",
           sshTarget: typeof body.sshTarget === "string" ? body.sshTarget : null,
           authToken: typeof body.authToken === "string" ? body.authToken : "",
           defaultWorkspace: typeof body.defaultWorkspace === "string" ? body.defaultWorkspace : null

@@ -166,6 +166,15 @@ export function openBabelDatabase(sqlitePath: string): DatabaseSync {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS cloud_session (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      hub_url TEXT NOT NULL DEFAULT 'https://babel.sforzin.dev',
+      token_enc TEXT NOT NULL DEFAULT '',
+      account_json TEXT,
+      last_synced_at TEXT,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS automations (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -209,6 +218,11 @@ export function openBabelDatabase(sqlitePath: string): DatabaseSync {
     INSERT OR IGNORE INTO user_profile (id, name, workspace_name, default_workspace_dir, default_model_id, permission_mode, theme, onboarded, updated_at)
     VALUES (1, 'Developer', 'Babel', '', '', 'ask', 'dark', 0, ?)
   `).run(now);
+
+  db.prepare(`
+    INSERT OR IGNORE INTO cloud_session (id, hub_url, token_enc, account_json, last_synced_at, updated_at)
+    VALUES (1, ?, '', NULL, NULL, ?)
+  `).run(process.env.BABEL_CLOUD_URL?.trim() || "https://babel.sforzin.dev", now);
 
   return db;
 }
