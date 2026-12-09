@@ -12,6 +12,8 @@ export interface DaemonConfig {
   staticDir: string | null;
   authToken: string;
   appVersion: string;
+  embedded?: boolean;
+  trustWorkspaceModules?: boolean;
 }
 
 export function loadDaemonConfig(overrides?: Partial<DaemonConfig>): DaemonConfig {
@@ -26,6 +28,8 @@ export function loadDaemonConfig(overrides?: Partial<DaemonConfig>): DaemonConfi
     defaultWorkspaceDir: overrides?.defaultWorkspaceDir ?? (process.env.BABEL_WORKSPACE?.trim() || process.cwd()),
     staticDir: overrides?.staticDir !== undefined ? overrides.staticDir : (process.env.STATIC_DIR?.trim() || null),
     authToken: overrides?.authToken ?? (process.env.BABEL_TOKEN?.trim() || ""),
-    appVersion: overrides?.appVersion ?? "0.1.0"
+    appVersion: overrides?.appVersion ?? "0.1.0",
+    embedded: overrides?.embedded ?? false,
+    trustWorkspaceModules: overrides?.trustWorkspaceModules ?? process.env.BABEL_TRUST_WORKSPACE === "1"
   };
 }

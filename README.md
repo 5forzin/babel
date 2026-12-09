@@ -28,6 +28,20 @@ To launch the native Electron desktop shell (with embedded WebContentsView brows
 pnpm run dev:electron
 ```
 
+### Babel CLI (Paired Terminal & Multi-Agent Harness)
+
+Babel includes a paired coding CLI (`babel` / `babel-cli`) that automatically connects to your running Babel Desktop daemon (syncing sessions, diffs, and running agents live to the Desktop sidebar) or runs standalone against `~/.babel`.
+
+```bash
+babel                                                         # Interactive TUI with Tab completion, @file, markdown & /swarm
+babel run "Fix failing tests" --model fable --mode full -w    # Headless run in an isolated git worktree
+babel -p "Audit auth" --model opus --effort max --json        # Structured babel.run/v1 JSON envelope for agent spawning
+babel swarm "Build feature X" --preset build --worktree       # Staged Architect -> Implementer -> Reviewer multi-agent pipeline
+babel worktree list                                           # Inspect, diff, merge, or prune isolated agent worktrees
+babel providers add                                           # Configure BYOK or custom gateway providers interactively
+babel doctor                                                  # Verify Node.js, daemon pairing, Claude CLI, providers & worktrees
+```
+
 To pair a remote machine as a Babel Node:
 
 ```bash
@@ -49,6 +63,8 @@ babel/
     source-cyber-intel/# Reference security intelligence knowledge source (NVD, GHSA, CISA KEV)
     source-docs-git/   # Reference documentation & RSS/Atom knowledge source
   apps/
+    cli/               # Paired interactive TUI, headless runner & multi-agent swarm CLI (babel / babel-cli)
+    cloud/             # Optional self-hosted Babel Hub (Auth, Registry Sync & Relay)
     daemon/            # Local-first HTTP + SSE + WebSocket core server with SQLite FTS5
     node/              # Lightweight remote machine daemon & CLI (babel-node)
     desktop/           # Electron + React + Tailwind studio desktop application

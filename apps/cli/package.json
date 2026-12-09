@@ -6,7 +6,8 @@
   "license": "MIT",
   "main": "./dist/bin.js",
   "bin": {
-    "babel": "./dist/bin.js"
+    "babel": "./dist/bin.js",
+    "babel-cli": "./dist/bin.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -15,6 +16,7 @@
   },
   "dependencies": {
     "@babel-harness/contracts": "workspace:*",
-    "@babel-harness/daemon": "workspace:*"
+    "@babel-harness/daemon": "workspace:*",
+    "@babel-harness/secret-guard": "workspace:*"
   }
 }

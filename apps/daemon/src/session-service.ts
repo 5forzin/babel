@@ -19,7 +19,32 @@ import type { NodeHubService } from "./node-hub.js";
 import type { ProjectService } from "./project-service.js";
 import type { ProviderRegistry } from "./provider-registry.js";
 import type { TerminalService } from "./terminal-service.js";
-import { createAgentWorktree, summarizeWorktreeDiff } from "./worktree-service.js";
+import {
+  createAgentWorktree,
+  getStructuredWorktreeDiff,
+  removeAgentWorktree,
+  type StructuredWorktreeDiff
+} from "./worktree-service.js";
+
+export class SessionBusyError extends Error {
+  readonly statusCode = 409;
+  constructor(sessionId: string) {
+    super(`Session "${sessionId}" already has an active turn running. Abort it first or wait for completion.`);
+    this.name = "SessionBusyError";
+  }
+}
+
+const PERMISSION_RANK: Record<PermissionMode, number> = {
+  review: 0,
+  ask: 1,
+  auto: 2,
+  full: 3
+};
+
+export function clampPermissionMode(requested: PermissionMode | undefined, ceiling: PermissionMode): PermissionMode {
+  if (!requested) return ceiling;
+  return PERMISSION_RANK[requested] <= PERMISSION_RANK[ceiling] ? requested : ceiling;
+}
 
 export interface SessionSyncEvent {
   type: "sessions.changed" | "turn.state";
@@ -39,6 +64,8 @@ export interface SubagentResult {
   worktreeDir?: string;
   branch?: string | null;
   diffStat?: string;
+  worktreeDiff?: StructuredWorktreeDiff;
+  usage?: MessageRecord["usage"];
   durationMs: number;
 }
 
@@ -50,6 +77,8 @@ export interface SwarmWorkerSpec {
   permissionMode?: PermissionMode;
   nodeId?: string;
   worktree?: boolean;
+  worktreeOptional?: boolean;
+  enableTools?: boolean;
 }
 
 export interface StoredToolCall {
@@ -66,6 +95,8 @@ export interface SessionRecord {
   title: string;
   workspaceDir: string;
   projectId: string | null;
+  parentSessionId: string | null;
+  sessionKind: "chat" | "subagent" | "swarm";
   nodeId: string;
   modelId: string;
   runtime: RuntimeId;
@@ -121,6 +152,17 @@ export class SessionService {
     return Array.from(this.activeAborts.keys());
   }
 
+  abortAll(): void {
+    for (const [id, ctrl] of this.activeAborts.entries()) {
+      try {
+        ctrl.abort();
+      } catch {
+        /* ignore */
+      }
+      this.activeAborts.delete(id);
+    }
+  }
+
   private emitSync(ev: SessionSyncEvent): void {
     try {
       this.onSyncEvent?.(ev);
@@ -129,21 +171,21 @@ export class SessionService {
     }
   }
 
-  listSessions(): SessionRecord[] {
-    const rows = this.db
-      .prepare("SELECT * FROM sessions ORDER BY pinned DESC, updated_at DESC LIMIT 200")
-      .all() as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
+  private rowToSession(r: Record<string, unknown>): SessionRecord {
+    return {
       id: String(r.id),
       title: String(r.title),
       workspaceDir: String(r.workspace_dir),
       projectId: r.project_id ? String(r.project_id) : null,
+      parentSessionId: r.parent_session_id ? String(r.parent_session_id) : null,
+      sessionKind:
+        r.session_kind === "subagent" || r.session_kind === "swarm" ? r.session_kind : "chat",
       nodeId: String(r.node_id || "local"),
       modelId: String(r.model_id),
       runtime: String(r.runtime) as RuntimeId,
       runtimeSessionId: r.runtime_session_id ? String(r.runtime_session_id) : null,
-      effort: (String(r.effort || "high")) as EffortLevel,
-      permissionMode: (String(r.permission_mode || "ask")) as PermissionMode,
+      effort: String(r.effort || "high") as EffortLevel,
+      permissionMode: String(r.permission_mode || "ask") as PermissionMode,
       pinned: Number(r.pinned || 0) === 1,
       unread: Number(r.unread || 0) === 1,
       archivedAt: r.archived_at ? String(r.archived_at) : null,
@@ -151,11 +193,24 @@ export class SessionService {
       gitBranch: r.git_branch ? String(r.git_branch) : null,
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at)
-    }));
+    };
+  }
+
+  listSessions(options?: { includeChildren?: boolean; limit?: number }): SessionRecord[] {
+    const limit = options?.limit ?? 200;
+    const rows = options?.includeChildren
+      ? (this.db
+          .prepare("SELECT * FROM sessions ORDER BY pinned DESC, updated_at DESC LIMIT ?")
+          .all(limit) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare("SELECT * FROM sessions WHERE session_kind != 'subagent' ORDER BY pinned DESC, updated_at DESC LIMIT ?")
+          .all(limit) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.rowToSession(r));
   }
 
   getSession(id: string): SessionRecord | null {
-    return this.listSessions().find((s) => s.id === id) ?? null;
+    const row = this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return row ? this.rowToSession(row) : null;
   }
 
   listMessages(sessionId: string): MessageRecord[] {
@@ -188,6 +243,8 @@ export class SessionService {
     workspaceDir: string;
     exactWorkspaceDir?: boolean;
     projectId?: string | null;
+    parentSessionId?: string | null;
+    sessionKind?: "chat" | "subagent" | "swarm";
     nodeId?: string;
     modelId: string;
     effort?: EffortLevel;
@@ -212,16 +269,19 @@ export class SessionService {
     this.db
       .prepare(`
         INSERT INTO sessions (
-          id, title, workspace_dir, project_id, node_id, model_id, runtime, effort, permission_mode,
+          id, title, workspace_dir, project_id, parent_session_id, session_kind,
+          node_id, model_id, runtime, effort, permission_mode,
           pinned, unread, archived_at, git_repo, git_branch, created_at, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, ?, ?, ?, ?)
       `)
       .run(
         id,
         input.title?.trim() || "New conversation",
         effectiveDir,
         matchedProject?.id ?? null,
+        input.parentSessionId ?? null,
+        input.sessionKind ?? "chat",
         effectiveNode,
         effectiveModel,
         resolved.runtime,
@@ -397,12 +457,14 @@ export class SessionService {
     effort?: EffortLevel;
     permissionMode: PermissionMode;
     subagentDepth?: number;
+    signal?: AbortSignal;
     onEvent?: (ev: NormalizedAgentEvent) => void;
     knowledgeSourceIds?: string[];
   }): AgentToolSpec[] {
     const allowWrite = options.permissionMode === "auto" || options.permissionMode === "full";
+    const allowExec = options.permissionMode === "auto" || options.permissionMode === "full";
     const targetNodeId = options.nodeId && options.nodeId !== "local" ? options.nodeId : null;
-    const baseWorkspaceTools = createWorkspaceTools(options.workspaceDir, { allowWrite });
+    const baseWorkspaceTools = createWorkspaceTools(options.workspaceDir, { allowWrite, allowExec });
 
     // When targeting a remote Babel Node, transparently proxy all workspace file & shell tools
     // directly to the remote Linux/Windows machine over its WebSocket/Relay link!
@@ -616,71 +678,75 @@ export class SessionService {
           return { ok: true, output: out.output };
         }
       },
-      {
-        name: "babel_remote_spawn",
-        description: "Delegate and run a command or agent task on a paired remote Babel Node machine.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            nodeId: { type: "string", description: "Target paired node ID (check connected nodes list)" },
-            command: { type: "string", description: "Shell command to run inside the remote node's allowed workspace" },
-            prompt: { type: "string", description: "Optional high-level task prompt for remote agent execution" },
-            workspaceDir: { type: "string", description: "Optional allowed workspace path on the remote node" }
-          },
-          required: ["nodeId"]
-        },
-        execute: async (args) => {
-          const nodeId = String(args.nodeId ?? "");
-          const node = this.nodeHub.getNode(nodeId);
-          const taskId = `rt_${crypto.randomBytes(4).toString("hex")}`;
-          options.onEvent?.({
-            type: "subagent.progress",
-            taskId,
-            nodeId,
-            nodeName: node?.name ?? nodeId,
-            status: "running",
-            detail: String(args.command || args.prompt || "Executing remote task")
-          });
-          try {
-            const res = await this.nodeHub.spawnRemoteTask({
-              nodeId,
-              command: typeof args.command === "string" ? args.command : undefined,
-              prompt: typeof args.prompt === "string" ? args.prompt : undefined,
-              workspaceDir: typeof args.workspaceDir === "string" ? args.workspaceDir : undefined,
-              onProgress: (detail) => {
+      ...(allowWrite
+        ? [
+            {
+              name: "babel_remote_spawn",
+              description: "Delegate and run a shell command on a paired remote Babel Node machine.",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  nodeId: { type: "string", description: "Target paired node ID (check connected nodes list)" },
+                  command: { type: "string", description: "Shell command to run inside the remote node's allowed workspace" },
+                  workspaceDir: { type: "string", description: "Optional allowed workspace path on the remote node" }
+                },
+                required: ["nodeId", "command"]
+              },
+              execute: async (args: Record<string, unknown>) => {
+                const nodeId = String(args.nodeId ?? "");
+                const command = String(args.command ?? "").trim();
+                if (!command) return { ok: false, output: "Missing command argument." };
+                const node = this.nodeHub.getNode(nodeId);
+                const taskId = `rt_${crypto.randomBytes(4).toString("hex")}`;
                 options.onEvent?.({
                   type: "subagent.progress",
                   taskId,
                   nodeId,
                   nodeName: node?.name ?? nodeId,
                   status: "running",
-                  detail
+                  detail: command.slice(0, 120)
                 });
+                try {
+                  const res = await this.nodeHub.spawnRemoteTask({
+                    nodeId,
+                    command,
+                    workspaceDir: typeof args.workspaceDir === "string" ? args.workspaceDir : undefined,
+                    onProgress: (detail) => {
+                      options.onEvent?.({
+                        type: "subagent.progress",
+                        taskId,
+                        nodeId,
+                        nodeName: node?.name ?? nodeId,
+                        status: "running",
+                        detail
+                      });
+                    }
+                  });
+                  options.onEvent?.({
+                    type: "subagent.progress",
+                    taskId,
+                    nodeId,
+                    nodeName: node?.name ?? nodeId,
+                    status: res.ok ? "done" : "error",
+                    detail: res.output.slice(0, 180)
+                  });
+                  return { ok: res.ok, output: res.output };
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  options.onEvent?.({
+                    type: "subagent.progress",
+                    taskId,
+                    nodeId,
+                    nodeName: node?.name ?? nodeId,
+                    status: "error",
+                    detail: msg
+                  });
+                  return { ok: false, output: msg };
+                }
               }
-            });
-            options.onEvent?.({
-              type: "subagent.progress",
-              taskId,
-              nodeId,
-              nodeName: node?.name ?? nodeId,
-              status: res.ok ? "done" : "error",
-              detail: res.output.slice(0, 180)
-            });
-            return { ok: res.ok, output: res.output };
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            options.onEvent?.({
-              type: "subagent.progress",
-              taskId,
-              nodeId,
-              nodeName: node?.name ?? nodeId,
-              status: "error",
-              detail: msg
-            });
-            return { ok: false, output: msg };
-          }
-        }
-      }
+            }
+          ]
+        : [])
     ];
 
     // Native Multi-Agent Orchestration Tools (depth-capped to avoid runaway recursion)
@@ -713,12 +779,14 @@ export class SessionService {
               fallbackModelId: options.modelId,
               workspaceDir: options.workspaceDir,
               effort: (typeof args.effort === "string" ? args.effort : options.effort ?? "high") as EffortLevel,
-              permissionMode: (typeof args.permissionMode === "string"
-                ? args.permissionMode
-                : options.permissionMode) as PermissionMode,
+              permissionMode: clampPermissionMode(
+                typeof args.permissionMode === "string" ? (args.permissionMode as PermissionMode) : undefined,
+                options.permissionMode
+              ),
               nodeId: typeof args.nodeId === "string" ? args.nodeId : options.nodeId ?? "local",
               worktree: args.worktree === true,
               depth: depth + 1,
+              signal: options.signal,
               onEvent: options.onEvent
             });
             const meta = [
@@ -776,12 +844,14 @@ export class SessionService {
                   fallbackModelId: options.modelId,
                   workspaceDir: options.workspaceDir,
                   effort: (typeof t.effort === "string" ? t.effort : options.effort ?? "high") as EffortLevel,
-                  permissionMode: (typeof t.permissionMode === "string"
-                    ? t.permissionMode
-                    : options.permissionMode) as PermissionMode,
+                  permissionMode: clampPermissionMode(
+                    typeof t.permissionMode === "string" ? (t.permissionMode as PermissionMode) : undefined,
+                    options.permissionMode
+                  ),
                   nodeId: typeof t.nodeId === "string" ? t.nodeId : options.nodeId ?? "local",
                   worktree: t.worktree === true,
                   depth: depth + 1,
+                  signal: options.signal,
                   onEvent: options.onEvent
                 })
               )
@@ -831,6 +901,7 @@ export class SessionService {
     nodeId?: string;
     activeToolNames: string[];
     libraryPackIds?: string[];
+    isCliRuntime?: boolean;
   }): string {
     const parts: string[] = [
       "You are Babel, a modular, local-first AI agent harness assisting the user directly inside their engineering workspace.",
@@ -852,36 +923,39 @@ export class SessionService {
           ? project.libraryPackIds
           : undefined;
 
-    if (options.nodeId && options.nodeId !== "local") {
+    if (options.nodeId && options.nodeId !== "local" && !options.isCliRuntime) {
       const target = this.nodeHub.getNode(options.nodeId);
       if (target) {
         parts.push(
           `[Active Remote Execution Target]\n` +
             `You are operating directly on remote Babel Node "${target.name}" (${target.id}, OS: ${target.telemetry?.platform ?? "unknown"}/${target.telemetry?.arch ?? "unknown"}, workspace: ${target.defaultWorkspace ?? target.telemetry?.workspaces?.[0] ?? "default"}).\n` +
-            `Every workspace tool (list_dir, read_file, write_file, edit_file, grep_search, run_command) executes natively on this remote machine.`
+            `Every workspace tool executes natively on this remote machine.`
         );
       }
     }
 
-    const nodes = this.nodeHub.listNodes().filter((n) => !n.isLocal);
-    if (nodes.length > 0) {
-      parts.push(
-        `[Connected Babel Nodes]\n` +
-          nodes.map((n) => `- ${n.id} (${n.name}): status=${n.status}, workspace=${n.defaultWorkspace ?? "default"}`).join("\n")
-      );
-    }
+    // Do not advertise HTTP-only Babel tools (babel_library_search, babel_spawn_agent, etc.) to native CLI runtimes
+    if (!options.isCliRuntime) {
+      const nodes = this.nodeHub.listNodes().filter((n) => !n.isLocal);
+      if (nodes.length > 0) {
+        parts.push(
+          `[Connected Babel Nodes]\n` +
+            nodes.map((n) => `- ${n.id} (${n.name}): status=${n.status}, workspace=${n.defaultWorkspace ?? "default"}`).join("\n")
+        );
+      }
 
-    const libManifest = this.library.buildPromptManifest(effectiveLibraryPacks);
-    if (libManifest) parts.push(libManifest);
+      const libManifest = this.library.buildPromptManifest(effectiveLibraryPacks);
+      if (libManifest) parts.push(libManifest);
 
-    const learned = this.learning.buildPromptContext(options.workspaceDir, options.activeToolNames);
-    if (learned) parts.push(learned);
+      const learned = this.learning.buildPromptContext(options.workspaceDir, options.activeToolNames);
+      if (learned) parts.push(learned);
 
-    if (options.activeToolNames.includes("babel_spawn_agent")) {
-      parts.push(
-        "[Multi-Agent Delegation]\n" +
-          "You can delegate independent coding, research, or review sub-tasks via `babel_spawn_agent` or `babel_spawn_parallel`, choosing any available model (e.g. 'opus', 'fable', 'sonnet', 'gpt-6.2', 'kimi', 'grok') and optional `worktree: true` for isolated parallel edits."
-      );
+      if (options.activeToolNames.includes("babel_spawn_agent")) {
+        parts.push(
+          "[Multi-Agent Delegation]\n" +
+            "You can delegate independent coding, research, or review sub-tasks via `babel_spawn_agent` or `babel_spawn_parallel`, choosing any available model (e.g. 'opus', 'fable', 'sonnet', 'gpt-6.2', 'kimi', 'grok') and optional `worktree: true` for isolated parallel edits."
+        );
+      }
     }
 
     return parts.join("\n\n");
@@ -895,12 +969,18 @@ export class SessionService {
     permissionMode?: PermissionMode;
     nodeId?: string;
     enableTools?: boolean;
+    maxToolRounds?: number;
+    timeoutMs?: number;
     subagentDepth?: number;
     allowWithFindings?: boolean;
+    signal?: AbortSignal;
     onEvent: (event: NormalizedAgentEvent) => void;
   }): Promise<{ message: MessageRecord }> {
     const session = this.getSession(input.sessionId);
     if (!session) throw new Error(`Session not found: ${input.sessionId}`);
+    if (this.activeAborts.has(session.id)) {
+      throw new SessionBusyError(session.id);
+    }
 
     const modelId = input.modelId || session.modelId;
     const effort = input.effort || session.effort;
@@ -933,6 +1013,15 @@ export class SessionService {
     }
 
     const ctrl = new AbortController();
+    const onExternalAbort = () => ctrl.abort();
+    if (input.signal) {
+      if (input.signal.aborted) ctrl.abort();
+      else input.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    let timeoutHandle: NodeJS.Timeout | null = null;
+    if (typeof input.timeoutMs === "number" && input.timeoutMs > 0) {
+      timeoutHandle = setTimeout(() => ctrl.abort(), input.timeoutMs);
+    }
     this.activeAborts.set(session.id, ctrl);
     this.emitSync({ type: "turn.state", sessionId: session.id, active: true, detail: modelId });
 
@@ -955,41 +1044,30 @@ export class SessionService {
     };
 
     try {
-      const tools = this.buildAgentTools({
-        workspaceDir: session.workspaceDir,
-        nodeId,
-        sessionId: session.id,
-        modelId,
-        effort,
-        permissionMode,
-        subagentDepth: input.subagentDepth ?? 0,
-        onEvent: wrappedEvent
-      });
+      const isCliRuntime = resolved.protocol === "cli" || resolved.runtime === "claude-code";
+      const tools = isCliRuntime
+        ? []
+        : this.buildAgentTools({
+            workspaceDir: session.workspaceDir,
+            nodeId,
+            sessionId: session.id,
+            modelId,
+            effort,
+            permissionMode,
+            subagentDepth: input.subagentDepth ?? 0,
+            signal: ctrl.signal,
+            onEvent: wrappedEvent
+          });
       const systemContext = this.buildSystemContext({
         workspaceDir: session.workspaceDir,
         projectId: session.projectId,
         nodeId,
-        activeToolNames: tools.map((t) => t.name)
+        activeToolNames: tools.map((t) => t.name),
+        isCliRuntime
       });
 
-      // If this session targets a remote Babel Node and has no configured LLM key, allow direct remote task execution
-      if (nodeId !== "local" && !resolved.provider) {
-        wrappedEvent({ type: "status", status: "running_tool", detail: `Dispatching to node ${nodeId}` });
-        const remoteRes = await this.nodeHub.spawnRemoteTask({
-          nodeId,
-          prompt: input.prompt,
-          workspaceDir: session.workspaceDir
-        });
-        wrappedEvent({ type: "text.delta", text: remoteRes.output });
-        wrappedEvent({ type: "turn.complete", stopReason: "end_turn", resultText: remoteRes.output });
-        const msg = this.saveAssistantMessage(session.id, remoteRes.output, "", modelId, "remote-node", recordedCalls, {
-          stopReason: "end_turn"
-        });
-        return { message: msg };
-      }
-
       if (!resolved.provider && resolved.protocol !== "cli") {
-        throw new Error("No LLM provider is configured yet. Open Settings -> Providers to add an API key or Ollama.");
+        throw new Error("No LLM provider is configured yet. Open Settings -> Providers or run 'babel providers add'.");
       }
 
       const result = await runAgentTurn({
@@ -1007,6 +1085,7 @@ export class SessionService {
         permissionMode,
         enableTools: input.enableTools !== false,
         tools: input.enableTools === false ? [] : tools,
+        maxToolRounds: input.maxToolRounds,
         baseUrl: resolved.provider?.baseUrl ?? "",
         apiKey: resolved.provider?.apiKey ?? "",
         customHeaders: resolved.provider?.customHeaders,
@@ -1048,6 +1127,8 @@ export class SessionService {
 
       return { message: assistantMsg };
     } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (input.signal) input.signal.removeEventListener("abort", onExternalAbort);
       this.activeAborts.delete(session.id);
       this.emitSync({ type: "turn.state", sessionId: session.id, active: false });
       this.emitSync({ type: "sessions.changed", sessionId: session.id });
@@ -1065,26 +1146,58 @@ export class SessionService {
     permissionMode?: PermissionMode;
     nodeId?: string;
     worktree?: boolean;
+    worktreeOptional?: boolean;
+    enableTools?: boolean;
+    maxToolRounds?: number;
+    timeoutMs?: number;
     depth?: number;
+    signal?: AbortSignal;
     onEvent?: (ev: NormalizedAgentEvent) => void;
   }): Promise<SubagentResult> {
     const startedAt = Date.now();
     const taskId = `sa_${crypto.randomBytes(4).toString("hex")}`;
     const resolvedHint = input.modelHint ? await this.providers.resolveModelByHint(input.modelHint) : null;
+    if (input.modelHint && !resolvedHint) {
+      return {
+        ok: false,
+        sessionId: "",
+        role: input.role,
+        modelId: input.modelHint,
+        runtime: "custom-gateway",
+        text: "",
+        error: `No configured model matches "${input.modelHint}".`,
+        durationMs: Date.now() - startedAt
+      };
+    }
     const modelId = resolvedHint || input.fallbackModelId || (await this.providers.buildCatalogModels())[0]?.id || "";
     const resolved = this.providers.resolveModelSelection(modelId);
     const nodeId = input.nodeId || "local";
 
-    const wt =
-      input.worktree && nodeId === "local"
-        ? createAgentWorktree(input.workspaceDir, input.role)
-        : { created: false, worktreeDir: input.workspaceDir, repoRoot: null, branch: null };
+    let wt = { created: false, worktreeDir: input.workspaceDir, repoRoot: null as string | null, branch: null as string | null, baseSha: null as string | null };
+    if (input.worktree && nodeId === "local") {
+      try {
+        wt = createAgentWorktree(input.workspaceDir, input.role, { strict: !input.worktreeOptional });
+      } catch (err) {
+        return {
+          ok: false,
+          sessionId: "",
+          role: input.role,
+          modelId,
+          runtime: resolved.runtime,
+          text: "",
+          error: err instanceof Error ? err.message : String(err),
+          durationMs: Date.now() - startedAt
+        };
+      }
+    }
 
     const shortTask = input.prompt.replace(/\s+/g, " ").trim().slice(0, 44);
     const childSession = this.createSession({
       title: `[${input.role}] ${shortTask}`,
       workspaceDir: wt.worktreeDir,
       exactWorkspaceDir: wt.created,
+      parentSessionId: input.parentSessionId ?? null,
+      sessionKind: "subagent",
       nodeId,
       modelId,
       effort: input.effort ?? "high",
@@ -1101,6 +1214,7 @@ export class SessionService {
     });
 
     try {
+      let lastTextEmit = 0;
       const { message } = await this.runSessionTurn({
         sessionId: childSession.id,
         prompt: `You are acting as a specialized Babel subagent with role: "${input.role}". Focus strictly on your assigned task and return a clear, concise, verified summary of your findings or changes.\n\nTask:\n${input.prompt}`,
@@ -1108,7 +1222,11 @@ export class SessionService {
         effort: input.effort ?? "high",
         permissionMode: input.permissionMode ?? "auto",
         nodeId,
+        enableTools: input.enableTools,
+        maxToolRounds: input.maxToolRounds,
+        timeoutMs: input.timeoutMs,
         subagentDepth: input.depth ?? 1,
+        signal: input.signal,
         onEvent: (ev) => {
           if (ev.type === "tool.start") {
             input.onEvent?.({
@@ -1119,11 +1237,30 @@ export class SessionService {
               status: "running",
               detail: `${ev.name}: ${ev.inputSummary.slice(0, 80)}`
             });
+          } else if (ev.type === "status" || (ev.type === "text.delta" && Date.now() - lastTextEmit > 4000)) {
+            lastTextEmit = Date.now();
+            input.onEvent?.({
+              type: "subagent.progress",
+              taskId,
+              nodeId,
+              nodeName: `${input.role} · ${modelId.split("/").pop() || modelId}`,
+              status: "running",
+              detail: ev.type === "status" ? ev.detail || ev.status : "streaming response..."
+            });
           }
         }
       });
 
-      const diffStat = wt.created ? summarizeWorktreeDiff(wt.worktreeDir) : undefined;
+      const worktreeDiff = wt.created ? getStructuredWorktreeDiff(wt.worktreeDir, wt.baseSha) : undefined;
+      // Auto-clean unchanged managed worktrees so idle branches do not pile up
+      let keptWorktreeDir = wt.created ? wt.worktreeDir : undefined;
+      let keptBranch = wt.branch;
+      if (wt.created && wt.repoRoot && worktreeDiff && worktreeDiff.changedFiles.length === 0) {
+        removeAgentWorktree(wt.repoRoot, wt.worktreeDir, wt.branch);
+        keptWorktreeDir = undefined;
+        keptBranch = null;
+      }
+
       input.onEvent?.({
         type: "subagent.progress",
         taskId,
@@ -1140,13 +1277,21 @@ export class SessionService {
         modelId,
         runtime: resolved.runtime,
         text: message.content,
-        worktreeDir: wt.created ? wt.worktreeDir : undefined,
-        branch: wt.branch,
-        diffStat,
+        worktreeDir: keptWorktreeDir,
+        branch: keptBranch,
+        diffStat: worktreeDiff?.summary,
+        worktreeDiff,
+        usage: message.usage,
         durationMs: Date.now() - startedAt
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (wt.created && wt.repoRoot) {
+        const diffCheck = getStructuredWorktreeDiff(wt.worktreeDir, wt.baseSha);
+        if (diffCheck.changedFiles.length === 0) {
+          removeAgentWorktree(wt.repoRoot, wt.worktreeDir, wt.branch);
+        }
+      }
       input.onEvent?.({
         type: "subagent.progress",
         taskId,
@@ -1176,103 +1321,159 @@ export class SessionService {
     coordinatorModel?: string;
     workers: SwarmWorkerSpec[];
     synthesize?: boolean;
+    staged?: boolean;
     effort?: EffortLevel;
     permissionMode?: PermissionMode;
+    timeoutMs?: number;
+    maxToolRounds?: number;
+    signal?: AbortSignal;
     onEvent: (ev: Record<string, unknown>) => void;
   }): Promise<{
+    ok: boolean;
     goal: string;
     workers: SubagentResult[];
     synthesis: string | null;
+    synthesisError: string | null;
     coordinatorSessionId: string | null;
     durationMs: number;
   }> {
     const startedAt = Date.now();
-    input.onEvent({ type: "swarm.start", goal: input.goal, workerCount: input.workers.length });
-
-    const results = await Promise.all(
-      input.workers.map(async (w, idx) => {
-        input.onEvent({ type: "worker.start", index: idx, role: w.role, model: w.model || "default", worktree: Boolean(w.worktree) });
-        const res = await this.spawnSubagent({
-          role: w.role,
-          prompt: w.prompt,
-          modelHint: w.model,
-          fallbackModelId: input.coordinatorModel,
-          workspaceDir: input.workspaceDir,
-          effort: w.effort ?? input.effort ?? "high",
-          permissionMode: w.permissionMode ?? input.permissionMode ?? "auto",
-          nodeId: w.nodeId ?? "local",
-          worktree: w.worktree,
-          depth: 1,
-          onEvent: (ev) => {
-            if (ev.type === "subagent.progress") {
-              input.onEvent({ type: "worker.progress", index: idx, role: w.role, status: ev.status, detail: ev.detail });
-            }
-          }
-        });
-        input.onEvent({
-          type: "worker.done",
-          index: idx,
-          role: w.role,
-          ok: res.ok,
-          modelId: res.modelId,
-          sessionId: res.sessionId,
-          branch: res.branch ?? null,
-          worktreeDir: res.worktreeDir ?? null,
-          durationMs: res.durationMs,
-          preview: (res.ok ? res.text : res.error || "").slice(0, 220)
-        });
-        return res;
-      })
-    );
-
-    let synthesis: string | null = null;
-    let coordinatorSessionId: string | null = null;
-    if (input.synthesize !== false && results.length > 0) {
-      const coordHint = input.coordinatorModel ? await this.providers.resolveModelByHint(input.coordinatorModel) : null;
-      const coordModel = coordHint || results.find((r) => r.ok)?.modelId || (await this.providers.buildCatalogModels())[0]?.id || "";
-      const coordSession = this.createSession({
-        title: `[Swarm] ${input.goal.slice(0, 48)}`,
-        workspaceDir: input.workspaceDir,
-        modelId: coordModel,
-        effort: input.effort ?? "high",
-        permissionMode: "review"
-      });
-      coordinatorSessionId = coordSession.id;
-      const workerDigest = results
-        .map(
-          (r, i) =>
-            `### Worker ${i + 1}: ${r.role} (${r.modelId}) [${r.ok ? "OK" : "ERROR"}]\n` +
-            (r.branch ? `Worktree: ${r.worktreeDir} (branch: ${r.branch})\n${r.diffStat ?? ""}\n` : "") +
-            `${r.ok ? r.text : r.error}`
-        )
-        .join("\n\n---\n\n");
-
-      input.onEvent({ type: "coordinator.start", modelId: coordModel, sessionId: coordSession.id });
-      const { message } = await this.runSessionTurn({
-        sessionId: coordSession.id,
-        prompt:
-          `Synthesize the parallel worker outputs below for the user's goal. Highlight agreements, conflicts, exact files/branches modified, and the recommended next action.\n\nGoal:\n${input.goal}\n\nWorker Outputs:\n${workerDigest}`,
-        modelId: coordModel,
-        effort: input.effort ?? "high",
-        permissionMode: "review",
-        enableTools: false,
-        subagentDepth: 2,
-        onEvent: (ev) => {
-          if (ev.type === "text.delta") input.onEvent({ type: "coordinator.delta", text: ev.text });
-        }
-      });
-      synthesis = message.content;
+    const swarmCtrl = new AbortController();
+    const onExt = () => swarmCtrl.abort();
+    if (input.signal) {
+      if (input.signal.aborted) swarmCtrl.abort();
+      else input.signal.addEventListener("abort", onExt, { once: true });
+    }
+    let timer: NodeJS.Timeout | null = null;
+    if (typeof input.timeoutMs === "number" && input.timeoutMs > 0) {
+      timer = setTimeout(() => swarmCtrl.abort(), input.timeoutMs);
     }
 
-    const final = {
-      goal: input.goal,
-      workers: results,
-      synthesis,
-      coordinatorSessionId,
-      durationMs: Date.now() - startedAt
+    input.onEvent({ type: "swarm.start", goal: input.goal, workerCount: input.workers.length, staged: Boolean(input.staged) });
+
+    const runOne = async (w: SwarmWorkerSpec, idx: number, extraContext = ""): Promise<SubagentResult> => {
+      input.onEvent({ type: "worker.start", index: idx, role: w.role, model: w.model || "default", worktree: Boolean(w.worktree) });
+      const res = await this.spawnSubagent({
+        role: w.role,
+        prompt: extraContext ? `${w.prompt}\n\nPrior stage context:\n${extraContext}` : w.prompt,
+        modelHint: w.model,
+        fallbackModelId: input.coordinatorModel,
+        workspaceDir: input.workspaceDir,
+        effort: w.effort ?? input.effort ?? "high",
+        permissionMode: clampPermissionMode(w.permissionMode, input.permissionMode ?? "auto"),
+        nodeId: w.nodeId ?? "local",
+        worktree: w.worktree,
+        worktreeOptional: w.worktreeOptional,
+        enableTools: w.enableTools,
+        maxToolRounds: input.maxToolRounds,
+        depth: 1,
+        signal: swarmCtrl.signal,
+        onEvent: (ev) => {
+          if (ev.type === "subagent.progress") {
+            input.onEvent({ type: "worker.progress", index: idx, role: w.role, status: ev.status, detail: ev.detail });
+          }
+        }
+      });
+      input.onEvent({
+        type: "worker.done",
+        index: idx,
+        role: w.role,
+        ok: res.ok,
+        modelId: res.modelId,
+        sessionId: res.sessionId,
+        branch: res.branch ?? null,
+        worktreeDir: res.worktreeDir ?? null,
+        worktreeDiff: res.worktreeDiff ?? null,
+        usage: res.usage ?? null,
+        durationMs: res.durationMs,
+        preview: (res.ok ? res.text : res.error || "").slice(0, 220)
+      });
+      return res;
     };
-    input.onEvent({ type: "swarm.complete", ...final });
-    return final;
+
+    try {
+      let results: SubagentResult[] = [];
+      if (input.staged) {
+        // Sequential pipeline: each worker receives prior stages' verified outputs (ideal for build: Architect -> Implementer -> Reviewer)
+        let runningCtx = "";
+        for (let i = 0; i < input.workers.length; i += 1) {
+          if (swarmCtrl.signal.aborted) break;
+          const res = await runOne(input.workers[i], i, runningCtx);
+          results.push(res);
+          if (res.ok && res.text) {
+            runningCtx += `\n\n### ${res.role} (${res.modelId})\n${res.text.slice(0, 6000)}`;
+          }
+        }
+      } else {
+        // Bounded concurrency parallel fan-out (max 6 concurrent workers)
+        const capped = input.workers.slice(0, 6);
+        results = await Promise.all(capped.map((w, idx) => runOne(w, idx)));
+      }
+
+      let synthesis: string | null = null;
+      let synthesisError: string | null = null;
+      let coordinatorSessionId: string | null = null;
+      const anySucceeded = results.some((r) => r.ok);
+
+      if (input.synthesize !== false && anySucceeded && !swarmCtrl.signal.aborted) {
+        try {
+          const coordHint = input.coordinatorModel ? await this.providers.resolveModelByHint(input.coordinatorModel) : null;
+          const coordModel = coordHint || results.find((r) => r.ok)?.modelId || (await this.providers.buildCatalogModels())[0]?.id || "";
+          const coordSession = this.createSession({
+            title: `[Swarm] ${input.goal.slice(0, 48)}`,
+            workspaceDir: input.workspaceDir,
+            sessionKind: "swarm",
+            modelId: coordModel,
+            effort: input.effort ?? "high",
+            permissionMode: "review"
+          });
+          coordinatorSessionId = coordSession.id;
+          const workerDigest = results
+            .map(
+              (r, i) =>
+                `### Worker ${i + 1}: ${r.role} (${r.modelId}) [${r.ok ? "OK" : "ERROR"}]\n` +
+                (r.branch ? `Worktree: ${r.worktreeDir} (branch: ${r.branch})\n${r.diffStat ?? ""}\n` : "") +
+                `${r.ok ? r.text : r.error}`
+            )
+            .join("\n\n---\n\n");
+
+          input.onEvent({ type: "coordinator.start", modelId: coordModel, sessionId: coordSession.id });
+          const { message } = await this.runSessionTurn({
+            sessionId: coordSession.id,
+            prompt:
+              `Synthesize the worker outputs below for the user's goal. Highlight agreements, conflicts, exact files/branches modified, and the recommended next action.\n\nGoal:\n${input.goal}\n\nWorker Outputs:\n${workerDigest}`,
+            modelId: coordModel,
+            effort: input.effort ?? "high",
+            permissionMode: "review",
+            enableTools: false,
+            allowWithFindings: true,
+            subagentDepth: 2,
+            signal: swarmCtrl.signal,
+            onEvent: (ev) => {
+              if (ev.type === "text.delta") input.onEvent({ type: "coordinator.delta", text: ev.text });
+            }
+          });
+          synthesis = message.content;
+        } catch (err) {
+          synthesisError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      const final = {
+        ok: anySucceeded && !swarmCtrl.signal.aborted,
+        goal: input.goal,
+        workers: results,
+        synthesis,
+        synthesisError,
+        coordinatorSessionId,
+        durationMs: Date.now() - startedAt
+      };
+      input.onEvent({ type: "swarm.complete", ...final });
+      return final;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (input.signal) input.signal.removeEventListener("abort", onExt);
+    }
   }
 
   private saveAssistantMessage(
@@ -1299,6 +1500,7 @@ export class SessionService {
   async runDualReview(input: {
     sessionId: string;
     reviewerModelId: string;
+    signal?: AbortSignal;
     onEvent: (ev: NormalizedAgentEvent) => void;
   }): Promise<{ text: string }> {
     const session = this.getSession(input.sessionId);
@@ -1328,8 +1530,28 @@ export class SessionService {
       customHeaders: resolved.provider?.customHeaders,
       caCertPath: resolved.provider?.caCertPath ?? undefined,
       allowInsecureTls: resolved.provider?.allowInsecureTls,
+      signal: input.signal,
       onEvent: input.onEvent
     });
+
+    if (res.text.trim()) {
+      this.saveAssistantMessage(
+        session.id,
+        `[Dual Review · ${input.reviewerModelId}]\n\n${res.text}`,
+        res.thinking,
+        input.reviewerModelId,
+        resolved.runtime,
+        [],
+        {
+          inputTokens: res.inputTokens,
+          outputTokens: res.outputTokens,
+          durationMs: res.durationMs,
+          costUsd: res.costUsd,
+          stopReason: res.stopReason
+        }
+      );
+      this.emitSync({ type: "sessions.changed", sessionId: session.id });
+    }
     return { text: res.text };
   }
 

@@ -30,7 +30,7 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
 
   const activeTools = input.enableTools === false ? [] : (input.tools ?? []);
   const toolMap = new Map<string, AgentToolSpec>(activeTools.map((t) => [t.name, t]));
-  const maxRounds = Math.max(1, input.maxToolRounds ?? 8);
+  const maxRounds = Math.max(1, input.maxToolRounds ?? 20);
   const modelToSend = input.upstreamModelId || input.modelId;
 
   input.onEvent({
@@ -62,8 +62,10 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
 
   const endpoint = `${input.baseUrl.replace(/\/+$/, "")}/v1/messages`;
   let maxTokens = resolveMaxOutputTokens(input.effort, input.maxOutputTokens, input.contextTokens);
+  let completedNormally = false;
 
   for (let round = 0; round < maxRounds; round += 1) {
+    if (input.signal?.aborted) throw new Error("Execution aborted by user.");
     let res: Response | null = null;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const payload: Record<string, unknown> = {
@@ -253,6 +255,7 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
     }
 
     if (completedToolCalls.length === 0) {
+      completedNormally = true;
       break;
     }
 
@@ -267,6 +270,7 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
 
     const toolResultBlocks: Array<Record<string, unknown>> = [];
     for (const tc of completedToolCalls) {
+      if (input.signal?.aborted) throw new Error("Execution aborted by user.");
       const toolStarted = Date.now();
       input.onEvent({
         type: "tool.start",
@@ -309,6 +313,9 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
     normalizedHistory.push({ role: "user", content: toolResultBlocks });
   }
 
+  if (!completedNormally) {
+    stopReason = "max_tool_rounds";
+  }
   const durationMs = Date.now() - startedAt;
   const ttftMs = firstTokenAt ? firstTokenAt - startedAt : durationMs;
 

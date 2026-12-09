@@ -8,6 +8,9 @@ export type CliCommand =
   | "sessions"
   | "nodes"
   | "providers"
+  | "diff"
+  | "doctor"
+  | "worktree"
   | "status"
   | "help"
   | "version";
@@ -16,23 +19,35 @@ export interface ParsedCliArgs {
   command: CliCommand;
   positionals: string[];
   prompt: string;
+  promptFile?: string;
   model?: string;
   effort?: EffortLevel;
   mode?: PermissionMode;
   cwd?: string;
   session?: string;
+  continueLatest: boolean;
   title?: string;
   node?: string;
   worktree: boolean;
+  worktreeOptional: boolean;
   json: boolean;
   streamJson: boolean;
   quiet: boolean;
   noTools: boolean;
+  noStdin: boolean;
   noSynth: boolean;
+  staged: boolean;
   showThinking: boolean;
+  allowSecrets: boolean;
+  redactSecrets: boolean;
+  trustWorkspace: boolean;
   all: boolean;
   archived: boolean;
+  stat: boolean;
+  timeoutSec?: number;
+  maxRounds?: number;
   agents: string[];
+  agentsFile?: string;
   modelsList: string[];
   preset?: "build" | "review" | "research";
   url?: string;
@@ -40,7 +55,7 @@ export interface ParsedCliArgs {
   standalone: boolean;
 }
 
-const KNOWN_COMMANDS = new Set<CliCommand>([
+const KNOWN_COMMANDS: CliCommand[] = [
   "tui",
   "run",
   "swarm",
@@ -48,28 +63,87 @@ const KNOWN_COMMANDS = new Set<CliCommand>([
   "sessions",
   "nodes",
   "providers",
+  "diff",
+  "doctor",
+  "worktree",
   "status",
   "help",
   "version"
-]);
+];
 
+const KNOWN_SET = new Set<string>(KNOWN_COMMANDS);
 const VALID_EFFORTS = new Set<EffortLevel>(["low", "medium", "high", "xhigh", "max"]);
 const VALID_MODES = new Set<PermissionMode>(["review", "ask", "auto", "full"]);
 
-export function parseCliArgs(argv: string[]): ParsedCliArgs {
+function closestCommand(input: string): string | null {
+  const a = input.toLowerCase();
+  let best: { cmd: string; dist: number } | null = null;
+  for (const cmd of KNOWN_COMMANDS) {
+    const dp: number[][] = Array.from({ length: a.length + 1 }, () => Array(cmd.length + 1).fill(0));
+    for (let i = 0; i <= a.length; i += 1) dp[i][0] = i;
+    for (let j = 0; j <= cmd.length; j += 1) dp[0][j] = j;
+    for (let i = 1; i <= a.length; i += 1) {
+      for (let j = 1; j <= cmd.length; j += 1) {
+        dp[i][j] = Math.min(
+          dp[i - 1][j] + 1,
+          dp[i][j - 1] + 1,
+          dp[i - 1][j - 1] + (a[i - 1] === cmd[j - 1] ? 0 : 1)
+        );
+      }
+    }
+    const dist = dp[a.length][cmd.length];
+    if (dist <= 2 && (!best || dist < best.dist)) best = { cmd, dist };
+  }
+  return best?.cmd ?? null;
+}
+
+/** Expand --flag=value into ["--flag", "value"] before main parse loop */
+function normalizeArgv(raw: string[]): string[] {
+  const out: string[] = [];
+  let passthrough = false;
+  for (const token of raw) {
+    if (passthrough) {
+      out.push(token);
+      continue;
+    }
+    if (token === "--") {
+      passthrough = true;
+      out.push(token);
+      continue;
+    }
+    if (token.startsWith("--") && token.includes("=")) {
+      const eq = token.indexOf("=");
+      out.push(token.slice(0, eq), token.slice(eq + 1));
+      continue;
+    }
+    out.push(token);
+  }
+  return out;
+}
+
+export function parseCliArgs(rawArgv: string[]): ParsedCliArgs {
+  const argv = normalizeArgv(rawArgv);
   const out: ParsedCliArgs = {
     command: "tui",
     positionals: [],
     prompt: "",
+    continueLatest: false,
     worktree: false,
+    worktreeOptional: false,
     json: false,
     streamJson: false,
     quiet: false,
     noTools: false,
+    noStdin: false,
     noSynth: false,
+    staged: false,
     showThinking: false,
+    allowSecrets: false,
+    redactSecrets: false,
+    trustWorkspace: false,
     all: false,
     archived: false,
+    stat: false,
     agents: [],
     modelsList: [],
     standalone: false
@@ -85,7 +159,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       break;
     }
 
-    if (!explicitCommand && !arg.startsWith("-") && KNOWN_COMMANDS.has(arg as CliCommand)) {
+    if (!explicitCommand && !arg.startsWith("-") && KNOWN_SET.has(arg)) {
       out.command = arg as CliCommand;
       explicitCommand = true;
       i += 1;
@@ -118,6 +192,14 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
           explicitCommand = true;
         }
         out.prompt = nextVal();
+        break;
+      case "-f":
+      case "--prompt-file":
+        if (!explicitCommand) {
+          out.command = "run";
+          explicitCommand = true;
+        }
+        out.promptFile = nextVal();
         break;
       case "-m":
       case "--model":
@@ -152,6 +234,10 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       case "--resume":
         out.session = nextVal();
         break;
+      case "-c":
+      case "--continue":
+        out.continueLatest = true;
+        break;
       case "--title":
         out.title = nextVal();
         break;
@@ -159,8 +245,17 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
         out.node = nextVal();
         break;
       case "--worktree":
-      case "-w":
+      case "-w": {
         out.worktree = true;
+        if (argv[i + 1] === "optional") {
+          out.worktreeOptional = true;
+          i += 1;
+        }
+        break;
+      }
+      case "--worktree-optional":
+        out.worktree = true;
+        out.worktreeOptional = true;
         break;
       case "--json":
         out.json = true;
@@ -175,13 +270,28 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       case "--no-tools":
         out.noTools = true;
         break;
+      case "--no-stdin":
+        out.noStdin = true;
+        break;
       case "--no-synth":
       case "--no-synthesize":
         out.noSynth = true;
         break;
+      case "--staged":
+        out.staged = true;
+        break;
       case "--thinking":
       case "--show-thinking":
         out.showThinking = true;
+        break;
+      case "--allow-secrets":
+        out.allowSecrets = true;
+        break;
+      case "--redact-secrets":
+        out.redactSecrets = true;
+        break;
+      case "--trust-workspace":
+        out.trustWorkspace = true;
         break;
       case "--all":
         out.all = true;
@@ -189,9 +299,28 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       case "--archived":
         out.archived = true;
         break;
+      case "--stat":
+        out.stat = true;
+        break;
+      case "--timeout": {
+        const sec = Number(nextVal());
+        if (!Number.isFinite(sec) || sec <= 0) throw new Error(`Invalid --timeout value. Expected positive seconds.`);
+        out.timeoutSec = sec;
+        break;
+      }
+      case "--max-rounds":
+      case "--max-turns": {
+        const n = Number.parseInt(nextVal(), 10);
+        if (!Number.isFinite(n) || n < 1) throw new Error(`Invalid --max-rounds value. Expected positive integer.`);
+        out.maxRounds = n;
+        break;
+      }
       case "--agent":
       case "-a":
         out.agents.push(nextVal());
+        break;
+      case "--agents-file":
+        out.agentsFile = nextVal();
         break;
       case "--models":
         out.modelsList.push(
@@ -229,7 +358,21 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     i += 1;
   }
 
-  if (!out.prompt && (out.command === "run" || out.command === "swarm") && out.positionals.length > 0) {
+  if (out.json && out.streamJson) {
+    throw new Error(`Cannot combine --json and --stream-json. Pick one output format.`);
+  }
+
+  if (!explicitCommand && out.positionals.length > 0) {
+    // Detect single-word command typos like "babel doctr" or "babel modelz" instead of silently launching TUI
+    if (out.positionals.length === 1 && !/\s/.test(out.positionals[0])) {
+      const suggestion = closestCommand(out.positionals[0]);
+      if (suggestion) {
+        throw new Error(`Unknown command "${out.positionals[0]}". Did you mean "babel ${suggestion}"?`);
+      }
+    }
+    // Otherwise treat positional sentence (e.g. `babel "fix the bug"`) as initial TUI prompt
+    out.prompt = out.positionals.join(" ");
+  } else if (!out.prompt && (out.command === "run" || out.command === "swarm") && out.positionals.length > 0) {
     out.prompt = out.positionals.join(" ");
   }
 

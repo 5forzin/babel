@@ -138,14 +138,17 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
     args.push("--append-system-prompt", input.systemContext.trim().slice(0, 8000));
   }
   if (input.enableTools === false) {
-    args.push("--permission-mode", "plan", "--max-turns", "1");
+    args.push(
+      "--permission-mode",
+      "dontAsk",
+      "--disallowedTools",
+      "Bash,PowerShell,Edit,Write,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch,Task,Agent,Skill,ToolSearch"
+    );
+  } else if (input.permissionMode === "review") {
+    // True read-only review mode (never enters interactive plan mode requiring ExitPlanMode)
+    args.push("--permission-mode", "dontAsk", "--disallowedTools", "Edit,Write,NotebookEdit,Bash,PowerShell");
   } else {
-    const cliPerm =
-      input.permissionMode === "review"
-        ? "plan"
-        : input.permissionMode === "full"
-          ? "bypassPermissions"
-          : "acceptEdits";
+    const cliPerm = input.permissionMode === "full" ? "bypassPermissions" : "acceptEdits";
     args.push("--permission-mode", cliPerm);
   }
 
@@ -181,6 +184,7 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
   let firstTokenAt: number | undefined;
   let sawThinkingStatus = false;
   let sawStreamingStatus = false;
+  let needParagraphBreak = false;
   let runtimeSessionId: string | undefined;
   let streamedText = "";
   let streamedThinking = "";
@@ -202,7 +206,11 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
   input.onEvent({ type: "status", status: "connecting", detail: `Starting Claude CLI (${modelToSend})` });
 
   return new Promise<AdapterRunResult>((resolve, reject) => {
-    const child = spawn(detected.binaryPath!, args, {
+    const isWinBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(detected.binaryPath!);
+    const spawnCmd = isWinBatch ? (process.env.ComSpec || "cmd.exe") : detected.binaryPath!;
+    const spawnArgs = isWinBatch ? ["/d", "/s", "/c", detected.binaryPath!, ...args] : args;
+
+    const child = spawn(spawnCmd, spawnArgs, {
       cwd: normalizedCwd,
       env: childEnv,
       shell: false,
@@ -269,6 +277,12 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
               sawStreamingStatus = true;
               input.onEvent({ type: "status", status: "streaming" });
             }
+            if (needParagraphBreak && streamedText.length > 0 && !streamedText.endsWith("\n\n")) {
+              const sep = streamedText.endsWith("\n") ? "\n" : "\n\n";
+              streamedText += sep;
+              input.onEvent({ type: "text.delta", text: sep });
+            }
+            needParagraphBreak = false;
             streamedText += d.text;
             input.onEvent({ type: "text.delta", text: d.text });
           }
@@ -283,6 +297,7 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
         for (const b of content) {
           if (b.type === "text" && typeof b.text === "string") finalText = b.text;
           if (b.type === "tool_use" && typeof b.id === "string" && typeof b.name === "string") {
+            needParagraphBreak = true;
             if (!activeTools.has(b.id)) {
               activeTools.set(b.id, { name: b.name, startedAt: Date.now() });
               input.onEvent({ type: "status", status: "running_tool", detail: b.name });
@@ -341,6 +356,7 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
             streamedText = rText;
             input.onEvent({ type: "text.delta", text: rText });
           }
+          const finalOutput = rText || finalText || streamedText;
           input.onEvent({
             type: "usage.update",
             inputTokens,
@@ -348,13 +364,13 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
             cacheReadTokens,
             cacheWriteTokens,
             costUsd,
-            ttftMs,
+            ttftMs: ttftMs ?? (firstTokenAt ? firstTokenAt - startedAt : undefined),
             durationMs
           });
           input.onEvent({
             type: "turn.complete",
             stopReason,
-            resultText: streamedText || rText,
+            resultText: finalOutput,
             runtimeSessionId
           });
         }

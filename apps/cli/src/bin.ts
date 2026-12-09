@@ -1,54 +1,308 @@
 #!/usr/bin/env node
 import path from "node:path";
-import { c, formatRelativeTime, prettifyModel } from "./ansi.js";
-import { parseCliArgs } from "./args.js";
-import { connectBabelClient } from "./client.js";
-import { runHeadlessTurn, runSwarmCommand } from "./runner.js";
+import readline from "node:readline";
+import type { ProviderKind, ProviderProtocol } from "@babel-harness/contracts";
+import { c, ce, colorizeDiff, formatRelativeTime, prettifyModel } from "./ansi.js";
+import { parseCliArgs, type ParsedCliArgs } from "./args.js";
+import { connectBabelClient, readDiscoveryFile, type BabelClient } from "./client.js";
+import { resolveLatestSessionForCwd, runHeadlessTurn, runSwarmCommand } from "./runner.js";
 import { startInteractiveTui } from "./tui.js";
 
 const VERSION = "0.1.0";
 
+// Prevent EPIPE crash when piping into `head` or similar tools
+process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+  if (err.code === "EPIPE") process.exit(0);
+});
+process.stderr.on("error", (err: NodeJS.ErrnoException) => {
+  if (err.code === "EPIPE") process.exit(0);
+});
+
+process.on("unhandledRejection", (reason) => {
+  const msg = reason instanceof Error ? reason.message : String(reason);
+  process.stderr.write(`${ce.danger("Unhandled error:")} ${msg}\n`);
+  process.exitCode = 1;
+});
+
 function printHelp() {
   process.stdout.write(`
-${c.bold(c.white("▲ BABEL CLI"))} ${c.muted(`v${VERSION}`)} — Paired coding & multi-agent harness
+${c.bold(c.white("▲ BABEL CLI"))} ${c.muted(`v${VERSION}`)} — Paired coding & multi-agent harness (aliases: babel, babel-cli)
 
 ${c.bold("Usage")}
-  babel                                         Open interactive coding TUI (auto-pairs with Babel Desktop)
+  babel [initial prompt]                        Open interactive coding TUI (auto-pairs with Babel Desktop)
   babel run <prompt> [options]                  Run a single headless agent turn (alias: babel -p "<prompt>")
-  babel swarm <goal> [options]                  Orchestrate multiple parallel agents across models & worktrees
+  babel swarm <goal> [options]                  Orchestrate multiple agents across models & worktrees
   babel models [filter]                         List all CCR & BYOK models + active runtimes
   babel sessions [--all|--archived]             List paired Desktop & CLI conversations
   babel nodes                                   List local & paired remote Babel Nodes
-  babel providers                               List configured providers
+  babel providers [list|add|test|rm|enable|disable]  Manage BYOK & gateway providers
+  babel diff [--session <id>|--stat|--json]     Show uncommitted changes in workspace or session worktree
+  babel worktree [list|diff|merge|rm|prune]     Manage isolated git worktrees created by agents
+  babel doctor                                  Diagnose Node, daemon pairing, Claude CLI, providers & worktrees
   babel status                                  Show daemon pairing, Claude CLI, providers & nodes status
 
 ${c.bold("Key Options")}
-  -m, --model <hint>        Fuzzy model name or ID (e.g. fable, opus, sonnet, gpt-6.2, kimi, grok)
-  -e, --effort <level>      low | medium | high | xhigh | max
-  --mode <mode>             review | ask | auto | full
-  -C, --cwd <dir>           Workspace directory (default: current directory)
-  -s, --resume <id>         Continue an existing Desktop or CLI session
-  -w, --worktree            Run in an isolated git worktree branch
-  --node <name|id>          Target a paired remote Babel Node (e.g. --node contabo)
-  --json                    Print structured JSON result (ideal for agent-to-agent spawning)
-  --stream-json             Stream NDJSON events line-by-line
-  -q, --quiet               Print only the final assistant text
-  --no-tools                Disable tool execution (pure reasoning/review)
-  --agent "Role|model|task" Define explicit worker in "babel swarm" (repeatable)
-  --models "m1,m2,m3"       Fan out "babel swarm" across multiple models in parallel
-  --preset <name>           Swarm preset: build | review | research
-  --standalone              Skip Desktop daemon pairing and run embedded against ~/.babel
+  -m, --model <hint>            Fuzzy model name or ID (fable, opus, sonnet, gpt-6.2, kimi, grok)
+  -e, --effort <level>          low | medium | high | xhigh | max
+  --mode <mode>                 review | ask | auto | full
+  -C, --cwd <dir>               Workspace directory (default: current directory)
+  -f, --prompt-file <path>      Read prompt from UTF-8/UTF-16 file (Windows multiline safe)
+  -s, --resume <id>             Continue an existing Desktop or CLI session (preserves its settings)
+  -c, --continue                Continue the most recent session in the current workspace
+  -w, --worktree[=optional]     Run in an isolated git worktree (fail-closed unless =optional)
+  --node <name|id>              Target a paired remote Babel Node (e.g. --node contabo)
+  --timeout <seconds>           Hard execution timeout enforced daemon-side
+  --max-rounds <n>              Max tool-calling rounds for HTTP adapters (default 20)
+  --allow-secrets               Bypass Secret Guard confirmation
+  --redact-secrets              Auto-redact detected credentials before sending
+  --json                        Emit structured JSON envelope (babel.run/v1 or babel.swarm/v1)
+  --stream-json                 Stream NDJSON events with babel.init + babel.result lines
+  -q, --quiet                   Print only the final assistant response text
+  --no-tools / --no-stdin       Disable tools or ignore stdin
+  --agent "role=R,model=M,task=T"  Define swarm worker (also accepts "Role|model|task")
+  --agents-file <json>          Load swarm worker specs from JSON file
+  --models "m1,m2,m3"           Fan out swarm across multiple models in parallel
+  --preset <name>               build (staged pipeline) | review | research
+  --staged                      Run swarm workers sequentially passing context forward
+  --standalone                  Run embedded against ~/.babel without Desktop pairing
 
 ${c.bold("Examples")}
-  babel -p "Explain the daemon routing" --model fable --json
-  babel run "Fix failing tests" --model opus --effort max --mode full --worktree
-  babel swarm "Audit auth & perf" --models "opus,fable,gpt-6.2" --preset review
-  babel swarm "Build API" --agent "Architect|opus|Design endpoints" --agent "Coder|fable|Implement" -w
+  babel -p "Explain daemon routing" --model fable --json
+  babel run -f prompt.txt --model opus --effort max --mode full --worktree
+  babel swarm "Audit auth & perf" --preset review --json
+  babel worktree list  &&  babel worktree merge babel/agent-coder-a1b2c3
 `);
 }
 
+function askLine(promptText: string, hidden = false): Promise<string> {
+  return new Promise<string>((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: Boolean(process.stdin.isTTY) });
+    if (hidden && process.stdin.isTTY) {
+      const origWrite = (rl as unknown as { _writeToOutput?: (s: string) => void })._writeToOutput;
+      (rl as unknown as { _writeToOutput: (s: string) => void })._writeToOutput = (s: string) => {
+        if (s.includes(promptText)) origWrite?.call(rl, s);
+        else if (s === "\r\n" || s === "\n") process.stdout.write("\n");
+        else process.stdout.write("*");
+      };
+    }
+    rl.question(promptText, (ans) => {
+      rl.close();
+      resolve(ans.trim());
+    });
+  });
+}
+
+async function handleProvidersCommand(client: BabelClient, args: ParsedCliArgs): Promise<number> {
+  const sub = (args.positionals[0] || "list").toLowerCase();
+  const target = args.positionals[1] || "";
+
+  if (sub === "list") {
+    const providers = await client.listProviders();
+    if (args.json) {
+      process.stdout.write(`${JSON.stringify({ providers }, null, 2)}\n`);
+      return 0;
+    }
+    process.stdout.write(`\n${c.bold(`Providers (${providers.length})`)}\n`);
+    for (const p of providers) {
+      const st = p.enabled ? c.success("enabled ") : c.muted("disabled");
+      process.stdout.write(`  ${c.ink(p.name.padEnd(20))} ${c.muted(p.id.padEnd(16))} ${c.muted(p.kind.padEnd(15))} ${st} ${c.subtle(p.baseUrl || "cli")}\n`);
+    }
+    process.stdout.write(`\n${c.muted("Manage: babel providers add | test <id> | rm <id> | enable <id> | disable <id>")}\n\n`);
+    return 0;
+  }
+
+  if (sub === "test") {
+    const providers = await client.listProviders();
+    const list = target ? providers.filter((p) => p.id === target || p.name.toLowerCase().includes(target.toLowerCase())) : providers;
+    if (list.length === 0) throw new Error(`No provider matches "${target}".`);
+    const results = await Promise.all(list.map(async (p) => ({ id: p.id, name: p.name, ...(await client.testProvider(p.id)) })));
+    if (args.json) {
+      process.stdout.write(`${JSON.stringify({ results }, null, 2)}\n`);
+      return results.every((r) => r.ok) ? 0 : 1;
+    }
+    for (const r of results) {
+      const mark = r.ok ? c.success("✓") : c.danger("✗");
+      process.stdout.write(`  ${mark} ${c.ink(r.name.padEnd(20))} ${c.muted(r.detail)}\n`);
+    }
+    return results.every((r) => r.ok) ? 0 : 1;
+  }
+
+  if (sub === "rm" || sub === "delete" || sub === "remove") {
+    if (!target) throw new Error("Usage: babel providers rm <providerId>");
+    const ok = await client.deleteProvider(target);
+    if (!ok) throw new Error(`Provider "${target}" not found.`);
+    process.stdout.write(`${c.success("✓")} Removed provider ${target}\n`);
+    return 0;
+  }
+
+  if (sub === "enable" || sub === "disable") {
+    if (!target) throw new Error(`Usage: babel providers ${sub} <providerId>`);
+    const existing = (await client.listProviders()).find((p) => p.id === target);
+    if (!existing) throw new Error(`Provider "${target}" not found.`);
+    await client.upsertProvider({
+      id: existing.id,
+      name: existing.name,
+      kind: existing.kind,
+      protocol: existing.protocol,
+      baseUrl: existing.baseUrl,
+      enabled: sub === "enable"
+    });
+    process.stdout.write(`${c.success("✓")} Provider "${existing.name}" ${sub === "enable" ? "enabled" : "disabled"}\n`);
+    return 0;
+  }
+
+  if (sub === "add") {
+    if (!process.stdin.isTTY) {
+      throw new Error("Interactive 'babel providers add' requires a TTY (never pass API keys in argv).");
+    }
+    const kindChoices = ["custom-gateway", "anthropic", "openai", "openrouter", "xai", "moonshot", "ollama", "claude-code"];
+    process.stdout.write(`\n${c.bold("Add Babel Provider")} ${c.muted(`(${kindChoices.join(" | ")})`)}\n`);
+    const kindRaw = (await askLine("Kind [custom-gateway]: ")) || "custom-gateway";
+    if (!kindChoices.includes(kindRaw)) throw new Error(`Invalid provider kind "${kindRaw}".`);
+    const kind = kindRaw as ProviderKind;
+    const protocol: ProviderProtocol = kind === "anthropic" ? "anthropic" : kind === "claude-code" ? "cli" : "openai";
+    const name = (await askLine(`Display name [${kind}]: `)) || kind;
+    const baseUrl = kind === "claude-code" ? "" : await askLine("Base URL (e.g. https://.../v1): ");
+    const apiKey = kind === "ollama" || kind === "claude-code" ? "" : await askLine("API Key / Token (hidden): ", true);
+    const caCertPath = kind === "custom-gateway" ? await askLine("Optional custom CA PEM path (Enter to skip): ") : "";
+
+    const saved = await client.upsertProvider({
+      name,
+      kind,
+      protocol,
+      baseUrl,
+      apiKey,
+      caCertPath: caCertPath || null
+    });
+    const check = await client.testProvider(saved.id);
+    const mark = check.ok ? c.success("✓") : c.warn("!");
+    process.stdout.write(`${mark} Saved "${saved.name}" (${saved.id}) — ${check.detail}\n\n`);
+    return check.ok ? 0 : 1;
+  }
+
+  throw new Error(`Unknown providers subcommand "${sub}". Expected: list, add, test, rm, enable, disable.`);
+}
+
+async function handleWorktreeCommand(client: BabelClient, args: ParsedCliArgs, cwd: string): Promise<number> {
+  const sub = (args.positionals[0] || "list").toLowerCase();
+  const target = args.positionals[1] || "";
+
+  if (sub === "list" || sub === "ls") {
+    const worktrees = await client.listWorktrees(cwd);
+    if (args.json) {
+      process.stdout.write(`${JSON.stringify({ worktrees }, null, 2)}\n`);
+      return 0;
+    }
+    process.stdout.write(`\n${c.bold(`Git Worktrees (${worktrees.length})`)}\n`);
+    for (const w of worktrees) {
+      const tag = w.isBabelManaged ? c.spark("[babel]") : c.subtle("[repo] ");
+      const dirty = w.dirtyCount > 0 ? c.warn(`${w.dirtyCount} dirty`) : c.muted("clean");
+      process.stdout.write(`  ${tag} ${c.ink((w.branch || "detached").padEnd(32))} ${dirty.padEnd(10)} ${c.subtle(w.worktreeDir)}\n`);
+    }
+    process.stdout.write("\n");
+    return 0;
+  }
+
+  if (sub === "diff") {
+    const worktrees = await client.listWorktrees(cwd);
+    const match = target
+      ? worktrees.find((w) => w.branch === target || w.worktreeDir === target || w.branch?.includes(target))
+      : worktrees.find((w) => w.isBabelManaged);
+    if (!match) throw new Error(target ? `Worktree "${target}" not found.` : "No Babel-managed worktrees found.");
+    const res = await client.getWorktreeDiff(match.worktreeDir);
+    if (args.json) {
+      process.stdout.write(`${JSON.stringify({ worktree: match, ...res }, null, 2)}\n`);
+      return 0;
+    }
+    process.stdout.write(`\n${c.bold(match.branch || match.worktreeDir)}\n${res.structured.summary}\n\n${args.stat ? "" : `${colorizeDiff(res.diff)}\n`}`);
+    return 0;
+  }
+
+  if (sub === "merge") {
+    if (!target) throw new Error("Usage: babel worktree merge <branch-name>");
+    const res = await client.mergeWorktree(cwd, target);
+    if (args.json) {
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return res.ok ? 0 : 1;
+    }
+    process.stdout.write(`${res.ok ? c.success("✓") : c.danger("✗")} ${res.detail}\n`);
+    return res.ok ? 0 : 1;
+  }
+
+  if (sub === "prune") {
+    const res = await client.pruneWorktrees(cwd);
+    if (args.json) {
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return 0;
+    }
+    process.stdout.write(
+      res.removed.length > 0
+        ? `${c.success("✓")} Pruned ${res.removed.length} clean worktree(s): ${res.removed.join(", ")}\n`
+        : `${c.muted("No clean Babel worktrees to prune.")}\n`
+    );
+    return 0;
+  }
+
+  if (sub === "rm" || sub === "remove") {
+    if (!target) throw new Error("Usage: babel worktree rm <branch-or-path>");
+    const worktrees = await client.listWorktrees(cwd);
+    const match = worktrees.find((w) => w.branch === target || w.worktreeDir === target || w.branch?.includes(target));
+    if (!match) throw new Error(`Worktree "${target}" not found.`);
+    if (!match.isBabelManaged) throw new Error(`Refusing to delete non-Babel-managed worktree "${match.worktreeDir}".`);
+    await client.removeWorktree(cwd, match.worktreeDir, match.branch);
+    process.stdout.write(`${c.success("✓")} Removed worktree ${match.branch || match.worktreeDir}\n`);
+    return 0;
+  }
+
+  throw new Error(`Unknown worktree subcommand "${sub}". Expected: list, diff, merge, rm, prune.`);
+}
+
+async function handleDoctorCommand(client: BabelClient, args: ParsedCliArgs, cwd: string): Promise<number> {
+  const report = await client.doctor(cwd);
+  const disc = readDiscoveryFile();
+  const nodeParts = process.versions.node.split(".").map(Number);
+  const nodeOk = nodeParts[0] > 22 || (nodeParts[0] === 22 && nodeParts[1] >= 5);
+  const claudeRt = report.runtimes["claude-code"];
+
+  const checks = [
+    { name: "Node.js (node:sqlite)", ok: nodeOk, detail: `v${process.versions.node} ${nodeOk ? "(native node:sqlite supported)" : "(requires >= 22.5.0)"}` },
+    { name: "Daemon Connection", ok: true, detail: `${client.mode} · ${client.baseUrl} (pid ${report.pid}, auth=${report.authEnabled ? "on" : "off"})` },
+    { name: "Discovery File", ok: !disc.stale, detail: disc.stale ? `Stale PID in ${disc.filePath}` : disc.info ? `Live (${disc.filePath})` : "Not present (standalone)" },
+    { name: "Claude Code CLI", ok: Boolean(claudeRt?.available), detail: claudeRt?.available ? `v${claudeRt.version} (${claudeRt.binaryPath})` : "Not found on PATH (optional unless using Claude Code OAuth)" },
+    ...report.providers.map((p) => ({ name: `Provider: ${p.name}`, ok: p.ok, detail: p.detail })),
+    { name: "Managed Worktrees", ok: true, detail: `${report.worktrees.length} Babel worktree(s) in this repo` }
+  ];
+
+  if (args.json) {
+    process.stdout.write(`${JSON.stringify({ ok: checks.every((x) => x.ok), checks, report }, null, 2)}\n`);
+    return checks.every((x) => x.ok) ? 0 : 1;
+  }
+
+  process.stdout.write(`\n${c.bold("▲ Babel Doctor")}\n`);
+  for (const ch of checks) {
+    const mark = ch.ok ? c.success("✓") : c.warn("!");
+    process.stdout.write(`  ${mark} ${c.ink(ch.name.padEnd(24))} ${c.muted(ch.detail)}\n`);
+  }
+  process.stdout.write("\n");
+  return checks.every((x) => x.ok) ? 0 : 1;
+}
+
 async function main(): Promise<number> {
-  const args = parseCliArgs(process.argv.slice(2));
+  const rawArgv = process.argv.slice(2);
+  const wantsJson = rawArgv.includes("--json");
+
+  let args: ParsedCliArgs;
+  try {
+    args = parseCliArgs(rawArgv);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (wantsJson) {
+      process.stdout.write(`${JSON.stringify({ schema: "babel.run/v1", ok: false, status: "error", exitCode: 2, error: msg }, null, 2)}\n`);
+    } else {
+      process.stderr.write(`${ce.danger("Error:")} ${msg}\n`);
+    }
+    return 2;
+  }
 
   if (args.command === "help") {
     printHelp();
@@ -59,12 +313,25 @@ async function main(): Promise<number> {
     return 0;
   }
 
-  const client = await connectBabelClient({
-    url: args.url,
-    token: args.token,
-    standalone: args.standalone,
-    workspaceDir: path.resolve(args.cwd || process.cwd())
-  });
+  const cwd = path.resolve(args.cwd || process.cwd());
+  let client: BabelClient;
+  try {
+    client = await connectBabelClient({
+      url: args.url,
+      token: args.token,
+      standalone: args.standalone,
+      trustWorkspace: args.trustWorkspace,
+      workspaceDir: cwd
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (args.json) {
+      process.stdout.write(`${JSON.stringify({ schema: "babel.run/v1", ok: false, status: "error", exitCode: 1, error: msg }, null, 2)}\n`);
+    } else {
+      process.stderr.write(`${ce.danger("Error:")} ${msg}\n`);
+    }
+    return 1;
+  }
 
   try {
     switch (args.command) {
@@ -94,6 +361,34 @@ async function main(): Promise<number> {
         );
         return 0;
       }
+
+      case "doctor":
+        return await handleDoctorCommand(client, args, cwd);
+
+      case "diff": {
+        let targetDir = cwd;
+        let sid = args.session?.trim() || "";
+        if (!sid && args.continueLatest) sid = (await resolveLatestSessionForCwd(client, cwd)) || "";
+        if (sid) {
+          const { session } = await client.getSessionMessages(sid);
+          if (!session) throw new Error(`Session "${sid}" not found.`);
+          targetDir = session.workspaceDir || cwd;
+        }
+        const res = await client.getWorktreeDiff(targetDir);
+        if (args.json) {
+          process.stdout.write(`${JSON.stringify({ dir: targetDir, ...res }, null, 2)}\n`);
+          return 0;
+        }
+        if (args.stat) {
+          process.stdout.write(`${res.structured.summary}\n`);
+          return 0;
+        }
+        process.stdout.write(`\n${colorizeDiff(res.diff)}\n\n`);
+        return 0;
+      }
+
+      case "worktree":
+        return await handleWorktreeCommand(client, args, cwd);
 
       case "models": {
         const { manifest } = await client.bootstrap();
@@ -154,20 +449,8 @@ async function main(): Promise<number> {
         return 0;
       }
 
-      case "providers": {
-        const providers = await client.listProviders();
-        if (args.json) {
-          process.stdout.write(`${JSON.stringify({ providers }, null, 2)}\n`);
-          return 0;
-        }
-        process.stdout.write(`\n${c.bold(`Providers (${providers.length})`)}\n`);
-        for (const p of providers) {
-          const st = p.enabled ? c.success("enabled") : c.muted("disabled");
-          process.stdout.write(`  ${c.ink(p.name.padEnd(20))} ${c.muted(p.kind.padEnd(16))} ${st}  ${c.subtle(p.baseUrl || "cli")}\n`);
-        }
-        process.stdout.write("\n");
-        return 0;
-      }
+      case "providers":
+        return await handleProvidersCommand(client, args);
 
       case "run":
         return await runHeadlessTurn(client, args);
@@ -179,6 +462,16 @@ async function main(): Promise<number> {
       default:
         return await startInteractiveTui(client, args);
     }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (args.json) {
+      process.stdout.write(
+        `${JSON.stringify({ schema: args.command === "swarm" ? "babel.swarm/v1" : "babel.run/v1", ok: false, status: "error", exitCode: 1, error: msg }, null, 2)}\n`
+      );
+    } else {
+      process.stderr.write(`${ce.danger("Error:")} ${msg}\n`);
+    }
+    return 1;
   } finally {
     await client.close();
   }
@@ -186,9 +479,10 @@ async function main(): Promise<number> {
 
 main()
   .then((code) => {
-    process.exit(code);
+    // Use process.exitCode so piped stdout drains cleanly without truncation
+    process.exitCode = code;
   })
   .catch((err) => {
-    process.stderr.write(`${c.danger("Error:")} ${err instanceof Error ? err.message : String(err)}\n`);
-    process.exit(1);
+    process.stderr.write(`${ce.danger("Error:")} ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exitCode = 1;
   });

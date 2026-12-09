@@ -1,10 +1,95 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import type { EffortLevel, NormalizedAgentEvent, PermissionMode } from "@babel-harness/contracts";
-import { c, colorizeDiff, createSpinner, formatDuration, formatRelativeTime, prettifyModel } from "./ansi.js";
+import { evaluateSendPolicy, redactSecrets } from "@babel-harness/secret-guard";
+import { c, ce, colorizeDiff, createSpinner, formatDuration, formatRelativeTime, prettifyModel } from "./ansi.js";
 import type { ParsedCliArgs } from "./args.js";
 import type { BabelClient } from "./client.js";
-import { resolveEffectiveModel, resolveNodeHint, runSwarmCommand } from "./runner.js";
+import { createMarkdownStream } from "./markdown.js";
+import {
+  expandAtFileMentions,
+  resolveDefaultPermissionMode,
+  resolveEffectiveModel,
+  resolveLatestSessionForCwd,
+  resolveNodeHint,
+  runSwarmCommand
+} from "./runner.js";
+
+const SLASH_COMMANDS = [
+  "/help",
+  "/model",
+  "/effort",
+  "/mode",
+  "/node",
+  "/spawn",
+  "/swarm",
+  "/sessions",
+  "/resume",
+  "/fork",
+  "/diff",
+  "/review",
+  "/worktree",
+  "/cost",
+  "/context",
+  "/compact",
+  "/new",
+  "/status",
+  "/exit"
+];
+
+function getHistoryPath(): string {
+  const home = process.env.BABEL_HOME?.trim() || path.join(os.homedir(), ".babel");
+  return path.join(home, "cli-history");
+}
+
+function loadHistory(): string[] {
+  try {
+    const file = getHistoryPath();
+    if (!fs.existsSync(file)) return [];
+    return fs
+      .readFileSync(file, "utf8")
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .slice(-300)
+      .reverse();
+  } catch {
+    return [];
+  }
+}
+
+function appendHistory(line: string): void {
+  const clean = line.replace(/[\r\n]+/g, " ").trim();
+  if (!clean || clean.length < 2) return;
+  try {
+    const file = getHistoryPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${clean}\n`, "utf8");
+  } catch {
+    /* best effort */
+  }
+}
+
+function listWorkspaceFilesForCompletion(cwd: string): string[] {
+  try {
+    const out = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 2500,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    return out
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 1500);
+  } catch {
+    return [];
+  }
+}
 
 function printBanner(info: {
   mode: "paired" | "embedded";
@@ -29,7 +114,7 @@ function printBanner(info: {
       `  ${c.bold(c.white("▲ BABEL"))} ${c.muted("CLI v0.1.0")}   ${pairBadge}\n` +
       `  ${c.muted("Workspace:")} ${c.ink(folder)}${branch}  ${c.subtle("·")}  ${c.muted("Node:")} ${c.ink(info.nodeName)}\n` +
       `  ${c.muted("Model:")} ${c.accent(prettifyModel(info.modelId))}  ${c.subtle("·")}  ${c.muted("Effort:")} ${c.ink(info.effort)}  ${c.subtle("·")}  ${c.muted("Mode:")} ${c.ink(info.permissionMode)}\n` +
-      `  ${c.subtle(`Session ${info.sessionId} · Type /help for commands, /model to switch, /swarm for multi-agent, Ctrl+C to abort`)}\n\n`
+      `  ${c.subtle(`Session ${info.sessionId} · Tab to complete · @file to attach · Esc/Ctrl+C interrupts turn · /help for commands`)}\n\n`
   );
 }
 
@@ -38,15 +123,18 @@ function printTuiHelp() {
     `\n${c.bold("Slash Commands")}\n` +
       `  ${c.accent("/model [hint]")}      List models or fuzzy-switch (e.g. /model fable, /model opus, /model gpt-6.2)\n` +
       `  ${c.accent("/effort <level>")}    Set reasoning effort: low | medium | high | xhigh | max\n` +
-      `  ${c.accent("/mode <mode>")}       Set permissions: review | ask | auto | full\n` +
+      `  ${c.accent("/mode <mode>")}       Set permissions: review | ask | auto | full (full asks confirmation)\n` +
       `  ${c.accent("/node [name]")}       Switch execution node: local or paired remote node (e.g. /node contabo)\n` +
       `  ${c.accent("/spawn <role> ...")}  Spawn a worker: /spawn Reviewer --model opus [--worktree] <task>\n` +
-      `  ${c.accent("/swarm <goal>")}      Launch parallel multi-agent swarm (Architect + Implementer + Reviewer)\n` +
-      `  ${c.accent("/sessions")}          List paired Desktop & CLI sessions\n` +
+      `  ${c.accent("/swarm <goal>")}      Multi-agent swarm (staged build or parallel --models opus,fable,sonnet)\n` +
+      `  ${c.accent("/sessions")}          List Desktop & CLI sessions (current workspace first)\n` +
       `  ${c.accent("/resume <id|#n>")}    Resume any Desktop or CLI session in this terminal\n` +
       `  ${c.accent("/fork")}              Fork current conversation into a sibling branch\n` +
-      `  ${c.accent("/diff")}              Show colorized git diff of workspace changes\n` +
-      `  ${c.accent("/review [model]")}    Run Dual Review on uncommitted changes or last reply\n` +
+      `  ${c.accent("/diff")}              Show colorized git diff of the active session's workspace/worktree\n` +
+      `  ${c.accent("/review [model]")}    Run Dual Review and save findings into the current conversation\n` +
+      `  ${c.accent("/worktree [sub]")}    Manage isolated agent worktrees (list | prune)\n` +
+      `  ${c.accent("/cost /context")}     Inspect session token usage, cost, and context summary\n` +
+      `  ${c.accent("/compact")}           Summarize and compact conversation context into a fresh fork\n` +
       `  ${c.accent("/new")}               Start a brand-new conversation\n` +
       `  ${c.accent("/status")}            Show pairing, active models, projects, and remote nodes\n` +
       `  ${c.accent("/exit")}              Exit Babel CLI\n\n`
@@ -54,29 +142,36 @@ function printTuiHelp() {
 }
 
 export async function startInteractiveTui(client: BabelClient, args: ParsedCliArgs): Promise<number> {
-  const workspaceDir = path.resolve(args.cwd || process.cwd());
+  const launchDir = path.resolve(args.cwd || process.cwd());
+  let activeWorkspaceDir = launchDir;
   let modelId = await resolveEffectiveModel(client, args.model);
   let effort: EffortLevel = args.effort ?? "high";
-  let permissionMode: PermissionMode = args.mode ?? "auto";
+  let permissionMode: PermissionMode = args.mode ?? (await resolveDefaultPermissionMode(client, launchDir));
   const initialNode = await resolveNodeHint(client, args.node);
   let nodeId = initialNode?.id ?? "local";
   let nodeName = initialNode?.name ?? "Local";
 
-  const wsInfo = await client.getWorkspace(workspaceDir).catch(() => ({ dir: workspaceDir, git: { branch: null } }));
   let sessionId = args.session?.trim() || "";
+  if (!sessionId && args.continueLatest) {
+    sessionId = (await resolveLatestSessionForCwd(client, launchDir)) || "";
+  }
+
+  let gitBranch: string | null = (await client.getWorkspace(launchDir).catch(() => ({ git: { branch: null } }))).git.branch ?? null;
 
   if (sessionId) {
     const { session, messages } = await client.getSessionMessages(sessionId);
     if (!session) throw new Error(`Session "${sessionId}" not found.`);
+    activeWorkspaceDir = session.workspaceDir || launchDir;
     modelId = args.model ? modelId : session.modelId || modelId;
     effort = args.effort ?? session.effort;
     permissionMode = args.mode ?? session.permissionMode;
     nodeId = session.nodeId || "local";
+    gitBranch = session.gitBranch ?? gitBranch;
     printBanner({
       mode: client.mode,
       baseUrl: client.baseUrl,
-      workspaceDir: session.workspaceDir || workspaceDir,
-      gitBranch: wsInfo.git.branch ?? null,
+      workspaceDir: activeWorkspaceDir,
+      gitBranch,
       modelId,
       effort,
       permissionMode,
@@ -94,20 +189,25 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
     }
   } else {
     const created = await client.createSession({
-      title: args.title || `CLI · ${path.basename(workspaceDir) || "workspace"}`,
-      workspaceDir,
+      title: args.title || `CLI · ${path.basename(launchDir) || "workspace"}`,
+      workspaceDir: launchDir,
       modelId,
       nodeId,
       effort,
       permissionMode,
-      worktree: args.worktree
+      worktree: args.worktree,
+      worktreeOptional: args.worktreeOptional
     });
     sessionId = created.session.id;
+    if (created.worktree?.created) {
+      activeWorkspaceDir = created.worktree.worktreeDir;
+      gitBranch = created.worktree.branch;
+    }
     printBanner({
       mode: client.mode,
       baseUrl: client.baseUrl,
-      workspaceDir: created.worktree?.worktreeDir ?? workspaceDir,
-      gitBranch: created.worktree?.branch ?? wsInfo.git.branch ?? null,
+      workspaceDir: activeWorkspaceDir,
+      gitBranch,
       modelId,
       effort,
       permissionMode,
@@ -116,56 +216,202 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
     });
   }
 
+  // Preload completion caches asynchronously so Tab completion is instant
+  let cachedModels: string[] = [];
+  let cachedNodes: string[] = ["local"];
+  let cachedFiles: string[] = listWorkspaceFilesForCompletion(activeWorkspaceDir);
+  void client.bootstrap().then(({ manifest }) => {
+    cachedModels = manifest.models.map((m) => m.id.replace(/^[^:]+::/, ""));
+    cachedNodes = ["local", ...manifest.nodes.filter((n) => !n.isLocal).map((n) => n.name)];
+  }).catch(() => {});
+
+  // Session telemetry accumulators
+  let sessionCostUsd = 0;
+  let sessionInputTokens = 0;
+  let sessionOutputTokens = 0;
+  let sessionTurns = 0;
+
+  const isTty = Boolean(process.stdin.isTTY);
+  const completer: readline.Completer = (line: string) => {
+    if (line.startsWith("/model ")) {
+      const sub = line.slice(7).toLowerCase();
+      const hits = cachedModels.filter((m) => m.toLowerCase().includes(sub)).map((m) => `/model ${m}`);
+      return [hits.slice(0, 15), line];
+    }
+    if (line.startsWith("/effort ")) {
+      const sub = line.slice(8).toLowerCase();
+      const hits = ["low", "medium", "high", "xhigh", "max"].filter((x) => x.startsWith(sub)).map((x) => `/effort ${x}`);
+      return [hits, line];
+    }
+    if (line.startsWith("/mode ")) {
+      const sub = line.slice(6).toLowerCase();
+      const hits = ["review", "ask", "auto", "full"].filter((x) => x.startsWith(sub)).map((x) => `/mode ${x}`);
+      return [hits, line];
+    }
+    if (line.startsWith("/node ")) {
+      const sub = line.slice(6).toLowerCase();
+      const hits = cachedNodes.filter((n) => n.toLowerCase().includes(sub)).map((n) => `/node ${n}`);
+      return [hits, line];
+    }
+    if (line.startsWith("/") && !line.includes(" ")) {
+      const hits = SLASH_COMMANDS.filter((cmd) => cmd.startsWith(line.toLowerCase()));
+      return [hits, line];
+    }
+    // @file completion anywhere in the prompt
+    const atMatch = line.match(/@([A-Za-z0-9_./\\-]*)$/);
+    if (atMatch) {
+      const partial = atMatch[1].toLowerCase();
+      const hits = cachedFiles.filter((f) => f.toLowerCase().includes(partial)).slice(0, 15).map((f) => `@${f}`);
+      return [hits, `@${atMatch[1]}`];
+    }
+    return [[], line];
+  };
+
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
-    historySize: 200,
-    terminal: Boolean(process.stdin.isTTY)
+    historySize: 300,
+    terminal: isTty,
+    completer
   });
 
+  // Pre-seed persisted input history
+  const hist = loadHistory();
+  if (hist.length > 0 && Array.isArray((rl as unknown as { history?: string[] }).history)) {
+    (rl as unknown as { history: string[] }).history.push(...hist);
+  }
+
+  // Enable bracketed paste so multi-line pastes buffer cleanly instead of triggering N concurrent turns
+  if (isTty) {
+    process.stdout.write("\x1b[?2004h");
+    readline.emitKeypressEvents(process.stdin, rl);
+  }
+
+  let closed = false;
+  let busy = false;
   let activeTurnCtrl: AbortController | null = null;
   let lastIdleCtrlC = 0;
   let pendingMultiline: string[] = [];
-  let cachedSessionList: Array<{ id: string; title: string; updatedAt: string; modelId: string }> = [];
+  let inBracketedPaste = false;
+  let pasteBuffer: string[] = [];
+  let confirmResolver: ((answer: string) => void) | null = null;
+  const submissionQueue: string[] = [];
+  let cachedSessionList: Array<{ id: string; title: string; updatedAt: string; modelId: string; workspaceDir: string }> = [];
 
   const promptLabel = () => {
     const shortModel = prettifyModel(modelId).replace(/^Claude\s+/i, "");
-    const tag = pendingMultiline.length > 0 ? c.muted("... ") : `${c.spark("babel")}${c.subtle(`[${shortModel}]`)}${c.white(" › ")}`;
-    return tag;
+    if (pendingMultiline.length > 0) return c.muted("... ");
+    return `${c.spark("babel")}${c.subtle(`[${shortModel}]`)}${c.white(" › ")}`;
   };
 
+  const safePrompt = () => {
+    if (closed || busy || confirmResolver) return;
+    rl.setPrompt(promptLabel());
+    rl.prompt();
+  };
+
+  const askConfirm = (question: string): Promise<string> =>
+    new Promise<string>((resolve) => {
+      confirmResolver = resolve;
+      process.stdout.write(`${c.warn("?")} ${question} `);
+    });
+
+  const interruptActiveTurn = () => {
+    if (!activeTurnCtrl) return;
+    const ctrl = activeTurnCtrl;
+    activeTurnCtrl = null;
+    ctrl.abort();
+    void client.abortSession(sessionId);
+    process.stderr.write(`\n${ce.warn("Interrupting turn...")}\n`);
+  };
+
+  // Live keypress listener (works EVEN while a turn is running because we NEVER pause readline!)
+  const onKeypress = (_str: string, key?: { name?: string; ctrl?: boolean }) => {
+    if (!key) return;
+    if (busy && (key.name === "escape" || (key.ctrl && key.name === "c"))) {
+      interruptActiveTurn();
+    }
+  };
+  if (isTty) {
+    process.stdin.on("keypress", onKeypress);
+  }
+
   rl.on("SIGINT", () => {
-    if (activeTurnCtrl) {
-      activeTurnCtrl.abort();
-      void client.abortSession(sessionId);
-      process.stdout.write(`\n${c.warn("Aborted current turn.")}\n`);
+    if (confirmResolver) {
+      const r = confirmResolver;
+      confirmResolver = null;
+      process.stdout.write("\n");
+      r("");
+      return;
+    }
+    if (busy) {
+      interruptActiveTurn();
       return;
     }
     const now = Date.now();
     if (now - lastIdleCtrlC < 1500) {
       process.stdout.write(`\n${c.muted("Goodbye.")}\n`);
+      closed = true;
       rl.close();
       return;
     }
     lastIdleCtrlC = now;
     pendingMultiline = [];
     process.stdout.write(`\n${c.muted("Press Ctrl+C again to exit, or type /exit.")}\n`);
-    rl.setPrompt(promptLabel());
-    rl.prompt();
+    safePrompt();
   });
 
-  const handleTurn = async (promptText: string) => {
+  const handleTurn = async (rawPrompt: string) => {
+    const expanded = expandAtFileMentions(rawPrompt, activeWorkspaceDir);
+    if (expanded.attached.length > 0) {
+      process.stderr.write(`${ce.subtle(`  attached: ${expanded.attached.join(", ")}`)}\n`);
+    }
+
+    let promptToSend = expanded.text;
+    let allowWithFindings = args.allowSecrets;
+
+    // Interactive Secret Guard check before sending
+    const policy = evaluateSendPolicy(promptToSend, "trusted");
+    if ((!policy.allowed || policy.requiresConfirmation) && !allowWithFindings) {
+      if (args.redactSecrets) {
+        promptToSend = redactSecrets(promptToSend).redacted;
+      } else {
+        process.stdout.write(
+          `\n${c.warn("Secret Guard detected potential credentials:")} ${policy.findings.map((f) => f.label).join(", ")}\n`
+        );
+        const ans = (await askConfirm("Send [r]edacted, send [y]es anyway, or [N] cancel?")).trim().toLowerCase();
+        if (ans === "r") {
+          promptToSend = redactSecrets(promptToSend).redacted;
+        } else if (ans === "y" || ans === "yes") {
+          allowWithFindings = true;
+        } else {
+          process.stdout.write(`${c.muted("Cancelled.")}\n\n`);
+          return;
+        }
+      }
+    }
+
     const ctrl = new AbortController();
     activeTurnCtrl = ctrl;
     const spinner = createSpinner(`${prettifyModel(modelId)} · thinking...`);
+    const mdStream = createMarkdownStream();
     const startedAt = Date.now();
     let wroteText = false;
-    let lastUsage = "";
+    let turnCost = 0;
+    let turnOutTok = 0;
+    let turnInTok = 0;
 
     try {
       await client.streamTurn(
         sessionId,
-        { prompt: promptText, modelId, effort, permissionMode, nodeId },
+        {
+          prompt: promptToSend,
+          modelId,
+          effort,
+          permissionMode,
+          nodeId,
+          allowWithFindings
+        },
         (ev) => {
           if (ev.type === "message.saved") return;
           const e = ev as NormalizedAgentEvent;
@@ -174,46 +420,72 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
           } else if (e.type === "status") {
             if (e.status === "thinking") spinner.update(`${prettifyModel(modelId)} · reasoning...`);
             else if (e.status === "running_tool") spinner.update(`running ${e.detail || "tool"}...`);
+          } else if (e.type === "thinking.delta") {
+            if (args.showThinking) {
+              spinner.stop();
+              process.stderr.write(ce.dim(ce.italic(e.text)));
+            }
           } else if (e.type === "tool.start") {
+            mdStream.flush();
             spinner.stop();
             if (wroteText) {
               process.stdout.write("\n");
               wroteText = false;
             }
-            process.stdout.write(`${c.accent("▸")} ${c.bold(e.name)} ${c.muted(e.inputSummary.slice(0, 96))}\n`);
+            process.stderr.write(`${ce.accent("▸")} ${ce.bold(e.name)} ${ce.muted(e.inputSummary.slice(0, 96))}\n`);
+            spinner.start(`running ${e.name}...`);
           } else if (e.type === "tool.end") {
-            const mark = e.ok ? c.success("✓") : c.danger("✗");
-            const dur = e.durationMs !== undefined ? c.muted(` ${formatDuration(e.durationMs)}`) : "";
-            process.stdout.write(`  ${mark} ${c.muted(e.name)}${dur}\n`);
+            spinner.stop();
+            const mark = e.ok ? ce.success("✓") : ce.danger("✗");
+            const dur = e.durationMs !== undefined ? ce.muted(` ${formatDuration(e.durationMs)}`) : "";
+            process.stderr.write(`  ${mark} ${ce.muted(e.name)}${dur}\n`);
+            spinner.start(`${prettifyModel(modelId)} · thinking...`);
           } else if (e.type === "subagent.progress") {
             spinner.stop();
-            const glyph = e.status === "done" ? c.success("◈") : e.status === "error" ? c.danger("◈") : c.spark("◈");
-            process.stdout.write(`${glyph} ${c.spark(`[${e.nodeName}]`)} ${c.muted(e.detail.slice(0, 110))}\n`);
+            const glyph = e.status === "done" ? ce.success("◈") : e.status === "error" ? ce.danger("◈") : ce.spark("◈");
+            process.stderr.write(`${glyph} ${ce.spark(`[${e.nodeName}]`)} ${ce.muted(e.detail.slice(0, 110))}\n`);
           } else if (e.type === "text.delta") {
             spinner.stop();
-            process.stdout.write(e.text);
+            mdStream.push(e.text);
             wroteText = true;
           } else if (e.type === "usage.update") {
-            const bits = [
-              formatDuration(e.durationMs ?? Date.now() - startedAt),
-              e.outputTokens ? `${e.outputTokens} tok` : null,
-              typeof e.costUsd === "number" ? `$${e.costUsd.toFixed(4)}` : null
-            ].filter(Boolean);
-            lastUsage = bits.join(" · ");
+            turnInTok = e.inputTokens ?? 0;
+            turnOutTok = e.outputTokens ?? 0;
+            turnCost = typeof e.costUsd === "number" ? e.costUsd : 0;
           } else if (e.type === "error") {
+            mdStream.flush();
             spinner.stop();
-            process.stdout.write(`\n${c.danger("Error:")} ${e.message}\n`);
+            process.stderr.write(`\n${ce.danger("Error:")} ${e.message}\n`);
           }
         },
         ctrl.signal
       );
+
+      mdStream.flush();
       spinner.stop();
       if (wroteText) process.stdout.write("\n");
-      if (lastUsage) process.stdout.write(`${c.subtle(`  ${prettifyModel(modelId)} · ${lastUsage}`)}\n\n`);
+      sessionTurns += 1;
+      sessionInputTokens += turnInTok;
+      sessionOutputTokens += turnOutTok;
+      sessionCostUsd += turnCost;
+
+      const statusBits = [
+        prettifyModel(modelId),
+        permissionMode,
+        gitBranch ? `git:${gitBranch}` : null,
+        formatDuration(Date.now() - startedAt),
+        turnOutTok > 0 ? `${turnOutTok} tok` : null,
+        turnCost > 0 ? `$${turnCost.toFixed(4)}` : null,
+        sessionCostUsd > 0 && sessionTurns > 1 ? `total $${sessionCostUsd.toFixed(4)}` : null
+      ].filter(Boolean);
+      process.stderr.write(`${ce.subtle(`  ${statusBits.join(" · ")}`)}\n\n`);
     } catch (err) {
+      mdStream.flush();
       spinner.stop();
       if (!ctrl.signal.aborted) {
-        process.stdout.write(`${c.danger("Error:")} ${err instanceof Error ? err.message : String(err)}\n\n`);
+        process.stderr.write(`${ce.danger("Error:")} ${err instanceof Error ? err.message : String(err)}\n\n`);
+      } else {
+        process.stderr.write(`${ce.warn("Turn aborted.")}\n\n`);
       }
     } finally {
       activeTurnCtrl = null;
@@ -226,6 +498,7 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
     const arg = rest.join(" ").trim();
 
     if (cmd === "exit" || cmd === "quit" || cmd === "q") {
+      closed = true;
       rl.close();
       return true;
     }
@@ -241,12 +514,12 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
           const active = m.id === modelId ? c.success("●") : c.subtle("·");
           process.stdout.write(`  ${active} ${c.ink(prettifyModel(m.label).padEnd(28))} ${c.muted(m.id)} ${c.subtle(`[${m.defaultRuntime}]`)}\n`);
         }
-        process.stdout.write(`\n${c.muted("Tip: /model fable  |  /model opus  |  /model gpt-6.2  |  /model kimi")}\n\n`);
+        process.stdout.write(`\n${c.muted("Tip: /model fable  |  /model opus  |  /model gpt-6.2  |  /model grok")}\n\n`);
         return false;
       }
       const resolved = await client.resolveModel(arg);
       if (!resolved) {
-        process.stdout.write(`${c.danger(`No model matching "${arg}".`)}\n`);
+        process.stdout.write(`${c.danger(`No model matching "${arg}".`)}\n\n`);
         return false;
       }
       modelId = resolved;
@@ -257,7 +530,7 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
     if (cmd === "effort" || cmd === "e") {
       const next = arg.toLowerCase() as EffortLevel;
       if (!["low", "medium", "high", "xhigh", "max"].includes(next)) {
-        process.stdout.write(`${c.muted(`Current effort: ${effort}. Usage: /effort low|medium|high|xhigh|max`)}\n`);
+        process.stdout.write(`${c.muted(`Current effort: ${effort}. Usage: /effort low|medium|high|xhigh|max`)}\n\n`);
         return false;
       }
       effort = next;
@@ -268,8 +541,15 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
     if (cmd === "mode") {
       const next = arg.toLowerCase() as PermissionMode;
       if (!["review", "ask", "auto", "full"].includes(next)) {
-        process.stdout.write(`${c.muted(`Current mode: ${permissionMode}. Usage: /mode review|ask|auto|full`)}\n`);
+        process.stdout.write(`${c.muted(`Current mode: ${permissionMode}. Usage: /mode review|ask|auto|full`)}\n\n`);
         return false;
+      }
+      if (next === "full" && permissionMode !== "full") {
+        const ans = (await askConfirm("Enable Turbo (full autonomous edits + shell execution)? [y/N]")).trim().toLowerCase();
+        if (ans !== "y" && ans !== "yes") {
+          process.stdout.write(`${c.muted("Kept permission mode:")} ${permissionMode}\n\n`);
+          return false;
+        }
       }
       permissionMode = next;
       await client.updateSession(sessionId, { permissionMode });
@@ -294,7 +574,7 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
       } else {
         const found = await resolveNodeHint(client, arg);
         if (!found) {
-          process.stdout.write(`${c.danger(`Node "${arg}" not found.`)}\n`);
+          process.stdout.write(`${c.danger(`Node "${arg}" not found.`)}\n\n`);
           return false;
         }
         nodeId = found.id;
@@ -305,13 +585,23 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
       return false;
     }
     if (cmd === "sessions" || cmd === "ls") {
-      const list = (await client.listSessions()).filter((s) => !s.archivedAt).slice(0, 15);
-      cachedSessionList = list;
+      const all = (await client.listSessions()).filter((s) => !s.archivedAt);
+      const norm = path.resolve(activeWorkspaceDir).toLowerCase();
+      // Prioritize sessions belonging to the current workspace
+      const sorted = [
+        ...all.filter((s) => path.resolve(s.workspaceDir || "").toLowerCase() === norm),
+        ...all.filter((s) => path.resolve(s.workspaceDir || "").toLowerCase() !== norm)
+      ].slice(0, 15);
+      cachedSessionList = sorted;
       process.stdout.write(`\n${c.bold("Recent Conversations (Desktop + CLI)")}\n`);
-      list.forEach((s, idx) => {
+      sorted.forEach((s, idx) => {
         const mark = s.id === sessionId ? c.success("●") : c.subtle(`${idx + 1}.`);
+        const otherDir =
+          path.resolve(s.workspaceDir || "").toLowerCase() !== norm
+            ? c.warn(` [${path.basename(s.workspaceDir || "")}]`)
+            : "";
         process.stdout.write(
-          `  ${mark.padEnd(4)} ${c.ink(s.title.slice(0, 44).padEnd(45))} ${c.muted(formatRelativeTime(s.updatedAt).padEnd(5))} ${c.subtle(s.id)}\n`
+          `  ${mark.padEnd(4)} ${c.ink(s.title.slice(0, 42).padEnd(43))} ${c.muted(formatRelativeTime(s.updatedAt).padEnd(5))} ${c.subtle(s.id)}${otherDir}\n`
         );
       });
       process.stdout.write(`\n${c.muted("Resume any session with: /resume 1  or  /resume sess_...")}\n\n`);
@@ -319,7 +609,7 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
     }
     if (cmd === "resume") {
       if (!arg) {
-        process.stdout.write(`${c.muted("Usage: /resume <sessionId | #index from /sessions>")}\n`);
+        process.stdout.write(`${c.muted("Usage: /resume <sessionId | #index from /sessions>")}\n\n`);
         return false;
       }
       let targetId = arg;
@@ -329,17 +619,25 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
         }
         const picked = cachedSessionList[Number(arg) - 1];
         if (!picked) {
-          process.stdout.write(`${c.danger(`No session at index ${arg}.`)}\n`);
+          process.stdout.write(`${c.danger(`No session at index ${arg}.`)}\n\n`);
           return false;
         }
         targetId = picked.id;
       }
       const { session, messages } = await client.getSessionMessages(targetId);
       if (!session) {
-        process.stdout.write(`${c.danger(`Session "${targetId}" not found.`)}\n`);
+        process.stdout.write(`${c.danger(`Session "${targetId}" not found.`)}\n\n`);
         return false;
       }
+      const prevDir = path.resolve(activeWorkspaceDir).toLowerCase();
+      const nextDir = path.resolve(session.workspaceDir || launchDir);
+      if (nextDir.toLowerCase() !== prevDir) {
+        process.stdout.write(`${c.warn("Note:")} Switched workspace context to ${c.ink(nextDir)}\n`);
+      }
       sessionId = session.id;
+      activeWorkspaceDir = nextDir;
+      gitBranch = session.gitBranch ?? null;
+      cachedFiles = listWorkspaceFilesForCompletion(activeWorkspaceDir);
       if (session.modelId) modelId = session.modelId;
       effort = session.effort;
       permissionMode = session.permissionMode;
@@ -348,15 +646,22 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
       return false;
     }
     if (cmd === "new" || cmd === "clear") {
+      activeWorkspaceDir = launchDir;
       const created = await client.createSession({
-        title: `CLI · ${path.basename(workspaceDir) || "workspace"}`,
-        workspaceDir,
+        title: `CLI · ${path.basename(launchDir) || "workspace"}`,
+        workspaceDir: launchDir,
         modelId,
         nodeId,
         effort,
         permissionMode
       });
       sessionId = created.session.id;
+      gitBranch = created.session.gitBranch ?? null;
+      cachedFiles = listWorkspaceFilesForCompletion(activeWorkspaceDir);
+      sessionCostUsd = 0;
+      sessionInputTokens = 0;
+      sessionOutputTokens = 0;
+      sessionTurns = 0;
       process.stdout.write(`${c.success("✓")} Started new conversation ${c.muted(`(${sessionId})`)}\n\n`);
       return false;
     }
@@ -367,30 +672,81 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
       return false;
     }
     if (cmd === "diff") {
-      const diff = await client.getDiff(workspaceDir);
+      const diff = await client.getDiff(activeWorkspaceDir);
       process.stdout.write(`\n${colorizeDiff(diff)}\n\n`);
       return false;
     }
     if (cmd === "review") {
       const revModel = arg ? await resolveEffectiveModel(client, arg) : modelId;
+      const ctrl = new AbortController();
+      activeTurnCtrl = ctrl;
       const spinner = createSpinner(`Dual Review (${prettifyModel(revModel)})...`);
+      const md = createMarkdownStream();
       let wrote = false;
-      await client.streamDualReview(sessionId, revModel, (ev) => {
-        if (ev.type === "text.delta") {
-          spinner.stop();
-          process.stdout.write(ev.text);
-          wrote = true;
-        } else if (ev.type === "error") {
-          spinner.stop();
-          process.stdout.write(`${c.danger("Review error:")} ${ev.message}\n`);
-        }
-      });
-      spinner.stop();
-      if (wrote) process.stdout.write("\n\n");
+      try {
+        await client.streamDualReview(
+          sessionId,
+          revModel,
+          (ev) => {
+            if (ev.type === "text.delta") {
+              spinner.stop();
+              md.push(ev.text);
+              wrote = true;
+            } else if (ev.type === "error") {
+              spinner.stop();
+              process.stderr.write(`${ce.danger("Review error:")} ${ev.message}\n`);
+            }
+          },
+          ctrl.signal
+        );
+      } finally {
+        activeTurnCtrl = null;
+        md.flush();
+        spinner.stop();
+      }
+      if (wrote) process.stdout.write(`\n${c.subtle("  Review saved into conversation history.")}\n\n`);
+      return false;
+    }
+    if (cmd === "worktree") {
+      if (arg === "prune") {
+        const res = await client.pruneWorktrees(activeWorkspaceDir);
+        process.stdout.write(
+          res.removed.length > 0
+            ? `${c.success("✓")} Pruned ${res.removed.length} clean worktree(s): ${res.removed.join(", ")}\n\n`
+            : `${c.muted("No clean managed worktrees to prune.")}\n\n`
+        );
+        return false;
+      }
+      const list = await client.listWorktrees(activeWorkspaceDir);
+      process.stdout.write(`\n${c.bold(`Worktrees (${list.length})`)}\n`);
+      for (const w of list) {
+        const tag = w.isBabelManaged ? c.spark("[babel]") : c.subtle("[main] ");
+        const dirty = w.dirtyCount > 0 ? c.warn(` (${w.dirtyCount} dirty)`) : c.muted(" (clean)");
+        process.stdout.write(`  ${tag} ${c.ink((w.branch || "detached").padEnd(32))} ${c.muted(w.worktreeDir)}${dirty}\n`);
+      }
+      process.stdout.write("\n");
+      return false;
+    }
+    if (cmd === "cost" || cmd === "context") {
+      const { messages } = await client.getSessionMessages(sessionId);
+      const totalChars = messages.reduce((acc, m) => acc + m.content.length, 0);
+      const estTokens = Math.round(totalChars / 4);
+      process.stdout.write(
+        `\n${c.bold("Session Telemetry")}\n` +
+          `  Session:    ${sessionId}\n` +
+          `  Workspace:  ${activeWorkspaceDir}${gitBranch ? ` (${gitBranch})` : ""}\n` +
+          `  Messages:   ${messages.length} (~${estTokens.toLocaleString()} est. tokens in transcript)\n` +
+          `  This CLI:   ${sessionTurns} turn(s) · ${sessionInputTokens.toLocaleString()} in / ${sessionOutputTokens.toLocaleString()} out · $${sessionCostUsd.toFixed(4)}\n\n`
+      );
+      return false;
+    }
+    if (cmd === "compact") {
+      await handleTurn(
+        "Produce a crisp, structured handoff summary of our progress, decisions, modified files, and remaining tasks so we can continue cleanly."
+      );
       return false;
     }
     if (cmd === "spawn") {
-      // /spawn Role [--model fable] [--worktree] task prompt...
       const tokens = arg.split(/\s+/).filter(Boolean);
       const role = tokens.shift() || "Specialist";
       let workerModel: string | undefined;
@@ -408,19 +764,19 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
       }
       const task = taskParts.join(" ").trim();
       if (!task) {
-        process.stdout.write(`${c.muted("Usage: /spawn <Role> [--model fable] [--worktree] <task>")}\n`);
+        process.stdout.write(`${c.muted("Usage: /spawn <Role> [--model fable] [--worktree] <task>")}\n\n`);
         return false;
       }
       await runSwarmCommand(client, {
         ...args,
         command: "swarm",
         prompt: task,
-        agents: [`${role}|${workerModel || ""}|${task}`],
+        agents: [`role=${role},model=${workerModel || ""},task=${task}`],
         worktree: wt,
         noSynth: true,
         json: false,
         streamJson: false,
-        cwd: workspaceDir,
+        cwd: activeWorkspaceDir,
         effort,
         mode: permissionMode
       });
@@ -429,7 +785,7 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
     }
     if (cmd === "swarm") {
       if (!arg) {
-        process.stdout.write(`${c.muted("Usage: /swarm [--models opus,fable,sonnet] [--worktree] <goal>")}\n`);
+        process.stdout.write(`${c.muted("Usage: /swarm [--models opus,fable,sonnet] [--worktree] <goal>")}\n\n`);
         return false;
       }
       const tokens = arg.split(/\s+/).filter(Boolean);
@@ -456,7 +812,7 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
         noSynth: false,
         json: false,
         streamJson: false,
-        cwd: workspaceDir,
+        cwd: activeWorkspaceDir,
         effort,
         mode: permissionMode,
         model: modelId
@@ -474,6 +830,7 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
         `\n${c.bold("Babel Status")}\n` +
           `  Connection: ${client.mode === "paired" ? c.success(`Paired (${client.baseUrl})`) : c.warn(`Standalone (${client.baseUrl})`)}\n` +
           `  Session:    ${sessionId}\n` +
+          `  Workspace:  ${activeWorkspaceDir}${gitBranch ? ` (${gitBranch})` : ""}\n` +
           `  Model:      ${prettifyModel(modelId)} (${modelId})\n` +
           `  Providers:  ${manifest.providers.length} configured · ${manifest.models.length} models\n` +
           `  Projects:   ${projects.map((p) => p.name).join(", ") || "none"}\n` +
@@ -482,47 +839,108 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
       return false;
     }
 
-    process.stdout.write(`${c.warn(`Unknown command "/${cmd}". Type /help for commands.`)}\n`);
+    process.stdout.write(`${c.warn(`Unknown command "/${cmd}". Type /help for commands.`)}\n\n`);
     return false;
   };
 
+  const drainQueue = async () => {
+    if (busy || closed) return;
+    while (submissionQueue.length > 0 && !closed) {
+      const next = submissionQueue.shift()!;
+      busy = true;
+      try {
+        if (next.startsWith("/")) {
+          const shouldExit = await handleSlash(next);
+          if (shouldExit) return;
+        } else {
+          await handleTurn(next);
+        }
+      } catch (err) {
+        process.stderr.write(`${ce.danger("Error:")} ${err instanceof Error ? err.message : String(err)}\n\n`);
+      } finally {
+        busy = false;
+      }
+    }
+    safePrompt();
+  };
+
   return new Promise<number>((resolve) => {
-    rl.setPrompt(promptLabel());
-    rl.prompt();
+    if (args.prompt.trim()) {
+      submissionQueue.push(args.prompt.trim());
+      void drainQueue();
+    } else {
+      safePrompt();
+    }
 
     rl.on("line", (rawLine) => {
-      void (async () => {
-        if (rawLine.endsWith("\\")) {
-          pendingMultiline.push(rawLine.slice(0, -1));
-          rl.setPrompt(promptLabel());
-          rl.prompt();
-          return;
-        }
+      if (confirmResolver) {
+        const fn = confirmResolver;
+        confirmResolver = null;
+        fn(rawLine);
+        return;
+      }
 
-        const fullInput = [...pendingMultiline, rawLine].join("\n").trim();
-        pendingMultiline = [];
-        if (!fullInput) {
-          rl.setPrompt(promptLabel());
-          rl.prompt();
-          return;
-        }
-
-        rl.pause();
-        try {
-          if (fullInput.startsWith("/")) {
-            const shouldExit = await handleSlash(fullInput);
-            if (shouldExit) return;
+      // Handle bracketed paste markers (\x1b[200~ ... \x1b[201~)
+      let line = rawLine;
+      if (line.includes("\x1b[200~")) {
+        inBracketedPaste = true;
+        pasteBuffer = [];
+        line = line.replace(/\x1b\[200~/g, "");
+      }
+      if (inBracketedPaste) {
+        if (line.includes("\x1b[201~")) {
+          inBracketedPaste = false;
+          pasteBuffer.push(line.replace(/\x1b\[201~/g, ""));
+          const pasted = pasteBuffer.join("\n").trim();
+          pasteBuffer = [];
+          if (pasted) {
+            const lineCount = pasted.split(/\r?\n/).length;
+            if (lineCount > 1) {
+              process.stderr.write(`${ce.subtle(`  [pasted ${lineCount} lines]`)}\n`);
+            }
+            appendHistory(pasted);
+            submissionQueue.push(pasted);
+            void drainQueue();
           } else {
-            await handleTurn(fullInput);
+            safePrompt();
           }
-        } finally {
-          rl.resume();
-          rl.setPrompt(promptLabel());
-          rl.prompt();
+          return;
         }
-      })();
+        pasteBuffer.push(line);
+        return;
+      }
+
+      if (line.endsWith("\\") && !/[A-Za-z]:\\/.test(line.slice(-4))) {
+        pendingMultiline.push(line.slice(0, -1));
+        safePrompt();
+        return;
+      }
+
+      const fullInput = [...pendingMultiline, line].join("\n").trim();
+      pendingMultiline = [];
+      if (!fullInput) {
+        safePrompt();
+        return;
+      }
+
+      appendHistory(fullInput);
+      if (busy) {
+        submissionQueue.push(fullInput);
+        process.stderr.write(`${ce.subtle(`  [queued — will run after current turn; press Esc/Ctrl+C to abort current]`)}\n`);
+        return;
+      }
+
+      submissionQueue.push(fullInput);
+      void drainQueue();
     });
 
-    rl.on("close", () => resolve(0));
+    rl.on("close", () => {
+      closed = true;
+      if (isTty) {
+        process.stdin.removeListener("keypress", onKeypress);
+        process.stdout.write("\x1b[?2004l");
+      }
+      resolve(0);
+    });
   });
 }

@@ -11,6 +11,7 @@ export interface TlsFetchOptions {
   signal?: AbortSignal;
   caCertPath?: string | null;
   allowInsecureTls?: boolean;
+  idleTimeoutMs?: number;
 }
 
 /**
@@ -76,6 +77,13 @@ export async function fetchWithTls(url: string, options: TlsFetchOptions = {}): 
       };
       options.signal.addEventListener("abort", onAbort, { once: true });
       req.on("close", () => options.signal?.removeEventListener("abort", onAbort));
+    }
+
+    const idleMs = options.idleTimeoutMs ?? 300_000;
+    if (idleMs > 0) {
+      req.setTimeout(idleMs, () => {
+        req.destroy(new Error(`Upstream socket timed out after ${Math.round(idleMs / 1000)}s of inactivity.`));
+      });
     }
 
     req.on("error", (err) => reject(err));

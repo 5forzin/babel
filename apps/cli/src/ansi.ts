@@ -1,26 +1,34 @@
-const useColor =
-  !process.env.NO_COLOR &&
-  (process.env.FORCE_COLOR === "1" || Boolean(process.stdout.isTTY));
+const noColor = Boolean(process.env.NO_COLOR);
+const forceColor = process.env.FORCE_COLOR === "1";
 
-const esc = (code: string) => (text: string) => (useColor ? `\x1b[${code}m${text}\x1b[0m` : text);
+export const stdoutUseColor = !noColor && (forceColor || Boolean(process.stdout.isTTY));
+export const stderrUseColor = !noColor && (forceColor || Boolean(process.stderr.isTTY));
 
-export const c = {
-  bold: esc("1"),
-  dim: esc("2"),
-  italic: esc("3"),
-  underline: esc("4"),
-  white: esc("97"),
-  ink: esc("38;5;252"),
-  muted: esc("38;5;244"),
-  subtle: esc("38;5;239"),
-  accent: esc("38;5;111"),
-  spark: esc("38;5;141"),
-  success: esc("38;5;114"),
-  warn: esc("38;5;215"),
-  danger: esc("38;5;203"),
-  cyan: esc("38;5;81"),
-  bgPill: esc("48;5;236;38;5;254")
+const makePalette = (enabled: boolean) => {
+  const esc = (code: string) => (text: string) => (enabled ? `\x1b[${code}m${text}\x1b[0m` : text);
+  return {
+    bold: esc("1"),
+    dim: esc("2"),
+    italic: esc("3"),
+    underline: esc("4"),
+    white: esc("97"),
+    ink: esc("38;5;252"),
+    muted: esc("38;5;244"),
+    subtle: esc("38;5;239"),
+    accent: esc("38;5;111"),
+    spark: esc("38;5;141"),
+    success: esc("38;5;114"),
+    warn: esc("38;5;215"),
+    danger: esc("38;5;203"),
+    cyan: esc("38;5;81"),
+    yellow: esc("38;5;221"),
+    bgCode: esc("48;5;235;38;5;252"),
+    bgPill: esc("48;5;236;38;5;254")
+  };
 };
+
+export const c = makePalette(stdoutUseColor);
+export const ce = makePalette(stderrUseColor);
 
 export function prettifyModel(raw: string): string {
   const clean = raw
@@ -73,48 +81,72 @@ export function colorizeDiff(diff: string): string {
     .join("\n");
 }
 
+function truncateTerminal(text: string, maxCols: number): string {
+  const clean = text.replace(/[\r\n\t]+/g, " ");
+  if (clean.length <= maxCols) return clean;
+  return `${clean.slice(0, Math.max(8, maxCols - 1))}…`;
+}
+
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 export interface Spinner {
-  update: (label: string) => void;
+  start: (nextLabel?: string) => void;
+  update: (nextLabel: string) => void;
   stop: (finalLine?: string) => void;
+  isActive: () => boolean;
 }
 
 export function createSpinner(initialLabel: string, enabled = Boolean(process.stderr.isTTY)): Spinner {
   let label = initialLabel;
   let frame = 0;
-  let active = enabled;
+  let active = false;
   let timer: NodeJS.Timeout | null = null;
 
   const render = () => {
-    if (!active) return;
+    if (!active || !enabled) return;
+    const cols = Math.max(40, (process.stderr.columns || 100) - 4);
     const ch = SPINNER_FRAMES[frame % SPINNER_FRAMES.length];
     frame += 1;
-    process.stderr.write(`\r\x1b[2K${c.spark(ch)} ${c.muted(label)}`);
+    process.stderr.write(`\r\x1b[2K${ce.spark(ch)} ${ce.muted(truncateTerminal(label, cols))}`);
   };
 
-  if (active) {
+  const start = (nextLabel?: string) => {
+    if (nextLabel !== undefined) label = nextLabel;
+    if (!enabled) return;
+    if (active) {
+      render();
+      return;
+    }
+    active = true;
     render();
-    timer = setInterval(render, 85);
-  }
+    timer = setInterval(render, 90);
+  };
+
+  const stop = (finalLine?: string) => {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+    if (active && enabled) {
+      process.stderr.write("\r\x1b[2K");
+    }
+    active = false;
+    if (finalLine) {
+      process.stderr.write(`${finalLine}\n`);
+    }
+  };
+
+  if (enabled) start(initialLabel);
 
   return {
+    start,
     update(nextLabel: string) {
       label = nextLabel;
-      if (active) render();
+      if (!enabled) return;
+      if (!active) start(nextLabel);
+      else render();
     },
-    stop(finalLine?: string) {
-      if (timer) {
-        clearInterval(timer);
-        timer = null;
-      }
-      if (active) {
-        process.stderr.write("\r\x1b[2K");
-      }
-      active = false;
-      if (finalLine) {
-        process.stderr.write(`${finalLine}\n`);
-      }
-    }
+    stop,
+    isActive: () => active
   };
 }

@@ -23,6 +23,9 @@ importers:
       '@babel-harness/daemon':
         specifier: workspace:*
         version: link:../daemon
+      '@babel-harness/secret-guard':
+        specifier: workspace:*
+        version: link:../../packages/secret-guard
 
   apps/cloud:
     dependencies:

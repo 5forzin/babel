@@ -26,10 +26,17 @@ import { LibraryService } from "./library-service.js";
 import { NodeHubService } from "./node-hub.js";
 import { ProjectService } from "./project-service.js";
 import { ProviderRegistry } from "./provider-registry.js";
-import { SessionService, type MessageRecord, type SessionRecord, type SessionSyncEvent, type SwarmWorkerSpec } from "./session-service.js";
+import { SessionBusyError, SessionService, type MessageRecord, type SessionRecord, type SessionSyncEvent, type SwarmWorkerSpec } from "./session-service.js";
 export type { MessageRecord, SessionRecord, SessionSyncEvent, SwarmWorkerSpec };
 import { TerminalService } from "./terminal-service.js";
-import { createAgentWorktree } from "./worktree-service.js";
+import {
+  createAgentWorktree,
+  getStructuredWorktreeDiff,
+  listAgentWorktrees,
+  mergeAgentWorktree,
+  pruneAgentWorktrees,
+  removeAgentWorktree
+} from "./worktree-service.js";
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -121,8 +128,11 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
   await moduleHost.registerBuiltin(docsAndSinksModule, true);
   await moduleHost.discoverFromDirectory(config.userModulesDir, "user");
 
-  const workspaceModulesDir = path.join(config.defaultWorkspaceDir, ".babel", "modules");
-  await moduleHost.discoverFromDirectory(workspaceModulesDir, "workspace");
+  // Never execute untrusted workspace code modules unless explicitly trusted (and never in embedded CLI mode)
+  if (!config.embedded && config.trustWorkspaceModules) {
+    const workspaceModulesDir = path.join(config.defaultWorkspaceDir, ".babel", "modules");
+    await moduleHost.discoverFromDirectory(workspaceModulesDir, "workspace");
+  }
 
   // Seed all enabled SDK Library Packs into SQLite FTS5
   library.seedPacks(moduleHost.getLibraryPacks());
@@ -167,7 +177,9 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
       knowledgeSourceIds: spec.knowledgeSourceIds
     })
   );
-  automations.startScheduler();
+  if (!config.embedded) {
+    automations.startScheduler();
+  }
 
   const getProfile = () => {
     const row = db.prepare("SELECT * FROM user_profile WHERE id = 1").get() as Record<string, unknown>;
@@ -216,16 +228,54 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
     };
   };
 
-  const isAuthorized = (req: IncomingMessage, url: URL): boolean => {
+  const isAllowedOrigin = (origin: string | undefined): boolean => {
+    if (!origin || origin === "null") return true;
+    return /^(https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?|file:\/\/)$/i.test(origin);
+  };
+
+  const isAuthorized = (req: IncomingMessage, url: URL, allowQueryToken = false): boolean => {
+    if (!isAllowedOrigin(req.headers.origin)) return false;
     if (!config.authToken) return true;
     const header = req.headers.authorization?.replace(/^Bearer\s+/i, "").trim();
-    const queryToken = url.searchParams.get("token")?.trim();
-    return header === config.authToken || queryToken === config.authToken;
+    if (header === config.authToken) return true;
+    if (allowQueryToken) {
+      const queryToken = url.searchParams.get("token")?.trim();
+      return queryToken === config.authToken;
+    }
+    return false;
+  };
+
+  const attachSse = (res: ServerResponse) => {
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache",
+      connection: "keep-alive"
+    });
+    const ctrl = new AbortController();
+    const emit = (ev: unknown) => {
+      if (!res.writableEnded) res.write(`data: ${JSON.stringify(ev)}\n\n`);
+    };
+    const ping = setInterval(() => {
+      if (!res.writableEnded) res.write(": ping\n\n");
+    }, 15_000);
+    const onClose = () => {
+      if (!res.writableEnded) ctrl.abort();
+    };
+    res.on("close", onClose);
+    const finish = () => {
+      clearInterval(ping);
+      res.removeListener("close", onClose);
+      if (!res.writableEnded) res.end();
+    };
+    return { emit, signal: ctrl.signal, finish };
   };
 
   const server = http.createServer(async (req, res) => {
     const origin = req.headers.origin;
-    if (origin && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) {
+    if (origin && !isAllowedOrigin(origin)) {
+      return sendJson(res, 403, { error: "Forbidden cross-origin request." });
+    }
+    if (origin && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(origin)) {
       res.setHeader("access-control-allow-origin", origin);
       res.setHeader("access-control-allow-methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS");
       res.setHeader("access-control-allow-headers", "content-type, authorization");
@@ -241,10 +291,10 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
 
     try {
       if (pathname === "/health" && req.method === "GET") {
-        return sendJson(res, 200, { ok: true, app: "babel-daemon", version: config.appVersion });
+        return sendJson(res, 200, { ok: true, app: "babel-daemon", version: config.appVersion, pid: process.pid });
       }
 
-      if (pathname.startsWith("/api/") && !isAuthorized(req, url)) {
+      if (pathname.startsWith("/api/") && !isAuthorized(req, url, false)) {
         return sendJson(res, 401, { error: "Unauthorized daemon token." });
       }
 
@@ -756,16 +806,66 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         const modelId = await providers.resolveModelByHint(String(body.hint || body.model || ""));
         return sendJson(res, 200, { modelId });
       }
+      if (pathname === "/api/doctor" && req.method === "GET") {
+        const dir = url.searchParams.get("dir") || config.defaultWorkspaceDir;
+        const pubProviders = providers.listPublic();
+        const providerChecks = await Promise.all(
+          pubProviders.map(async (p) => ({
+            id: p.id,
+            name: p.name,
+            kind: p.kind,
+            enabled: p.enabled,
+            ...(p.enabled ? await providers.testConnection(p.id) : { ok: true, detail: "disabled" })
+          }))
+        );
+        const worktrees = listAgentWorktrees(dir).filter((w) => w.isBabelManaged);
+        return sendJson(res, 200, {
+          nodeVersion: process.version,
+          pid: process.pid,
+          embedded: Boolean(config.embedded),
+          authEnabled: Boolean(config.authToken),
+          runtimes: providers.detectRuntimes(),
+          providers: providerChecks,
+          worktrees,
+          activeSessionIds: sessions.getActiveSessionIds()
+        });
+      }
+      if (pathname === "/api/worktrees" && req.method === "GET") {
+        const dir = url.searchParams.get("dir") || config.defaultWorkspaceDir;
+        return sendJson(res, 200, { worktrees: listAgentWorktrees(dir) });
+      }
+      if (pathname === "/api/worktrees/diff" && req.method === "GET") {
+        const dir = url.searchParams.get("dir") || config.defaultWorkspaceDir;
+        const baseSha = url.searchParams.get("baseSha") || null;
+        return sendJson(res, 200, {
+          structured: getStructuredWorktreeDiff(dir, baseSha),
+          diff: getWorkspaceDiff(dir)
+        });
+      }
+      if (pathname === "/api/worktrees/merge" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const dir = typeof body.dir === "string" && body.dir.trim() ? body.dir.trim() : config.defaultWorkspaceDir;
+        const branch = String(body.branch ?? "").trim();
+        if (!branch) return sendJson(res, 400, { error: "branch is required." });
+        const result = mergeAgentWorktree(dir, branch);
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+      if (pathname === "/api/worktrees/prune" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const dir = typeof body.dir === "string" && body.dir.trim() ? body.dir.trim() : config.defaultWorkspaceDir;
+        return sendJson(res, 200, pruneAgentWorktrees(dir));
+      }
+      if (pathname === "/api/worktrees" && req.method === "DELETE") {
+        const dir = url.searchParams.get("dir") || config.defaultWorkspaceDir;
+        const target = url.searchParams.get("target") || "";
+        const branch = url.searchParams.get("branch") || null;
+        if (!target) return sendJson(res, 400, { error: "target worktree path is required." });
+        removeAgentWorktree(dir, target, branch);
+        return sendJson(res, 200, { ok: true });
+      }
       if (pathname === "/api/agents/swarm" && req.method === "POST") {
         const body = await readJsonBody(req);
-        res.writeHead(200, {
-          "content-type": "text/event-stream; charset=utf-8",
-          "cache-control": "no-cache",
-          connection: "keep-alive"
-        });
-        const emit = (ev: unknown) => {
-          if (!res.writableEnded) res.write(`data: ${JSON.stringify(ev)}\n\n`);
-        };
+        const sse = attachSse(res);
         try {
           const workers = Array.isArray(body.workers) ? (body.workers as SwarmWorkerSpec[]) : [];
           await sessions.runSwarm({
@@ -776,19 +876,23 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
             coordinatorModel: typeof body.coordinatorModel === "string" ? body.coordinatorModel : undefined,
             workers,
             synthesize: body.synthesize !== false,
+            staged: body.staged === true,
             effort: typeof body.effort === "string" ? (body.effort as EffortLevel) : "high",
             permissionMode: typeof body.permissionMode === "string" ? (body.permissionMode as PermissionMode) : "auto",
-            onEvent: emit
+            timeoutMs: typeof body.timeoutMs === "number" ? body.timeoutMs : undefined,
+            maxToolRounds: typeof body.maxToolRounds === "number" ? body.maxToolRounds : undefined,
+            signal: sse.signal,
+            onEvent: sse.emit
           });
         } catch (err) {
-          emit({
+          sse.emit({
             type: "error",
             code: "swarm_error",
             message: err instanceof Error ? err.message : String(err),
             recoverable: true
           });
         } finally {
-          res.end();
+          sse.finish();
         }
         return;
       }
@@ -801,11 +905,17 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
           ? body.workspaceDir.trim()
           : config.defaultWorkspaceDir;
         let effectiveDir = rawWorkspace;
-        let worktreeMeta: { created: boolean; worktreeDir: string; branch: string | null } | null = null;
+        let worktreeMeta: { created: boolean; worktreeDir: string; branch: string | null; baseSha: string | null } | null = null;
         if (body.worktree === true && (!body.nodeId || body.nodeId === "local")) {
-          const wt = createAgentWorktree(rawWorkspace, typeof body.title === "string" ? body.title : "cli");
-          effectiveDir = wt.worktreeDir;
-          worktreeMeta = { created: wt.created, worktreeDir: wt.worktreeDir, branch: wt.branch };
+          try {
+            const wt = createAgentWorktree(rawWorkspace, typeof body.title === "string" ? body.title : "cli", {
+              strict: body.worktreeOptional !== true
+            });
+            effectiveDir = wt.worktreeDir;
+            worktreeMeta = { created: wt.created, worktreeDir: wt.worktreeDir, branch: wt.branch, baseSha: wt.baseSha };
+          } catch (err) {
+            return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+          }
         }
         const session = sessions.createSession({
           title: typeof body.title === "string" ? body.title : undefined,
@@ -829,14 +939,10 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
       if (sessTurnMatch && req.method === "POST") {
         const sid = decodeURIComponent(sessTurnMatch[1]);
         const body = await readJsonBody(req);
-        res.writeHead(200, {
-          "content-type": "text/event-stream; charset=utf-8",
-          "cache-control": "no-cache",
-          connection: "keep-alive"
-        });
-        const emit = (ev: unknown) => {
-          if (!res.writableEnded) res.write(`data: ${JSON.stringify(ev)}\n\n`);
-        };
+        if (sessions.getActiveSessionIds().includes(sid)) {
+          return sendJson(res, 409, { error: `Session "${sid}" already has an active turn running.` });
+        }
+        const sse = attachSse(res);
         try {
           const out = await sessions.runSessionTurn({
             sessionId: sid,
@@ -846,19 +952,22 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
             permissionMode: typeof body.permissionMode === "string" ? (body.permissionMode as PermissionMode) : undefined,
             nodeId: typeof body.nodeId === "string" ? body.nodeId : undefined,
             enableTools: body.enableTools !== false,
+            maxToolRounds: typeof body.maxToolRounds === "number" ? body.maxToolRounds : undefined,
+            timeoutMs: typeof body.timeoutMs === "number" ? body.timeoutMs : undefined,
             allowWithFindings: body.allowWithFindings === true,
-            onEvent: emit
+            signal: sse.signal,
+            onEvent: sse.emit
           });
-          emit({ type: "message.saved", message: out.message });
+          sse.emit({ type: "message.saved", message: out.message });
         } catch (err) {
-          emit({
+          sse.emit({
             type: "error",
-            code: "turn_error",
+            code: err instanceof SessionBusyError ? "session_busy" : "turn_error",
             message: err instanceof Error ? err.message : String(err),
             recoverable: true
           });
         } finally {
-          res.end();
+          sse.finish();
         }
         return;
       }
@@ -870,24 +979,18 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
       if (sessReviewMatch && req.method === "POST") {
         const sid = decodeURIComponent(sessReviewMatch[1]);
         const body = await readJsonBody(req);
-        res.writeHead(200, {
-          "content-type": "text/event-stream; charset=utf-8",
-          "cache-control": "no-cache",
-          connection: "keep-alive"
-        });
-        const emit = (ev: unknown) => {
-          if (!res.writableEnded) res.write(`data: ${JSON.stringify(ev)}\n\n`);
-        };
+        const sse = attachSse(res);
         try {
           await sessions.runDualReview({
             sessionId: sid,
             reviewerModelId: String(body.reviewerModelId ?? ""),
-            onEvent: emit
+            signal: sse.signal,
+            onEvent: sse.emit
           });
         } catch (err) {
-          emit({ type: "error", code: "review_error", message: err instanceof Error ? err.message : String(err), recoverable: true });
+          sse.emit({ type: "error", code: "review_error", message: err instanceof Error ? err.message : String(err), recoverable: true });
         } finally {
-          res.end();
+          sse.finish();
         }
         return;
       }
@@ -941,15 +1044,21 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
 
       sendJson(res, 404, { error: `Route not found: ${req.method} ${pathname}` });
     } catch (err) {
+      if (err instanceof SessionBusyError) {
+        return sendJson(res, 409, { error: err.message });
+      }
+      if (err && typeof err === "object" && "name" in err && (err as { name: string }).name === "ZodError") {
+        return sendJson(res, 400, { error: err instanceof Error ? err.message : "Invalid request payload." });
+      }
       sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
     }
   });
 
-  // WebSocket Multiplexer (/ws/terminal and /ws/desktop-bridge)
+  // WebSocket Multiplexer (/ws/terminal, /ws/desktop-bridge, /ws/events)
   const wss = new WebSocketServer({ noServer: true });
   server.on("upgrade", (req, socket, head) => {
     const url = new URL(req.url || "/", `http://${config.bindHost}:${config.port}`);
-    if (!isAuthorized(req, url)) {
+    if (!isAuthorized(req, url, true)) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
       socket.destroy();
       return;
@@ -1040,6 +1149,7 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
           /* ignore */
         }
       }
+      sessions.abortAll();
       automations.stop();
       terminalService.closeAll();
       nodeHub.closeAll();

@@ -39,7 +39,7 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
 
   const activeTools = input.enableTools === false ? [] : (input.tools ?? []);
   const toolMap = new Map<string, AgentToolSpec>(activeTools.map((t) => [t.name, t]));
-  const maxRounds = Math.max(1, input.maxToolRounds ?? 8);
+  const maxRounds = Math.max(1, input.maxToolRounds ?? 20);
   const modelToSend = input.upstreamModelId || input.modelId;
 
   input.onEvent({
@@ -74,8 +74,11 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
       : `${trimmedBase}/v1/chat/completions`;
 
   let maxTokens = resolveMaxOutputTokens(input.effort, input.maxOutputTokens, input.contextTokens);
+  let includeStreamUsage = true;
+  let completedNormally = false;
 
   for (let round = 0; round < maxRounds; round += 1) {
+    if (input.signal?.aborted) throw new Error("Execution aborted by user.");
     let res: Response | null = null;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const payload: Record<string, unknown> = {
@@ -84,6 +87,9 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
         max_tokens: maxTokens,
         messages
       };
+      if (includeStreamUsage) {
+        payload.stream_options = { include_usage: true };
+      }
       if (activeTools.length > 0) {
         payload.tools = activeTools.map((t) => ({
           type: "function",
@@ -127,6 +133,10 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
       }
 
       if (candidate.status === 400 && attempt < 2) {
+        if (includeStreamUsage && /stream_options|include_usage|unknown|unrecognized/i.test(detail)) {
+          includeStreamUsage = false;
+          continue;
+        }
         const lower = extractLowerMaxTokensCeiling(detail, maxTokens);
         if (lower !== null && lower < maxTokens) {
           maxTokens = lower;
@@ -244,6 +254,7 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
 
     const toolCalls = Array.from(pendingByIndex.values()).filter((t) => t.name.length > 0);
     if (toolCalls.length === 0) {
+      completedNormally = true;
       break;
     }
 
@@ -258,6 +269,7 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
     });
 
     for (const tc of toolCalls) {
+      if (input.signal?.aborted) throw new Error("Execution aborted by user.");
       let parsedArgs: Record<string, unknown> = {};
       if (tc.arguments.trim()) {
         try {
@@ -307,6 +319,9 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
     }
   }
 
+  if (!completedNormally) {
+    stopReason = "max_tool_rounds";
+  }
   const durationMs = Date.now() - startedAt;
   const ttftMs = firstTokenAt ? firstTokenAt - startedAt : durationMs;
 

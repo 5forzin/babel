@@ -250,6 +250,11 @@ export function openBabelDatabase(sqlitePath: string): DatabaseSync {
   if (!sessionCols.has("pinned")) db.exec("ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;");
   if (!sessionCols.has("unread")) db.exec("ALTER TABLE sessions ADD COLUMN unread INTEGER NOT NULL DEFAULT 0;");
   if (!sessionCols.has("archived_at")) db.exec("ALTER TABLE sessions ADD COLUMN archived_at TEXT;");
+  if (!sessionCols.has("parent_session_id")) db.exec("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT;");
+  if (!sessionCols.has("session_kind")) db.exec("ALTER TABLE sessions ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'chat';");
+
+  // Reset any automations left stuck in 'running' after an abrupt crash
+  db.prepare("UPDATE automations SET last_run_status = 'idle' WHERE last_run_status = 'running'").run();
 
   return db;
 }

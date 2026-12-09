@@ -274,12 +274,7 @@ async function handleNodeSocketMessage(
       return;
     }
 
-    const cmd =
-      typeof msg.params?.command === "string" && msg.params.command.trim()
-        ? msg.params.command.trim()
-        : typeof msg.params?.prompt === "string"
-          ? `echo "Task received on ${os.hostname()}: ${msg.params.prompt.replace(/"/g, "'").slice(0, 160)}"`
-          : "";
+    const cmd = typeof msg.params?.command === "string" ? msg.params.command.trim() : "";
 
     if (!cmd) {
       ws.send(
@@ -287,7 +282,7 @@ async function handleNodeSocketMessage(
           type: "rpc.response",
           requestId: msg.requestId,
           ok: false,
-          error: "Either command or prompt is required."
+          error: "A concrete shell command is required for node.spawn_task (prompt interpolation into a shell is disabled for safety)."
         })
       );
       return;
