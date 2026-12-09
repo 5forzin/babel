@@ -43,10 +43,16 @@ async function isDaemonHealthy(): Promise<boolean> {
 async function ensureDaemonRunning(): Promise<void> {
   if (await isDaemonHealthy()) return;
 
+  const packagedDaemon = path.join(process.resourcesPath, "babel-daemon.mjs");
+  const packagedRenderer = path.join(process.resourcesPath, "renderer");
   const repoRoot = path.resolve(__dirname, "..", "..", "..");
-  const daemonDist = path.join(repoRoot, "apps", "daemon", "dist", "index.js");
-  const rendererDist = path.resolve(__dirname, "..", "dist");
-  if (!fs.existsSync(daemonDist)) return;
+  const devDaemon = path.join(repoRoot, "apps", "daemon", "dist", "index.js");
+  const devRenderer = path.resolve(__dirname, "..", "dist");
+
+  const usePackaged = app.isPackaged && fs.existsSync(packagedDaemon);
+  const daemonEntry = usePackaged ? packagedDaemon : devDaemon;
+  const rendererDist = usePackaged ? packagedRenderer : devRenderer;
+  if (!fs.existsSync(daemonEntry)) return;
 
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
@@ -56,10 +62,19 @@ async function ensureDaemonRunning(): Promise<void> {
     ...(fs.existsSync(rendererDist) ? { STATIC_DIR: rendererDist } : {})
   };
   delete childEnv.NODE_OPTIONS;
-  delete childEnv.ELECTRON_RUN_AS_NODE;
 
-  embeddedDaemon = spawn(process.platform === "win32" ? "node.exe" : "node", [daemonDist], {
-    cwd: repoRoot,
+  let runtimeBin: string;
+  if (usePackaged) {
+    // Reuse Electron's built-in Node 24 runtime (with native node:sqlite) for zero external dependencies
+    runtimeBin = process.execPath;
+    childEnv.ELECTRON_RUN_AS_NODE = "1";
+  } else {
+    delete childEnv.ELECTRON_RUN_AS_NODE;
+    runtimeBin = process.platform === "win32" ? "node.exe" : "node";
+  }
+
+  embeddedDaemon = spawn(runtimeBin, [daemonEntry], {
+    cwd: usePackaged ? app.getPath("home") : repoRoot,
     env: childEnv,
     shell: false,
     windowsHide: true,
@@ -68,7 +83,7 @@ async function ensureDaemonRunning(): Promise<void> {
   embeddedDaemon.stdout?.resume();
   embeddedDaemon.stderr?.resume();
 
-  for (let i = 0; i < 30; i += 1) {
+  for (let i = 0; i < 40; i += 1) {
     if (await isDaemonHealthy()) return;
     await new Promise((r) => setTimeout(r, 200));
   }
@@ -80,6 +95,13 @@ async function createWindow(): Promise<void> {
   const isWin = process.platform === "win32";
   const isMac = process.platform === "darwin";
 
+  const iconCandidates = [
+    path.join(process.resourcesPath, "icon.ico"),
+    path.resolve(__dirname, "..", "build", "icon.ico"),
+    path.resolve(__dirname, "..", "build", "icon.png")
+  ];
+  const windowIcon = iconCandidates.find((p) => fs.existsSync(p));
+
   mainWindow = new BrowserWindow({
     width: 1460,
     height: 920,
@@ -88,6 +110,7 @@ async function createWindow(): Promise<void> {
     backgroundColor: "#0D0E11",
     show: false,
     title: "Babel",
+    ...(windowIcon ? { icon: windowIcon } : {}),
     ...(isWin
       ? {
           titleBarStyle: "hidden" as const,

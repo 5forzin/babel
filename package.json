@@ -14,6 +14,8 @@
     "dev:desktop": "pnpm --filter @babel-harness/desktop run dev",
     "dev:electron": "pnpm --filter @babel-harness/desktop run dev:electron",
     "build": "pnpm -r --workspace-concurrency=1 run build",
+    "package:win": "pnpm run build && pnpm --filter @babel-harness/desktop run package:win",
+    "package:portable": "pnpm run build && pnpm --filter @babel-harness/desktop run package:portable",
     "typecheck": "pnpm -r run typecheck",
     "test": "pnpm -r run test"
   },

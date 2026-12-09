@@ -1,6 +1,8 @@
 {
   "name": "@babel-harness/desktop",
   "version": "0.1.0",
+  "description": "Babel — Modular, local-first AI agent harness with Living Library, Embedded Browser, and Remote Nodes",
+  "author": "Anthony Sforzin",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -9,10 +11,66 @@
     "dev": "vite --host 127.0.0.1 --port 5173",
     "build:renderer": "vite build",
     "build:electron": "tsc -p tsconfig.electron.json",
+    "build:icon": "node scripts/generate-icon.mjs",
+    "build:daemon-bundle": "node scripts/bundle-daemon.mjs",
     "build": "pnpm run build:renderer && pnpm run build:electron",
+    "package:win": "pnpm run build && pnpm run build:icon && pnpm run build:daemon-bundle && electron-builder --win nsis portable",
+    "package:portable": "pnpm run build && pnpm run build:icon && pnpm run build:daemon-bundle && electron-builder --win portable",
     "dev:electron": "pnpm run build:electron && electron dist-electron/main.js",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
     "test": "node --experimental-strip-types --test src/**/*.test.ts"
+  },
+  "build": {
+    "appId": "dev.sforzin.babel",
+    "productName": "Babel",
+    "asar": true,
+    "npmRebuild": false,
+    "nodeGypRebuild": false,
+    "directories": {
+      "buildResources": "build",
+      "output": "release"
+    },
+    "files": [
+      "dist-electron/**/*",
+      "package.json",
+      "!node_modules/**"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/babel-daemon.mjs",
+        "to": "babel-daemon.mjs"
+      },
+      {
+        "from": "dist",
+        "to": "renderer"
+      },
+      {
+        "from": "build/icon.ico",
+        "to": "icon.ico"
+      }
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": false,
+      "target": [
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        },
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "Babel-${version}-portable.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "Babel-${version}-setup.exe"
+    }
   },
   "dependencies": {
     "@babel-harness/contracts": "workspace:*",
@@ -31,6 +89,8 @@
     "@types/react-dom": "^19.1.4",
     "@vitejs/plugin-react": "^4.5.0",
     "electron": "^45.6.1",
+    "electron-builder": "^26.0.12",
+    "esbuild": "^0.25.4",
     "tailwindcss": "^4.1.7",
     "vite": "^6.3.5"
   }

@@ -10,3 +10,7 @@ dist-electron/
 Thumbs.db
 coverage/
 *.log
+apps/desktop/release/
+apps/desktop/resources/
+apps/desktop/build/icon.png
+apps/desktop/build/icon.ico
