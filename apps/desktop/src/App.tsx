@@ -78,23 +78,25 @@ export function App() {
       <TitleBar />
 
       <main className="workspace">
-        {/* Primary column: Active View sheet + optional docked Integrated Terminal */}
+        {/* Primary column: Active View sheet (with optional inline Overview card) + docked Integrated Terminal */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-1.5">
-          <div className="sheet flex min-h-0 flex-1 flex-col">
-            {activeView === "chat" && <ChatCanvas />}
-            {activeView === "library" && <LibraryView />}
-            {activeView === "automations" && <AutomationsView />}
-            {activeView === "nodes" && <NodesView />}
-            {activeView === "modules" && <ModulesView />}
+          <div className="sheet flex min-h-0 flex-1 flex-row">
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              {activeView === "chat" && <ChatCanvas />}
+              {activeView === "library" && <LibraryView />}
+              {activeView === "automations" && <AutomationsView />}
+              {activeView === "nodes" && <NodesView />}
+              {activeView === "modules" && <ModulesView />}
+            </div>
+            <OverviewPopover />
           </div>
           <TerminalPane />
         </div>
 
-        {/* Docked Right Sidebar (Tools launcher, Embedded Browser, Git Diff, Dual Review) */}
+        {/* Docked Right Sidebar (Tools launcher, Embedded Browser, Git Diff, Dual Review — mutually exclusive with Overview) */}
         <RightSidebar />
       </main>
 
-      <OverviewPopover />
       <SettingsModal />
       <CommandPalette />
       <ProviderOnboarding />

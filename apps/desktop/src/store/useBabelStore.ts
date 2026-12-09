@@ -440,8 +440,35 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
       diffDrawerOpen: false,
       reviewDrawerOpen: false
     }),
-  toggleOverview: () => set((s) => ({ overviewOpen: !s.overviewOpen })),
-  setOverviewOpen: (open) => set({ overviewOpen: open }),
+  toggleOverview: () =>
+    set((s) => {
+      const next = !s.overviewOpen;
+      return {
+        overviewOpen: next,
+        ...(next
+          ? {
+              rightSidebarOpen: false,
+              rightSidebarMode: "menu" as const,
+              browserPaneOpen: false,
+              diffDrawerOpen: false,
+              reviewDrawerOpen: false
+            }
+          : {})
+      };
+    }),
+  setOverviewOpen: (open) =>
+    set({
+      overviewOpen: open,
+      ...(open
+        ? {
+            rightSidebarOpen: false,
+            rightSidebarMode: "menu" as const,
+            browserPaneOpen: false,
+            diffDrawerOpen: false,
+            reviewDrawerOpen: false
+          }
+        : {})
+    }),
   toggleBrowserPane: (url) =>
     set((s) => {
       const open = url ? true : !(s.rightSidebarOpen && s.rightSidebarMode === "browser");
@@ -456,7 +483,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
       };
     }),
   setBrowserUrl: (url) => set({ browserUrl: url }),
-  toggleTerminalPane: () => set((s) => ({ terminalPaneOpen: !s.terminalPaneOpen, overviewOpen: false })),
+  toggleTerminalPane: () => set((s) => ({ terminalPaneOpen: !s.terminalPaneOpen })),
   openDiffDrawer: (file = null) => {
     set({
       rightSidebarOpen: true,
