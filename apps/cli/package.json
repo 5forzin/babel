@@ -1,0 +1,20 @@
+{
+  "name": "@babel-harness/cli",
+  "version": "0.1.0",
+  "description": "Babel CLI — paired multi-agent coding harness for CCR, Claude, OpenAI, Kimi, Grok, and local/remote nodes",
+  "type": "module",
+  "license": "MIT",
+  "main": "./dist/bin.js",
+  "bin": {
+    "babel": "./dist/bin.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --experimental-strip-types --test src/**/*.test.ts"
+  },
+  "dependencies": {
+    "@babel-harness/contracts": "workspace:*",
+    "@babel-harness/daemon": "workspace:*"
+  }
+}

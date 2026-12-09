@@ -16,6 +16,7 @@ import { evaluateSendPolicy, redactSecrets } from "@babel-harness/secret-guard";
 import { create } from "zustand";
 import {
   babelApi,
+  getWsBase,
   type CloudStatus,
   type MessageRecord,
   type ProjectRecord,
@@ -167,6 +168,7 @@ interface BabelStore {
   selectedProjectFilter: string | null; // null = All, "none" = Not in Project, or project.id
   showArchivedSessions: boolean;
   sessions: SessionRecord[];
+  remoteRunningSessionIds: string[];
   activeSessionId: string | null;
   messages: MessageRecord[];
   navHistory: string[];
@@ -318,6 +320,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
   selectedProjectFilter: null,
   showArchivedSessions: false,
   sessions: [],
+  remoteRunningSessionIds: [],
   activeSessionId: null,
   messages: [],
   navHistory: [],
@@ -411,6 +414,51 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
       if (firstActive) {
         void get().selectSession(firstActive.id);
       }
+
+      // Live real-time sync with Babel CLI & background subagents over /ws/events
+      const connectEvents = () => {
+        try {
+          const token = window.babelDesktop?.apiToken;
+          const wsUrl = `${getWsBase()}/ws/events${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+          const ws = new WebSocket(wsUrl);
+          ws.onmessage = (evt) => {
+            try {
+              const msg = JSON.parse(String(evt.data)) as {
+                type?: string;
+                activeSessionIds?: string[];
+                sessionId?: string;
+                active?: boolean;
+              };
+              if (msg.type === "sync.init" && Array.isArray(msg.activeSessionIds)) {
+                set({ remoteRunningSessionIds: msg.activeSessionIds });
+              } else if (msg.type === "turn.state" && msg.sessionId) {
+                const sid = msg.sessionId;
+                set((s) => ({
+                  remoteRunningSessionIds: msg.active
+                    ? Array.from(new Set([...s.remoteRunningSessionIds, sid]))
+                    : s.remoteRunningSessionIds.filter((id) => id !== sid)
+                }));
+                if (!msg.active) {
+                  void babelApi.listSessions().then(({ sessions: latest }) => set({ sessions: latest })).catch(() => {});
+                  if (get().activeSessionId === sid && !get().streaming.active) {
+                    void babelApi.getSessionMessages(sid).then(({ messages }) => set({ messages })).catch(() => {});
+                  }
+                }
+              } else if (msg.type === "sessions.changed") {
+                void babelApi.listSessions().then(({ sessions: latest }) => set({ sessions: latest })).catch(() => {});
+              }
+            } catch {
+              /* ignore malformed event */
+            }
+          };
+          ws.onclose = () => {
+            window.setTimeout(connectEvents, 3000);
+          };
+        } catch {
+          /* ignore */
+        }
+      };
+      connectEvents();
     } catch (err) {
       set({
         initialized: true,

@@ -481,6 +481,43 @@ export class ProviderRegistry {
     };
   }
 
+  async resolveModelByHint(hint: string): Promise<string | null> {
+    const raw = hint.trim();
+    if (!raw) return null;
+    const models = await this.buildCatalogModels();
+    if (models.length === 0) return null;
+
+    const q = raw.toLowerCase();
+    // 1. Exact composite ID or exact upstream ID
+    const exact = models.find((m) => {
+      const id = m.id.toLowerCase();
+      const sep = id.indexOf("::");
+      const upstream = sep >= 0 ? id.slice(sep + 2) : id;
+      const tail = upstream.includes("/") ? upstream.slice(upstream.lastIndexOf("/") + 1) : upstream;
+      return id === q || upstream === q || tail === q || m.label.toLowerCase() === q;
+    });
+    if (exact) return exact.id;
+
+    // 2. Fuzzy token match (e.g. "fable", "opus", "opus 5.5", "gpt-6.2", "kimi")
+    const tokens = q.split(/[\s/_-]+/).filter(Boolean);
+    let best: { id: string; score: number } | null = null;
+    for (const m of models) {
+      const hay = `${m.id} ${m.label}`.toLowerCase();
+      if (!tokens.every((t) => hay.includes(t))) continue;
+      let score = 50;
+      const sep = m.id.indexOf("::");
+      const upstream = (sep >= 0 ? m.id.slice(sep + 2) : m.id).toLowerCase();
+      const tail = upstream.includes("/") ? upstream.slice(upstream.lastIndexOf("/") + 1) : upstream;
+      if (tail.startsWith(q)) score += 30;
+      else if (tail.includes(q)) score += 20;
+      // Prefer newer flagship versions when multiple share a family name (e.g. "opus" -> opus-5-5 over opus-5)
+      if (/5-5|5\.5|6\.2|6-2|5-2|5\.2|4\.7/.test(tail)) score += 8;
+      if (/highspeed|mini|haiku/.test(tail) && !tokens.some((t) => /highspeed|mini|haiku|fast/.test(t))) score -= 3;
+      if (!best || score > best.score) best = { id: m.id, score };
+    }
+    return best?.id ?? null;
+  }
+
   async testConnection(providerId: string): Promise<{ ok: boolean; detail: string; modelCount?: number }> {
     const p = this.getById(providerId);
     if (!p) return { ok: false, detail: "Provider not found." };

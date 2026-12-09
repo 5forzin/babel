@@ -54,6 +54,7 @@ export function Sidebar() {
   const modules = useBabelStore((s) => s.modules);
   const activeSessionId = useBabelStore((s) => s.activeSessionId);
   const streamingSessionId = useBabelStore((s) => (s.streaming.active ? s.streaming.sessionId : null));
+  const remoteRunningSessionIds = useBabelStore((s) => s.remoteRunningSessionIds);
   const workspaceDir = useBabelStore((s) => s.workspaceDir);
   const navHistory = useBabelStore((s) => s.navHistory);
   const navIndex = useBabelStore((s) => s.navIndex);
@@ -202,20 +203,26 @@ export function Sidebar() {
     });
   }, [sessions, showArchivedSessions, selectedProjectFilter, searchQuery, projectMap]);
 
+  const runningSet = useMemo(() => {
+    const setIds = new Set<string>(remoteRunningSessionIds);
+    if (streamingSessionId) setIds.add(streamingSessionId);
+    return setIds;
+  }, [remoteRunningSessionIds, streamingSessionId]);
+
   const runningSessions = useMemo(
-    () => (showArchivedSessions ? [] : scopedSessions.filter((s) => s.id === streamingSessionId)),
-    [scopedSessions, streamingSessionId, showArchivedSessions]
+    () => (showArchivedSessions ? [] : scopedSessions.filter((s) => runningSet.has(s.id))),
+    [scopedSessions, runningSet, showArchivedSessions]
   );
   const pinnedSessions = useMemo(
-    () => (showArchivedSessions ? [] : scopedSessions.filter((s) => s.pinned && s.id !== streamingSessionId)),
-    [scopedSessions, streamingSessionId, showArchivedSessions]
+    () => (showArchivedSessions ? [] : scopedSessions.filter((s) => s.pinned && !runningSet.has(s.id))),
+    [scopedSessions, runningSet, showArchivedSessions]
   );
   const idleSessions = useMemo(
     () =>
       showArchivedSessions
         ? scopedSessions
-        : scopedSessions.filter((s) => !s.pinned && s.id !== streamingSessionId),
-    [scopedSessions, streamingSessionId, showArchivedSessions]
+        : scopedSessions.filter((s) => !s.pinned && !runningSet.has(s.id)),
+    [scopedSessions, runningSet, showArchivedSessions]
   );
 
   const onlineRemoteNodes = nodes.filter((n) => !n.isLocal && n.status === "online").length;

@@ -11,7 +11,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_PORT = Number(process.env.PORT || 8780);
 const DAEMON_URL = `http://127.0.0.1:${DAEMON_PORT}`;
 const DEV_RENDERER_URL = process.env.VITE_DEV_SERVER_URL || "";
-const LAUNCH_API_TOKEN = process.env.BABEL_TOKEN?.trim() || crypto.randomBytes(32).toString("hex");
+let LAUNCH_API_TOKEN = process.env.BABEL_TOKEN?.trim() || crypto.randomBytes(32).toString("hex");
 process.env.BABEL_TOKEN = LAUNCH_API_TOKEN;
 
 let mainWindow: BrowserWindow | null = null;
@@ -41,7 +41,21 @@ async function isDaemonHealthy(): Promise<boolean> {
 }
 
 async function ensureDaemonRunning(): Promise<void> {
-  if (await isDaemonHealthy()) return;
+  if (await isDaemonHealthy()) {
+    try {
+      const discPath = path.join(app.getPath("home"), ".babel", "daemon.json");
+      if (fs.existsSync(discPath)) {
+        const info = JSON.parse(fs.readFileSync(discPath, "utf8")) as { url?: string; token?: string };
+        if (info.url === DAEMON_URL && typeof info.token === "string") {
+          LAUNCH_API_TOKEN = info.token;
+          process.env.BABEL_TOKEN = info.token;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
 
   const packagedDaemon = path.join(process.resourcesPath, "babel-daemon.mjs");
   const packagedRenderer = path.join(process.resourcesPath, "renderer");

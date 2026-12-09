@@ -13,7 +13,7 @@ import { frontendUiPackModule } from "@babel-harness/module-pack-frontend-ui";
 import { cyberIntelModule } from "@babel-harness/module-source-cyber-intel";
 import { docsAndSinksModule } from "@babel-harness/module-source-docs-git";
 import { BabelModuleHost } from "@babel-harness/sdk";
-import { WebSocketServer } from "ws";
+import { WebSocketServer, type WebSocket } from "ws";
 import { AutomationService } from "./automation-service.js";
 import { BrowserBridge } from "./browser-bridge.js";
 import { CloudClientService } from "./cloud-client.js";
@@ -26,8 +26,10 @@ import { LibraryService } from "./library-service.js";
 import { NodeHubService } from "./node-hub.js";
 import { ProjectService } from "./project-service.js";
 import { ProviderRegistry } from "./provider-registry.js";
-import { SessionService } from "./session-service.js";
+import { SessionService, type MessageRecord, type SessionRecord, type SessionSyncEvent, type SwarmWorkerSpec } from "./session-service.js";
+export type { MessageRecord, SessionRecord, SessionSyncEvent, SwarmWorkerSpec };
 import { TerminalService } from "./terminal-service.js";
+import { createAgentWorktree } from "./worktree-service.js";
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -125,6 +127,21 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
   // Seed all enabled SDK Library Packs into SQLite FTS5
   library.seedPacks(moduleHost.getLibraryPacks());
 
+  const eventClients = new Set<WebSocket>();
+  const broadcastSyncEvent = (ev: SessionSyncEvent) => {
+    if (eventClients.size === 0) return;
+    const payload = JSON.stringify(ev);
+    for (const client of eventClients) {
+      if (client.readyState === 1) {
+        try {
+          client.send(payload);
+        } catch {
+          /* ignore broken client */
+        }
+      }
+    }
+  };
+
   const sessions = new SessionService(
     db,
     providers,
@@ -134,7 +151,8 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
     browserBridge,
     terminalService,
     nodeHub,
-    projects
+    projects,
+    broadcastSyncEvent
   );
 
   const automations = new AutomationService(db, moduleHost, (spec) =>
@@ -733,11 +751,66 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
       if (pathname === "/api/sessions" && req.method === "GET") {
         return sendJson(res, 200, { sessions: sessions.listSessions() });
       }
+      if (pathname === "/api/models/resolve" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const modelId = await providers.resolveModelByHint(String(body.hint || body.model || ""));
+        return sendJson(res, 200, { modelId });
+      }
+      if (pathname === "/api/agents/swarm" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache",
+          connection: "keep-alive"
+        });
+        const emit = (ev: unknown) => {
+          if (!res.writableEnded) res.write(`data: ${JSON.stringify(ev)}\n\n`);
+        };
+        try {
+          const workers = Array.isArray(body.workers) ? (body.workers as SwarmWorkerSpec[]) : [];
+          await sessions.runSwarm({
+            goal: String(body.goal ?? ""),
+            workspaceDir: typeof body.workspaceDir === "string" && body.workspaceDir.trim()
+              ? body.workspaceDir.trim()
+              : config.defaultWorkspaceDir,
+            coordinatorModel: typeof body.coordinatorModel === "string" ? body.coordinatorModel : undefined,
+            workers,
+            synthesize: body.synthesize !== false,
+            effort: typeof body.effort === "string" ? (body.effort as EffortLevel) : "high",
+            permissionMode: typeof body.permissionMode === "string" ? (body.permissionMode as PermissionMode) : "auto",
+            onEvent: emit
+          });
+        } catch (err) {
+          emit({
+            type: "error",
+            code: "swarm_error",
+            message: err instanceof Error ? err.message : String(err),
+            recoverable: true
+          });
+        } finally {
+          res.end();
+        }
+        return;
+      }
+      if (pathname === "/api/sessions/active" && req.method === "GET") {
+        return sendJson(res, 200, { activeSessionIds: sessions.getActiveSessionIds() });
+      }
       if (pathname === "/api/sessions" && req.method === "POST") {
         const body = await readJsonBody(req);
+        const rawWorkspace = typeof body.workspaceDir === "string" && body.workspaceDir.trim()
+          ? body.workspaceDir.trim()
+          : config.defaultWorkspaceDir;
+        let effectiveDir = rawWorkspace;
+        let worktreeMeta: { created: boolean; worktreeDir: string; branch: string | null } | null = null;
+        if (body.worktree === true && (!body.nodeId || body.nodeId === "local")) {
+          const wt = createAgentWorktree(rawWorkspace, typeof body.title === "string" ? body.title : "cli");
+          effectiveDir = wt.worktreeDir;
+          worktreeMeta = { created: wt.created, worktreeDir: wt.worktreeDir, branch: wt.branch };
+        }
         const session = sessions.createSession({
           title: typeof body.title === "string" ? body.title : undefined,
-          workspaceDir: typeof body.workspaceDir === "string" ? body.workspaceDir : config.defaultWorkspaceDir,
+          workspaceDir: effectiveDir,
+          exactWorkspaceDir: body.exactWorkspaceDir === true || Boolean(worktreeMeta?.created),
           projectId:
             body.projectId === null ? null : typeof body.projectId === "string" ? body.projectId : undefined,
           nodeId: typeof body.nodeId === "string" ? body.nodeId : "local",
@@ -745,7 +818,7 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
           effort: (body.effort as EffortLevel) ?? "high",
           permissionMode: (body.permissionMode as PermissionMode) ?? "ask"
         });
-        return sendJson(res, 201, { session });
+        return sendJson(res, 201, { session, worktree: worktreeMeta });
       }
       const sessMsgMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/messages$/);
       if (sessMsgMatch && req.method === "GET") {
@@ -772,6 +845,7 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
             effort: typeof body.effort === "string" ? (body.effort as EffortLevel) : undefined,
             permissionMode: typeof body.permissionMode === "string" ? (body.permissionMode as PermissionMode) : undefined,
             nodeId: typeof body.nodeId === "string" ? body.nodeId : undefined,
+            enableTools: body.enableTools !== false,
             allowWithFindings: body.allowWithFindings === true,
             onEvent: emit
           });
@@ -898,8 +972,26 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
       return;
     }
 
+    if (url.pathname === "/ws/events") {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        eventClients.add(ws);
+        try {
+          ws.send(JSON.stringify({ type: "sync.init", activeSessionIds: sessions.getActiveSessionIds() }));
+        } catch {
+          /* ignore */
+        }
+        ws.on("close", () => {
+          eventClients.delete(ws);
+        });
+      });
+      return;
+    }
+
     socket.destroy();
   });
+
+  const discoveryFile = path.join(config.babelHomeDir, "daemon.json");
+  let wroteDiscovery = false;
 
   return {
     config,
@@ -918,14 +1010,40 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
       return new Promise<number>((resolve) => {
         server.listen(config.port, config.bindHost, () => {
           const addr = server.address();
-          resolve(typeof addr === "object" && addr ? addr.port : config.port);
+          const boundPort = typeof addr === "object" && addr ? addr.port : config.port;
+          if (config.port !== 0) {
+            try {
+              const info = {
+                pid: process.pid,
+                url: `http://${config.bindHost}:${boundPort}`,
+                wsUrl: `ws://${config.bindHost}:${boundPort}`,
+                token: config.authToken,
+                version: config.appVersion,
+                startedAt: new Date().toISOString()
+              };
+              fs.writeFileSync(discoveryFile, JSON.stringify(info, null, 2), { mode: 0o600 });
+              wroteDiscovery = true;
+            } catch {
+              /* ignore */
+            }
+          }
+          resolve(boundPort);
         });
       });
     },
     async close(): Promise<void> {
+      if (wroteDiscovery) {
+        try {
+          const raw = JSON.parse(fs.readFileSync(discoveryFile, "utf8")) as { pid?: number };
+          if (raw.pid === process.pid) fs.rmSync(discoveryFile, { force: true });
+        } catch {
+          /* ignore */
+        }
+      }
       automations.stop();
       terminalService.closeAll();
       nodeHub.closeAll();
+      eventClients.clear();
       for (const client of wss.clients) {
         client.terminate();
       }

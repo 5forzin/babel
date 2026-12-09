@@ -19,6 +19,38 @@ import type { NodeHubService } from "./node-hub.js";
 import type { ProjectService } from "./project-service.js";
 import type { ProviderRegistry } from "./provider-registry.js";
 import type { TerminalService } from "./terminal-service.js";
+import { createAgentWorktree, summarizeWorktreeDiff } from "./worktree-service.js";
+
+export interface SessionSyncEvent {
+  type: "sessions.changed" | "turn.state";
+  sessionId?: string;
+  active?: boolean;
+  detail?: string;
+}
+
+export interface SubagentResult {
+  ok: boolean;
+  sessionId: string;
+  role: string;
+  modelId: string;
+  runtime: RuntimeId;
+  text: string;
+  error?: string;
+  worktreeDir?: string;
+  branch?: string | null;
+  diffStat?: string;
+  durationMs: number;
+}
+
+export interface SwarmWorkerSpec {
+  role: string;
+  prompt: string;
+  model?: string;
+  effort?: EffortLevel;
+  permissionMode?: PermissionMode;
+  nodeId?: string;
+  worktree?: boolean;
+}
 
 export interface StoredToolCall {
   callId: string;
@@ -81,8 +113,21 @@ export class SessionService {
     private readonly browserBridge: BrowserBridge,
     private readonly terminalService: TerminalService,
     private readonly nodeHub: NodeHubService,
-    private readonly projects?: ProjectService
+    private readonly projects?: ProjectService,
+    private readonly onSyncEvent?: (ev: SessionSyncEvent) => void
   ) {}
+
+  getActiveSessionIds(): string[] {
+    return Array.from(this.activeAborts.keys());
+  }
+
+  private emitSync(ev: SessionSyncEvent): void {
+    try {
+      this.onSyncEvent?.(ev);
+    } catch {
+      /* ignore listener errors */
+    }
+  }
 
   listSessions(): SessionRecord[] {
     const rows = this.db
@@ -141,6 +186,7 @@ export class SessionService {
   createSession(input: {
     title?: string;
     workspaceDir: string;
+    exactWorkspaceDir?: boolean;
     projectId?: string | null;
     nodeId?: string;
     modelId: string;
@@ -156,7 +202,7 @@ export class SessionService {
           : null
         : this.projects?.findByDir(input.workspaceDir) ?? null;
 
-    const effectiveDir = matchedProject?.rootDir || input.workspaceDir;
+    const effectiveDir = input.exactWorkspaceDir ? input.workspaceDir : matchedProject?.rootDir || input.workspaceDir;
     const effectiveModel = input.modelId || matchedProject?.defaultModelId || "";
     const effectiveNode = input.nodeId?.trim() || matchedProject?.nodeId || "local";
     const effectiveMode = input.permissionMode ?? matchedProject?.defaultPermissionMode ?? "ask";
@@ -187,7 +233,9 @@ export class SessionService {
         now
       );
 
-    return this.getSession(id)!;
+    const created = this.getSession(id)!;
+    this.emitSync({ type: "sessions.changed", sessionId: created.id });
+    return created;
   }
 
   updateSession(
@@ -239,7 +287,9 @@ export class SessionService {
         id
       );
 
-    return this.getSession(id);
+    const updated = this.getSession(id);
+    if (updated) this.emitSync({ type: "sessions.changed", sessionId: updated.id });
+    return updated;
   }
 
   forkSession(id: string): SessionRecord | null {
@@ -297,12 +347,16 @@ export class SessionService {
       );
     }
 
-    return this.getSession(forkedId);
+    const forked = this.getSession(forkedId);
+    if (forked) this.emitSync({ type: "sessions.changed", sessionId: forked.id });
+    return forked;
   }
 
   deleteSession(id: string): boolean {
     this.abortSession(id);
-    return this.db.prepare("DELETE FROM sessions WHERE id = ?").run(id).changes > 0;
+    const ok = this.db.prepare("DELETE FROM sessions WHERE id = ?").run(id).changes > 0;
+    if (ok) this.emitSync({ type: "sessions.changed", sessionId: id });
+    return ok;
   }
 
   abortSession(id: string): boolean {
@@ -339,7 +393,10 @@ export class SessionService {
     workspaceDir: string;
     nodeId?: string;
     sessionId?: string;
+    modelId?: string;
+    effort?: EffortLevel;
     permissionMode: PermissionMode;
+    subagentDepth?: number;
     onEvent?: (ev: NormalizedAgentEvent) => void;
     knowledgeSourceIds?: string[];
   }): AgentToolSpec[] {
@@ -626,6 +683,125 @@ export class SessionService {
       }
     ];
 
+    // Native Multi-Agent Orchestration Tools (depth-capped to avoid runaway recursion)
+    const depth = options.subagentDepth ?? 0;
+    if (depth < 2) {
+      tools.push(
+        {
+          name: "babel_spawn_agent",
+          description:
+            "Spawn an autonomous specialized Babel subagent to execute a focused coding, research, or review task using any configured model (e.g. 'opus', 'fable', 'sonnet', 'gpt-6.2', 'kimi', 'grok'). Set worktree=true for isolated git branch editing.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              role: { type: "string", description: "Short specialist role (e.g. 'Backend Engineer', 'Security Reviewer')" },
+              prompt: { type: "string", description: "Complete, self-contained instructions and expected deliverable" },
+              model: { type: "string", description: "Optional model name/hint (e.g. 'fable', 'opus-5-5', 'gpt-6.2-sol', 'kimi')" },
+              effort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max"] },
+              permissionMode: { type: "string", enum: ["review", "ask", "auto", "full"] },
+              worktree: { type: "boolean", description: "Create an isolated git worktree branch for safe parallel code edits" },
+              nodeId: { type: "string", description: "Optional remote Babel Node ID (defaults to local)" }
+            },
+            required: ["role", "prompt"]
+          },
+          execute: async (args) => {
+            const res = await this.spawnSubagent({
+              parentSessionId: options.sessionId,
+              role: String(args.role ?? "Specialist"),
+              prompt: String(args.prompt ?? ""),
+              modelHint: typeof args.model === "string" ? args.model : undefined,
+              fallbackModelId: options.modelId,
+              workspaceDir: options.workspaceDir,
+              effort: (typeof args.effort === "string" ? args.effort : options.effort ?? "high") as EffortLevel,
+              permissionMode: (typeof args.permissionMode === "string"
+                ? args.permissionMode
+                : options.permissionMode) as PermissionMode,
+              nodeId: typeof args.nodeId === "string" ? args.nodeId : options.nodeId ?? "local",
+              worktree: args.worktree === true,
+              depth: depth + 1,
+              onEvent: options.onEvent
+            });
+            const meta = [
+              `Subagent: ${res.role} (${res.modelId})`,
+              `Session: ${res.sessionId}`,
+              `Status: ${res.ok ? "completed" : "failed"} (${res.durationMs}ms)`,
+              res.branch ? `Worktree: ${res.worktreeDir} (branch: ${res.branch})` : "",
+              res.diffStat ? `Changes:\n${res.diffStat}` : ""
+            ]
+              .filter(Boolean)
+              .join("\n");
+            return {
+              ok: res.ok,
+              output: `${meta}\n\n${res.ok ? res.text : res.error || "Subagent failed"}`
+            };
+          }
+        },
+        {
+          name: "babel_spawn_parallel",
+          description:
+            "Spawn multiple specialized Babel subagents IN PARALLEL across different models and optional isolated git worktrees, then return all aggregated results.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              tasks: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    role: { type: "string" },
+                    prompt: { type: "string" },
+                    model: { type: "string" },
+                    effort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max"] },
+                    permissionMode: { type: "string", enum: ["review", "ask", "auto", "full"] },
+                    worktree: { type: "boolean" },
+                    nodeId: { type: "string" }
+                  },
+                  required: ["role", "prompt"]
+                }
+              }
+            },
+            required: ["tasks"]
+          },
+          execute: async (args) => {
+            const rawTasks = Array.isArray(args.tasks) ? (args.tasks as Array<Record<string, unknown>>) : [];
+            if (rawTasks.length === 0) return { ok: false, output: "No tasks provided to babel_spawn_parallel." };
+            const limited = rawTasks.slice(0, 6);
+            const settled = await Promise.all(
+              limited.map((t) =>
+                this.spawnSubagent({
+                  parentSessionId: options.sessionId,
+                  role: String(t.role ?? "Worker"),
+                  prompt: String(t.prompt ?? ""),
+                  modelHint: typeof t.model === "string" ? t.model : undefined,
+                  fallbackModelId: options.modelId,
+                  workspaceDir: options.workspaceDir,
+                  effort: (typeof t.effort === "string" ? t.effort : options.effort ?? "high") as EffortLevel,
+                  permissionMode: (typeof t.permissionMode === "string"
+                    ? t.permissionMode
+                    : options.permissionMode) as PermissionMode,
+                  nodeId: typeof t.nodeId === "string" ? t.nodeId : options.nodeId ?? "local",
+                  worktree: t.worktree === true,
+                  depth: depth + 1,
+                  onEvent: options.onEvent
+                })
+              )
+            );
+            const allOk = settled.every((r) => r.ok);
+            const summary = settled
+              .map(
+                (r, idx) =>
+                  `## [${idx + 1}] ${r.role} (${r.modelId}) — ${r.ok ? "OK" : "FAILED"} (${r.durationMs}ms)` +
+                  (r.branch ? `\nWorktree: ${r.worktreeDir} (${r.branch})` : "") +
+                  (r.diffStat ? `\n${r.diffStat}` : "") +
+                  `\n\n${r.ok ? r.text : r.error || "Failed"}`
+              )
+              .join("\n\n---\n\n");
+            return { ok: allOk, output: summary };
+          }
+        }
+      );
+    }
+
     // Append every tool contributed by enabled @babel-harness/sdk modules
     for (const modTool of this.moduleHost.getTools()) {
       tools.push({
@@ -701,6 +877,13 @@ export class SessionService {
     const learned = this.learning.buildPromptContext(options.workspaceDir, options.activeToolNames);
     if (learned) parts.push(learned);
 
+    if (options.activeToolNames.includes("babel_spawn_agent")) {
+      parts.push(
+        "[Multi-Agent Delegation]\n" +
+          "You can delegate independent coding, research, or review sub-tasks via `babel_spawn_agent` or `babel_spawn_parallel`, choosing any available model (e.g. 'opus', 'fable', 'sonnet', 'gpt-6.2', 'kimi', 'grok') and optional `worktree: true` for isolated parallel edits."
+      );
+    }
+
     return parts.join("\n\n");
   }
 
@@ -711,6 +894,8 @@ export class SessionService {
     effort?: EffortLevel;
     permissionMode?: PermissionMode;
     nodeId?: string;
+    enableTools?: boolean;
+    subagentDepth?: number;
     allowWithFindings?: boolean;
     onEvent: (event: NormalizedAgentEvent) => void;
   }): Promise<{ message: MessageRecord }> {
@@ -749,6 +934,7 @@ export class SessionService {
 
     const ctrl = new AbortController();
     this.activeAborts.set(session.id, ctrl);
+    this.emitSync({ type: "turn.state", sessionId: session.id, active: true, detail: modelId });
 
     const recordedCalls: StoredToolCall[] = [];
     const wrappedEvent = (ev: NormalizedAgentEvent) => {
@@ -773,7 +959,10 @@ export class SessionService {
         workspaceDir: session.workspaceDir,
         nodeId,
         sessionId: session.id,
+        modelId,
+        effort,
         permissionMode,
+        subagentDepth: input.subagentDepth ?? 0,
         onEvent: wrappedEvent
       });
       const systemContext = this.buildSystemContext({
@@ -816,8 +1005,8 @@ export class SessionService {
         workspaceDir: session.workspaceDir,
         effort,
         permissionMode,
-        enableTools: true,
-        tools,
+        enableTools: input.enableTools !== false,
+        tools: input.enableTools === false ? [] : tools,
         baseUrl: resolved.provider?.baseUrl ?? "",
         apiKey: resolved.provider?.apiKey ?? "",
         customHeaders: resolved.provider?.customHeaders,
@@ -860,7 +1049,230 @@ export class SessionService {
       return { message: assistantMsg };
     } finally {
       this.activeAborts.delete(session.id);
+      this.emitSync({ type: "turn.state", sessionId: session.id, active: false });
+      this.emitSync({ type: "sessions.changed", sessionId: session.id });
     }
+  }
+
+  async spawnSubagent(input: {
+    parentSessionId?: string;
+    role: string;
+    prompt: string;
+    modelHint?: string;
+    fallbackModelId?: string;
+    workspaceDir: string;
+    effort?: EffortLevel;
+    permissionMode?: PermissionMode;
+    nodeId?: string;
+    worktree?: boolean;
+    depth?: number;
+    onEvent?: (ev: NormalizedAgentEvent) => void;
+  }): Promise<SubagentResult> {
+    const startedAt = Date.now();
+    const taskId = `sa_${crypto.randomBytes(4).toString("hex")}`;
+    const resolvedHint = input.modelHint ? await this.providers.resolveModelByHint(input.modelHint) : null;
+    const modelId = resolvedHint || input.fallbackModelId || (await this.providers.buildCatalogModels())[0]?.id || "";
+    const resolved = this.providers.resolveModelSelection(modelId);
+    const nodeId = input.nodeId || "local";
+
+    const wt =
+      input.worktree && nodeId === "local"
+        ? createAgentWorktree(input.workspaceDir, input.role)
+        : { created: false, worktreeDir: input.workspaceDir, repoRoot: null, branch: null };
+
+    const shortTask = input.prompt.replace(/\s+/g, " ").trim().slice(0, 44);
+    const childSession = this.createSession({
+      title: `[${input.role}] ${shortTask}`,
+      workspaceDir: wt.worktreeDir,
+      exactWorkspaceDir: wt.created,
+      nodeId,
+      modelId,
+      effort: input.effort ?? "high",
+      permissionMode: input.permissionMode ?? "auto"
+    });
+
+    input.onEvent?.({
+      type: "subagent.progress",
+      taskId,
+      nodeId,
+      nodeName: `${input.role} · ${modelId.split("/").pop() || modelId}`,
+      status: "running",
+      detail: wt.branch ? `Worktree ${wt.branch}` : shortTask
+    });
+
+    try {
+      const { message } = await this.runSessionTurn({
+        sessionId: childSession.id,
+        prompt: `You are acting as a specialized Babel subagent with role: "${input.role}". Focus strictly on your assigned task and return a clear, concise, verified summary of your findings or changes.\n\nTask:\n${input.prompt}`,
+        modelId,
+        effort: input.effort ?? "high",
+        permissionMode: input.permissionMode ?? "auto",
+        nodeId,
+        subagentDepth: input.depth ?? 1,
+        onEvent: (ev) => {
+          if (ev.type === "tool.start") {
+            input.onEvent?.({
+              type: "subagent.progress",
+              taskId,
+              nodeId,
+              nodeName: `${input.role} · ${modelId.split("/").pop() || modelId}`,
+              status: "running",
+              detail: `${ev.name}: ${ev.inputSummary.slice(0, 80)}`
+            });
+          }
+        }
+      });
+
+      const diffStat = wt.created ? summarizeWorktreeDiff(wt.worktreeDir) : undefined;
+      input.onEvent?.({
+        type: "subagent.progress",
+        taskId,
+        nodeId,
+        nodeName: `${input.role} · ${modelId.split("/").pop() || modelId}`,
+        status: "done",
+        detail: message.content.slice(0, 140)
+      });
+
+      return {
+        ok: true,
+        sessionId: childSession.id,
+        role: input.role,
+        modelId,
+        runtime: resolved.runtime,
+        text: message.content,
+        worktreeDir: wt.created ? wt.worktreeDir : undefined,
+        branch: wt.branch,
+        diffStat,
+        durationMs: Date.now() - startedAt
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      input.onEvent?.({
+        type: "subagent.progress",
+        taskId,
+        nodeId,
+        nodeName: `${input.role} · ${modelId.split("/").pop() || modelId}`,
+        status: "error",
+        detail: msg.slice(0, 140)
+      });
+      return {
+        ok: false,
+        sessionId: childSession.id,
+        role: input.role,
+        modelId,
+        runtime: resolved.runtime,
+        text: "",
+        error: msg,
+        worktreeDir: wt.created ? wt.worktreeDir : undefined,
+        branch: wt.branch,
+        durationMs: Date.now() - startedAt
+      };
+    }
+  }
+
+  async runSwarm(input: {
+    goal: string;
+    workspaceDir: string;
+    coordinatorModel?: string;
+    workers: SwarmWorkerSpec[];
+    synthesize?: boolean;
+    effort?: EffortLevel;
+    permissionMode?: PermissionMode;
+    onEvent: (ev: Record<string, unknown>) => void;
+  }): Promise<{
+    goal: string;
+    workers: SubagentResult[];
+    synthesis: string | null;
+    coordinatorSessionId: string | null;
+    durationMs: number;
+  }> {
+    const startedAt = Date.now();
+    input.onEvent({ type: "swarm.start", goal: input.goal, workerCount: input.workers.length });
+
+    const results = await Promise.all(
+      input.workers.map(async (w, idx) => {
+        input.onEvent({ type: "worker.start", index: idx, role: w.role, model: w.model || "default", worktree: Boolean(w.worktree) });
+        const res = await this.spawnSubagent({
+          role: w.role,
+          prompt: w.prompt,
+          modelHint: w.model,
+          fallbackModelId: input.coordinatorModel,
+          workspaceDir: input.workspaceDir,
+          effort: w.effort ?? input.effort ?? "high",
+          permissionMode: w.permissionMode ?? input.permissionMode ?? "auto",
+          nodeId: w.nodeId ?? "local",
+          worktree: w.worktree,
+          depth: 1,
+          onEvent: (ev) => {
+            if (ev.type === "subagent.progress") {
+              input.onEvent({ type: "worker.progress", index: idx, role: w.role, status: ev.status, detail: ev.detail });
+            }
+          }
+        });
+        input.onEvent({
+          type: "worker.done",
+          index: idx,
+          role: w.role,
+          ok: res.ok,
+          modelId: res.modelId,
+          sessionId: res.sessionId,
+          branch: res.branch ?? null,
+          worktreeDir: res.worktreeDir ?? null,
+          durationMs: res.durationMs,
+          preview: (res.ok ? res.text : res.error || "").slice(0, 220)
+        });
+        return res;
+      })
+    );
+
+    let synthesis: string | null = null;
+    let coordinatorSessionId: string | null = null;
+    if (input.synthesize !== false && results.length > 0) {
+      const coordHint = input.coordinatorModel ? await this.providers.resolveModelByHint(input.coordinatorModel) : null;
+      const coordModel = coordHint || results.find((r) => r.ok)?.modelId || (await this.providers.buildCatalogModels())[0]?.id || "";
+      const coordSession = this.createSession({
+        title: `[Swarm] ${input.goal.slice(0, 48)}`,
+        workspaceDir: input.workspaceDir,
+        modelId: coordModel,
+        effort: input.effort ?? "high",
+        permissionMode: "review"
+      });
+      coordinatorSessionId = coordSession.id;
+      const workerDigest = results
+        .map(
+          (r, i) =>
+            `### Worker ${i + 1}: ${r.role} (${r.modelId}) [${r.ok ? "OK" : "ERROR"}]\n` +
+            (r.branch ? `Worktree: ${r.worktreeDir} (branch: ${r.branch})\n${r.diffStat ?? ""}\n` : "") +
+            `${r.ok ? r.text : r.error}`
+        )
+        .join("\n\n---\n\n");
+
+      input.onEvent({ type: "coordinator.start", modelId: coordModel, sessionId: coordSession.id });
+      const { message } = await this.runSessionTurn({
+        sessionId: coordSession.id,
+        prompt:
+          `Synthesize the parallel worker outputs below for the user's goal. Highlight agreements, conflicts, exact files/branches modified, and the recommended next action.\n\nGoal:\n${input.goal}\n\nWorker Outputs:\n${workerDigest}`,
+        modelId: coordModel,
+        effort: input.effort ?? "high",
+        permissionMode: "review",
+        enableTools: false,
+        subagentDepth: 2,
+        onEvent: (ev) => {
+          if (ev.type === "text.delta") input.onEvent({ type: "coordinator.delta", text: ev.text });
+        }
+      });
+      synthesis = message.content;
+    }
+
+    const final = {
+      goal: input.goal,
+      workers: results,
+      synthesis,
+      coordinatorSessionId,
+      durationMs: Date.now() - startedAt
+    };
+    input.onEvent({ type: "swarm.complete", ...final });
+    return final;
   }
 
   private saveAssistantMessage(
