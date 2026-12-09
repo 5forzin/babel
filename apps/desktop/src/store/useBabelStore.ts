@@ -17,8 +17,77 @@ import { create } from "zustand";
 import { babelApi, type CloudStatus, type MessageRecord, type SessionRecord, type StoredToolCall, type UserProfile } from "../lib/api";
 
 export type PrimaryView = "chat" | "library" | "automations" | "nodes" | "modules";
-export type SettingsTab = "general" | "account" | "providers" | "models" | "modules";
+export type SettingsTab = "general" | "appearance" | "providers" | "models" | "environment" | "modules" | "account";
 export type RightSidebarMode = "menu" | "browser" | "diff" | "review";
+export type ThemeMode = "system" | "light" | "dark";
+export type ContrastMode = "default" | "strong";
+export type DarkPreset = "obsidian" | "pitch" | "slate";
+export type InterfaceLayout = "focused" | "engineering";
+export type SendKeyMode = "enter" | "ctrl-enter";
+export type QueuedMessageMode = "queue" | "immediate";
+export type ConversationStepMode = "default" | "verbose";
+
+interface UiPreferences {
+  themeMode: ThemeMode;
+  contrast: ContrastMode;
+  fontSize: 13 | 14 | 15;
+  darkPreset: DarkPreset;
+  interfaceLayout: InterfaceLayout;
+  remotePermissionMode: PermissionMode;
+  sendKey: SendKeyMode;
+  queuedMessages: QueuedMessageMode;
+  conversationSteps: ConversationStepMode;
+}
+
+const UI_PREFS_KEY = "babel.ui.prefs.v1";
+
+function loadUiPrefs(): UiPreferences {
+  const defaults: UiPreferences = {
+    themeMode: "dark",
+    contrast: "default",
+    fontSize: 14,
+    darkPreset: "obsidian",
+    interfaceLayout: "engineering",
+    remotePermissionMode: "auto",
+    sendKey: "enter",
+    queuedMessages: "immediate",
+    conversationSteps: "default"
+  };
+  try {
+    const raw = localStorage.getItem(UI_PREFS_KEY);
+    if (!raw) return defaults;
+    return { ...defaults, ...(JSON.parse(raw) as Partial<UiPreferences>) };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveUiPrefs(prefs: UiPreferences): void {
+  try {
+    localStorage.setItem(UI_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    /* ignore */
+  }
+}
+
+function resolveTheme(mode: ThemeMode): "dark" | "light" {
+  if (mode === "system") {
+    return window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  }
+  return mode;
+}
+
+function applyUiPrefsToDom(prefs: UiPreferences): "dark" | "light" {
+  const resolved = resolveTheme(prefs.themeMode);
+  const el = document.documentElement;
+  el.dataset.theme = resolved;
+  el.dataset.contrast = prefs.contrast;
+  el.dataset.darkPreset = prefs.darkPreset;
+  el.style.setProperty("--app-font-size", `${prefs.fontSize}px`);
+  return resolved;
+}
+
+const initialPrefs = loadUiPrefs();
 
 interface StreamingState {
   active: boolean;
@@ -53,6 +122,7 @@ interface BabelStore {
   profile: UserProfile | null;
   cloud: CloudStatus | null;
   theme: "dark" | "light";
+  uiPrefs: UiPreferences;
 
   activeView: PrimaryView;
   sidebarOpen: boolean;
@@ -125,6 +195,7 @@ interface BabelStore {
   setActiveModal: (modal: BabelStore["activeModal"]) => void;
   setComposerPopover: (p: BabelStore["composerPopover"]) => void;
   setTheme: (theme: "dark" | "light") => Promise<void>;
+  updateUiPrefs: (patch: Partial<UiPreferences>) => void;
   setShowMetrics: (v: boolean) => void;
   toggleModelHidden: (modelId: string) => void;
   showToast: (msg: string) => void;
@@ -183,7 +254,8 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
   manifest: null,
   profile: null,
   cloud: null,
-  theme: "dark",
+  theme: resolveTheme(initialPrefs.themeMode),
+  uiPrefs: initialPrefs,
 
   activeView: "chat",
   sidebarOpen: true,
@@ -258,7 +330,11 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
         babelApi.listAutomations()
       ]);
 
-      document.documentElement.dataset.theme = profile.theme;
+      const mergedPrefs: UiPreferences = {
+        ...get().uiPrefs,
+        themeMode: get().uiPrefs.themeMode === "system" ? "system" : profile.theme
+      };
+      const resolvedTheme = applyUiPrefsToDom(mergedPrefs);
       const defaultModel = profile.defaultModelId || manifest.models[0]?.id || "";
       const workspaceDir = profile.defaultWorkspaceDir || "";
 
@@ -268,7 +344,8 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
         manifest,
         profile,
         cloud,
-        theme: profile.theme,
+        theme: resolvedTheme,
+        uiPrefs: mergedPrefs,
         workspaceDir,
         sessions,
         selectedModelId: defaultModel,
@@ -408,13 +485,29 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
     })),
 
   setTheme: async (theme) => {
-    document.documentElement.dataset.theme = theme;
-    set({ theme });
+    const nextPrefs: UiPreferences = { ...get().uiPrefs, themeMode: theme };
+    saveUiPrefs(nextPrefs);
+    const resolved = applyUiPrefsToDom(nextPrefs);
+    set({ theme: resolved, uiPrefs: nextPrefs });
     try {
       const { profile } = await babelApi.updateProfile({ theme });
       set({ profile });
     } catch {
       /* ignore */
+    }
+  },
+
+  updateUiPrefs: (patch) => {
+    const nextPrefs: UiPreferences = { ...get().uiPrefs, ...patch };
+    saveUiPrefs(nextPrefs);
+    const resolved = applyUiPrefsToDom(nextPrefs);
+    set({
+      uiPrefs: nextPrefs,
+      theme: resolved,
+      ...(patch.conversationSteps !== undefined ? { showMetrics: patch.conversationSteps === "verbose" } : {})
+    });
+    if (patch.themeMode && patch.themeMode !== "system") {
+      void babelApi.updateProfile({ theme: patch.themeMode }).catch(() => {});
     }
   },
 

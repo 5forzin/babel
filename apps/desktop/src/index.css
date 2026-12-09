@@ -23,6 +23,7 @@
   --color-cta-fg: var(--cta-primary-fg);
 
   --color-accent: var(--accent-primary);
+  --color-spark: var(--spark-color);
   --color-success: var(--status-success);
   --color-warning: var(--status-warning);
   --color-danger: var(--status-danger);
@@ -58,7 +59,7 @@
     color: var(--text-ink-primary);
     font-family: var(--font-sans);
     font-feature-settings: "cv01", "cv05", "ss03", "calt";
-    font-size: 14px;
+    font-size: var(--app-font-size, 14px);
     line-height: 20px;
     overflow: hidden;
     -webkit-font-smoothing: antialiased;
@@ -178,14 +179,107 @@
 
   .composer {
     position: relative;
+    isolation: isolate;
+    overflow: hidden;
     border-radius: 16px;
     padding: 8px;
     background-color: var(--bg-surface-2);
     box-shadow: var(--shadow-composer);
-    transition: box-shadow 140ms var(--ease-out-snappy);
+    transition: box-shadow 140ms var(--ease-out-snappy), border-color 300ms ease;
+  }
+  .composer::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: radial-gradient(
+      140% 120% at 0% 100%,
+      color-mix(in srgb, var(--spark-color) 24%, transparent),
+      transparent 62%
+    );
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 500ms ease;
+  }
+  .composer[data-max]::before {
+    opacity: 1;
+  }
+  .composer[data-max] {
+    box-shadow:
+      inset 0 1px 0 0 color-mix(in srgb, var(--spark-color) 26%, var(--specular-top)),
+      0 0 0 1px color-mix(in srgb, var(--spark-color) 32%, var(--border-hairline)),
+      0 14px 36px oklch(0.06 0.02 285 / 0.56);
+  }
+  .composer__sparks {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    width: 100%;
+    height: 100%;
+    border-radius: inherit;
+    pointer-events: none;
   }
   .composer:focus-within { box-shadow: var(--shadow-composer-focus); }
+  .composer[data-max]:focus-within {
+    box-shadow:
+      inset 0 1px 0 0 color-mix(in srgb, var(--spark-color) 38%, var(--specular-focus)),
+      0 0 0 1px color-mix(in srgb, var(--spark-color) 46%, var(--border-strong)),
+      0 14px 36px oklch(0.06 0.02 285 / 0.62),
+      0 0 0 4px color-mix(in srgb, var(--spark-color) 10%, transparent);
+  }
   .composer textarea:focus-visible { outline: none; }
+
+  /* Effort slider track (inspired by React Bits PromptBar effort control) */
+  .babel-effort-track {
+    position: relative;
+    height: 22px;
+    border-radius: 11px;
+    background: var(--bg-hover);
+    box-shadow: inset 0 0 0 1px var(--border-hairline);
+    cursor: pointer;
+    outline: none;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .babel-effort-fill {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    border-radius: 11px;
+    background: color-mix(in srgb, var(--text-ink-primary) 18%, transparent);
+    transition: width 220ms var(--ease-out-snappy), background-color 300ms ease;
+  }
+  .babel-effort-track[data-max] .babel-effort-fill {
+    background: color-mix(in srgb, var(--spark-color) 35%, transparent);
+  }
+  .babel-effort-dot {
+    position: absolute;
+    top: 50%;
+    width: 4px;
+    height: 4px;
+    margin: -2px 0 0 -2px;
+    border-radius: 9999px;
+    pointer-events: none;
+    background: color-mix(in srgb, var(--text-ink-primary) 30%, transparent);
+  }
+  .babel-effort-thumb {
+    position: absolute;
+    top: -3px;
+    width: 14px;
+    height: 28px;
+    margin-left: -7px;
+    border-radius: 7px;
+    pointer-events: none;
+    background: var(--text-ink-primary);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.32);
+    transition: left 220ms var(--ease-out-snappy), background-color 300ms ease;
+  }
+  .babel-effort-track[data-max] .babel-effort-thumb {
+    background: var(--spark-color);
+  }
 
   .babel-input {
     border-radius: 10px;
