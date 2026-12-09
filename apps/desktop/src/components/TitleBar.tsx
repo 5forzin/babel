@@ -1,11 +1,12 @@
-import { ArrowRightLeft, GitCompare, Globe, MoreHorizontal, Pencil, Scale, Terminal, Trash2 } from "lucide-react";
+import { ArrowRightLeft, MoreVertical, Pencil, Scale, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useBabelStore } from "../store/useBabelStore";
+import { IconOverview, IconSidebarRight } from "./BabelIcons";
 
 const VIEW_TITLES: Record<string, string> = {
   library: "Living Library & Playbooks",
   automations: "Automations",
-  nodes: "Babel Nodes (Remote Machines)",
+  nodes: "Babel Nodes",
   modules: "Modules & Plugins"
 };
 
@@ -13,15 +14,12 @@ export function TitleBar() {
   const activeView = useBabelStore((s) => s.activeView);
   const sessions = useBabelStore((s) => s.sessions);
   const activeSessionId = useBabelStore((s) => s.activeSessionId);
-  const workspaceGit = useBabelStore((s) => s.workspaceGit);
-  const browserPaneOpen = useBabelStore((s) => s.browserPaneOpen);
-  const terminalPaneOpen = useBabelStore((s) => s.terminalPaneOpen);
-  const diffDrawerOpen = useBabelStore((s) => s.diffDrawerOpen);
+  const rightSidebarOpen = useBabelStore((s) => s.rightSidebarOpen);
+  const overviewOpen = useBabelStore((s) => s.overviewOpen);
+  const streaming = useBabelStore((s) => s.streaming);
 
-  const toggleBrowserPane = useBabelStore((s) => s.toggleBrowserPane);
-  const toggleTerminalPane = useBabelStore((s) => s.toggleTerminalPane);
-  const openDiffDrawer = useBabelStore((s) => s.openDiffDrawer);
-  const closeDiffDrawer = useBabelStore((s) => s.closeDiffDrawer);
+  const toggleRightSidebar = useBabelStore((s) => s.toggleRightSidebar);
+  const toggleOverview = useBabelStore((s) => s.toggleOverview);
   const renameSession = useBabelStore((s) => s.renameSession);
   const deleteSession = useBabelStore((s) => s.deleteSession);
   const setActiveModal = useBabelStore((s) => s.setActiveModal);
@@ -33,7 +31,6 @@ export function TitleBar() {
   const menuRef = useRef<HTMLDivElement>(null);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
-  const changedCount = workspaceGit?.changedFiles.length ?? 0;
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -88,63 +85,21 @@ export function TitleBar() {
             </button>
           )
         ) : (
-          <span className="px-2 text-[13px] font-medium text-ink-2">Babel</span>
+          <span className="px-2 text-[13px] font-medium text-ink-2" />
         )}
       </div>
 
-      {/* Right: Workspace Split-Pane Controls (Browser, Terminal, Diff, Thread menu) */}
+      {/* Right: Thread menu · Overview card button · Right Sidebar toggle */}
       <div className="titlebar-no-drag flex items-center gap-1">
-        <button
-          type="button"
-          aria-label="Toggle Embedded Browser"
-          aria-pressed={browserPaneOpen}
-          title="Embedded Agentic Browser"
-          onClick={() => toggleBrowserPane()}
-          className={`flex h-7 items-center gap-1.5 rounded-ctl px-2 text-[12px] leading-none transition-colors ${
-            browserPaneOpen ? "bg-surface-2 text-ink-1 shadow-capsule" : "text-ink-2 hover:bg-hover hover:text-ink-1"
-          }`}
-        >
-          <Globe className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
-          <span>Browser</span>
-        </button>
-
-        <button
-          type="button"
-          aria-label="Toggle Integrated Terminal"
-          aria-pressed={terminalPaneOpen}
-          title="Integrated Terminal"
-          onClick={toggleTerminalPane}
-          className={`flex h-7 items-center gap-1.5 rounded-ctl px-2 text-[12px] leading-none transition-colors ${
-            terminalPaneOpen ? "bg-surface-2 text-ink-1 shadow-capsule" : "text-ink-2 hover:bg-hover hover:text-ink-1"
-          }`}
-        >
-          <Terminal className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
-          <span>Terminal</span>
-        </button>
-
-        {changedCount > 0 && (
-          <button
-            type="button"
-            aria-label="Review Git Diff"
-            onClick={() => (diffDrawerOpen ? closeDiffDrawer() : openDiffDrawer(null))}
-            className={`flex h-7 items-center gap-1.5 rounded-ctl px-2 text-[12px] leading-none transition-colors ${
-              diffDrawerOpen ? "bg-surface-2 text-ink-1 shadow-capsule" : "text-ink-2 hover:bg-hover hover:text-ink-1"
-            }`}
-          >
-            <GitCompare className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
-            <span className="text-[11px] tabular-nums">{changedCount}</span>
-          </button>
-        )}
-
         {activeView === "chat" && activeSession && (
           <div ref={menuRef} className="relative">
             <button
               type="button"
-              aria-label="Thread actions"
+              aria-label="Conversation actions"
               onClick={() => setMenuOpen((v) => !v)}
-              className="flex h-7 w-7 items-center justify-center rounded-ctl text-ink-3 hover:bg-hover hover:text-ink-1"
+              className="flex h-7 w-7 items-center justify-center rounded-ctl text-ink-2 hover:bg-hover hover:text-ink-1"
             >
-              <MoreHorizontal className="h-4 w-4" />
+              <MoreVertical className="h-4 w-4" strokeWidth={1.6} />
             </button>
             {menuOpen && (
               <div className="anim-modal-in absolute right-0 top-9 z-40 w-48 rounded-card bg-surface-3 p-1 shadow-overlay">
@@ -170,7 +125,11 @@ export function TitleBar() {
                   <ArrowRightLeft className="h-4 w-4 text-ink-2" />
                   <span>Model Handoff</span>
                 </button>
-                <button type="button" onClick={startRename} className="flex h-8 w-full items-center gap-2 rounded-ctl px-2 text-[13px] text-ink-1 hover:bg-hover">
+                <button
+                  type="button"
+                  onClick={startRename}
+                  className="flex h-8 w-full items-center gap-2 rounded-ctl px-2 text-[13px] text-ink-1 hover:bg-hover"
+                >
                   <Pencil className="h-4 w-4 text-ink-2" />
                   <span>Rename</span>
                 </button>
@@ -190,6 +149,36 @@ export function TitleBar() {
             )}
           </div>
         )}
+
+        <button
+          type="button"
+          data-overview-trigger="true"
+          aria-label="Toggle Overview"
+          aria-pressed={overviewOpen}
+          title="Workspace Overview"
+          onClick={toggleOverview}
+          className={`relative flex h-7 w-7 items-center justify-center rounded-full transition-colors ${
+            overviewOpen ? "bg-surface-2 text-ink-1 shadow-capsule" : "text-ink-2 hover:bg-hover hover:text-ink-1"
+          }`}
+        >
+          <IconOverview size={16} />
+          {streaming.active && (
+            <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-accent" />
+          )}
+        </button>
+
+        <button
+          type="button"
+          aria-label="Toggle Right Sidebar"
+          aria-pressed={rightSidebarOpen}
+          title="Toggle Right Sidebar (Browser, Terminal, Review, Tools)"
+          onClick={() => toggleRightSidebar()}
+          className={`flex h-7 w-7 items-center justify-center rounded-ctl transition-colors ${
+            rightSidebarOpen ? "bg-surface-2 text-ink-1 shadow-capsule" : "text-ink-2 hover:bg-hover hover:text-ink-1"
+          }`}
+        >
+          <IconSidebarRight size={16} />
+        </button>
       </div>
     </header>
   );

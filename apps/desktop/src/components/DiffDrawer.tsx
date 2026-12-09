@@ -2,10 +2,11 @@ import { ChevronDown, ChevronRight, RefreshCw, Scale, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { parseUnifiedDiffLines } from "../lib/markdown";
 import { useBabelStore } from "../store/useBabelStore";
+import { RightSidebarBackButton } from "./RightSidebar";
 
-export function DiffDrawer() {
+export function DiffDrawer({ embedded = false, onBackToMenu }: { embedded?: boolean; onBackToMenu?: () => void } = {}) {
   const diffDrawerOpen = useBabelStore((s) => s.diffDrawerOpen);
-  const closeDiffDrawer = useBabelStore((s) => s.closeDiffDrawer);
+  const closeRightSidebar = useBabelStore((s) => s.closeRightSidebar);
   const workspaceGit = useBabelStore((s) => s.workspaceGit);
   const workspaceDiff = useBabelStore((s) => s.workspaceDiff);
   const diffError = useBabelStore((s) => s.diffError);
@@ -17,13 +18,14 @@ export function DiffDrawer() {
   const [filesOpen, setFilesOpen] = useState(true);
   const diffLines = useMemo(() => parseUnifiedDiffLines(workspaceDiff), [workspaceDiff]);
 
-  if (!diffDrawerOpen) return null;
+  if (!embedded && !diffDrawerOpen) return null;
   const files = workspaceGit?.changedFiles ?? [];
 
   return (
     <aside className="sheet anim-drawer-in flex w-[clamp(360px,42%,640px)] shrink-0 flex-col">
-      <div className="flex h-10 shrink-0 items-center justify-between border-b border-hairline p-1 pl-3">
-        <div className="flex items-center gap-2">
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-hairline p-1 pl-2">
+        <div className="flex items-center gap-1.5">
+          {onBackToMenu && <RightSidebarBackButton onClick={onBackToMenu} />}
           <h2 className="text-[13px] font-medium text-ink-1">Git Diff</h2>
           <span className="text-[11px] text-ink-3 tabular-nums">{files.length}</span>
         </div>
@@ -38,7 +40,7 @@ export function DiffDrawer() {
           >
             <RefreshCw className="h-4 w-4" />
           </button>
-          <button type="button" onClick={closeDiffDrawer} className="flex h-8 w-8 items-center justify-center rounded-ctl text-ink-3 hover:bg-hover hover:text-ink-1">
+          <button type="button" onClick={closeRightSidebar} className="flex h-8 w-8 items-center justify-center rounded-ctl text-ink-3 hover:bg-hover hover:text-ink-1">
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -115,7 +117,7 @@ export function DiffDrawer() {
           <Scale className="h-4 w-4" />
           <span>Dual Review</span>
         </button>
-        <button type="button" onClick={closeDiffDrawer} className="flex h-8 items-center rounded-ctl bg-cta-bg px-3 text-[13px] font-medium text-cta-fg">
+        <button type="button" onClick={closeRightSidebar} className="flex h-8 items-center rounded-ctl bg-cta-bg px-3 text-[13px] font-medium text-cta-fg">
           Done
         </button>
       </div>

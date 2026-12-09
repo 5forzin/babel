@@ -55,6 +55,119 @@ function sanitizeFts(raw: string): string {
   return tokens.map((t) => `"${t}"*`).join(" OR ");
 }
 
+function generateShortPairCode(): string {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const bytes = crypto.randomBytes(8);
+  let raw = "";
+  for (let i = 0; i < 8; i += 1) {
+    raw += alphabet[bytes[i] % alphabet.length];
+  }
+  return `BBL-${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
+}
+
+function normalizePairCode(input: string): string {
+  const clean = input.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (clean.startsWith("BBL") && clean.length === 11) {
+    return `BBL-${clean.slice(3, 7)}-${clean.slice(7, 11)}`;
+  }
+  if (clean.length === 8) {
+    return `BBL-${clean.slice(0, 4)}-${clean.slice(4, 8)}`;
+  }
+  return input.trim().toUpperCase();
+}
+
+function renderLinuxNodeInstaller(publicUrl: string): string {
+  return `#!/usr/bin/env sh
+set -eu
+CODE="\${1:-}"
+APP_DIR="\$HOME/.babel-node/app"
+BIN_DIR="\$HOME/.local/bin"
+mkdir -p "\$HOME/.babel-node" "\$BIN_DIR"
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "[babel-node] Node.js 22+ is required. Install Node.js first: https://nodejs.org"
+  exit 1
+fi
+
+if ! command -v pnpm >/dev/null 2>&1; then
+  corepack enable >/dev/null 2>&1 || npm install -g pnpm >/dev/null 2>&1 || true
+fi
+
+if [ -d "\$APP_DIR/.git" ]; then
+  git -C "\$APP_DIR" pull --ff-only >/dev/null 2>&1 || true
+else
+  git clone --depth 1 https://github.com/5forzin/babel.git "\$APP_DIR"
+fi
+
+cd "\$APP_DIR"
+pnpm install --frozen-lockfile --filter @babel-harness/node... >/dev/null 2>&1 || pnpm install --filter @babel-harness/node...
+pnpm --filter @babel-harness/contracts run build
+pnpm --filter @babel-harness/runtime-adapters run build
+pnpm --filter @babel-harness/node run build
+
+cat > "\$BIN_DIR/babel-node" <<EOF
+#!/usr/bin/env sh
+export BABEL_CLOUD_URL="${publicUrl}"
+exec node "\$HOME/.babel-node/app/apps/node/dist/cli.js" "\\\$@"
+EOF
+chmod +x "\$BIN_DIR/babel-node"
+export PATH="\$BIN_DIR:\$PATH"
+
+if [ -n "\$CODE" ]; then
+  exec "\$BIN_DIR/babel-node" connect "\$CODE"
+else
+  exec "\$BIN_DIR/babel-node"
+fi
+`;
+}
+
+function renderWindowsNodeInstaller(publicUrl: string): string {
+  return `$ErrorActionPreference = "Stop"
+$AppDir = Join-Path $env:USERPROFILE ".babel-node\\app"
+$BinDir = Join-Path $env:USERPROFILE ".babel-node\\bin"
+New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+  Write-Host "[babel-node] Node.js 22+ is required. Install from https://nodejs.org" -ForegroundColor Red
+  exit 1
+}
+
+if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) {
+  npm install -g pnpm | Out-Null
+}
+
+if (Test-Path (Join-Path $AppDir ".git")) {
+  git -C $AppDir pull --ff-only | Out-Null
+} else {
+  git clone --depth 1 https://github.com/5forzin/babel.git $AppDir
+}
+
+Push-Location $AppDir
+pnpm install --filter @babel-harness/node...
+pnpm --filter @babel-harness/contracts run build
+pnpm --filter @babel-harness/runtime-adapters run build
+pnpm --filter @babel-harness/node run build
+Pop-Location
+
+$CmdPath = Join-Path $BinDir "babel-node.cmd"
+@"
+@echo off
+set BABEL_CLOUD_URL=${publicUrl}
+node "%USERPROFILE%\\.babel-node\\app\\apps\\node\\dist\\cli.js" %*
+"@ | Set-Content -Path $CmdPath -Encoding ASCII
+
+$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if ($UserPath -notlike "*$BinDir*") {
+  [Environment]::SetEnvironmentVariable("Path", "$UserPath;$BinDir", "User")
+  $env:Path = "$env:Path;$BinDir"
+}
+
+Write-Host ""
+Write-Host "babel-node installed! Starting interactive pairing..." -ForegroundColor Green
+& $CmdPath
+`;
+}
+
 export function createBabelCloudServer(overrides?: Partial<CloudServerConfig>) {
   const config: CloudServerConfig = {
     port: overrides?.port ?? Number(process.env.PORT || 8788),
@@ -142,6 +255,18 @@ export function createBabelCloudServer(overrides?: Partial<CloudServerConfig>) {
       if ((pathname === "/" || pathname === "/index.html") && (req.method === "GET" || req.method === "HEAD")) {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         res.end(req.method === "HEAD" ? undefined : renderCloudPortalHtml(config.publicUrl));
+        return;
+      }
+
+      if (pathname === "/install-node.sh" && req.method === "GET") {
+        res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+        res.end(renderLinuxNodeInstaller(config.publicUrl));
+        return;
+      }
+
+      if (pathname === "/install-node.ps1" && req.method === "GET") {
+        res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+        res.end(renderWindowsNodeInstaller(config.publicUrl));
         return;
       }
 
@@ -429,12 +554,23 @@ export function createBabelCloudServer(overrides?: Partial<CloudServerConfig>) {
         const name = String(body.name || "Remote Machine").trim();
         const nodeId = `rn_${crypto.randomBytes(6).toString("hex")}`;
         const nodeToken = `bnr_${crypto.randomBytes(24).toString("hex")}`;
-        const now = new Date().toISOString();
+        const shortCode = generateShortPairCode();
+        const now = new Date();
+        const nowIso = now.toISOString();
+        const expiresAt = new Date(now.getTime() + 30 * 60 * 1000).toISOString();
+        const defaultWorkspace = typeof body.defaultWorkspace === "string" && body.defaultWorkspace.trim()
+          ? body.defaultWorkspace.trim()
+          : null;
 
         db.prepare(`
           INSERT INTO relay_nodes (id, user_id, name, node_token_hash, default_workspace, created_at)
           VALUES (?, ?, ?, ?, ?, ?)
-        `).run(nodeId, account.id, name, hashToken(nodeToken), typeof body.defaultWorkspace === "string" ? body.defaultWorkspace : null, now);
+        `).run(nodeId, account.id, name, hashToken(nodeToken), defaultWorkspace, nowIso);
+
+        db.prepare(`
+          INSERT INTO relay_pair_codes (code, user_id, node_id, node_token, default_workspace, expires_at, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(shortCode, account.id, nodeId, nodeToken, defaultWorkspace, expiresAt, nowIso);
 
         const relayWsUrl = `${config.publicUrl.replace(/^http/, "ws")}/ws/relay`;
         const pairingLink = encodePairingLink({
@@ -443,7 +579,7 @@ export function createBabelCloudServer(overrides?: Partial<CloudServerConfig>) {
           endpoint: relayWsUrl,
           transport: "relay",
           authToken: nodeToken,
-          defaultWorkspace: typeof body.defaultWorkspace === "string" ? body.defaultWorkspace : undefined
+          defaultWorkspace: defaultWorkspace ?? undefined
         });
 
         return sendJson(res, 201, {
@@ -451,8 +587,68 @@ export function createBabelCloudServer(overrides?: Partial<CloudServerConfig>) {
           name,
           relayUrl: relayWsUrl,
           nodeToken,
+          shortCode,
+          expiresAt,
           pairingLink,
-          nodeCommand: `node apps/node/dist/cli.js start --relay "${relayWsUrl}" --node-id "${nodeId}" --token "${nodeToken}"`
+          installLinux: `curl -fsSL ${config.publicUrl}/install-node.sh | sh -s -- ${shortCode}`,
+          installWindows: `irm ${config.publicUrl}/install-node.ps1 | iex`,
+          nodeCommand: `babel-node connect ${shortCode}`
+        });
+      }
+
+      // Claim a short pairing code from `babel-node` CLI (Linux/Windows)
+      if (pathname === "/api/relay/claim" && req.method === "POST") {
+        const body = await readJson(req);
+        const code = normalizePairCode(String(body.code || ""));
+        if (!code) return sendJson(res, 400, { error: "Pairing code is required." });
+
+        const row = db
+          .prepare(`
+            SELECT pc.*, rn.name AS node_name
+            FROM relay_pair_codes pc
+            JOIN relay_nodes rn ON rn.id = pc.node_id
+            WHERE pc.code = ?
+          `)
+          .get(code) as
+          | {
+              code: string;
+              user_id: string;
+              node_id: string;
+              node_token: string;
+              node_name: string;
+              default_workspace: string | null;
+              expires_at: string;
+              claimed_at: string | null;
+            }
+          | undefined;
+
+        if (!row) return sendJson(res, 404, { error: "Invalid pairing code. Generate a new code in Babel Desktop -> Nodes." });
+        if (row.claimed_at) return sendJson(res, 409, { error: "This pairing code has already been used." });
+        if (new Date(row.expires_at).getTime() < Date.now()) {
+          return sendJson(res, 410, { error: "This pairing code expired. Generate a fresh one in Babel Desktop." });
+        }
+
+        const nowIso = new Date().toISOString();
+        const hostname = typeof body.hostname === "string" && body.hostname.trim() ? body.hostname.trim() : null;
+        const workspace = typeof body.workspace === "string" && body.workspace.trim() ? body.workspace.trim() : row.default_workspace;
+        const resolvedName =
+          row.node_name === "Remote Machine" && hostname ? hostname : row.node_name;
+
+        db.prepare("UPDATE relay_pair_codes SET claimed_at = ? WHERE code = ?").run(nowIso, code);
+        db.prepare("UPDATE relay_nodes SET name = ?, default_workspace = COALESCE(default_workspace, ?), last_seen_at = ? WHERE id = ?").run(
+          resolvedName,
+          workspace,
+          nowIso,
+          row.node_id
+        );
+
+        const relayWsUrl = `${config.publicUrl.replace(/^http/, "ws")}/ws/relay`;
+        return sendJson(res, 200, {
+          nodeId: row.node_id,
+          name: resolvedName,
+          relayUrl: relayWsUrl,
+          nodeToken: row.node_token,
+          defaultWorkspace: workspace
         });
       }
 

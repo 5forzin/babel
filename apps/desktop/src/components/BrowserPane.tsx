@@ -2,6 +2,7 @@ import { ArrowLeft, ArrowRight, Code2, ExternalLink, Globe, Monitor, RefreshCw, 
 import { useEffect, useRef, useState } from "react";
 import { getWsBase } from "../lib/api";
 import { useBabelStore } from "../store/useBabelStore";
+import { RightSidebarBackButton } from "./RightSidebar";
 
 /**
  * Embedded Agentic Browser split pane.
@@ -10,11 +11,11 @@ import { useBabelStore } from "../store/useBabelStore";
  *   so the AI agent can navigate, inspect DOM snapshots, read console errors, click, and screenshot.
  * - Inside web dev preview: renders a clean live preview iframe with URL bar & quick presets.
  */
-export function BrowserPane() {
+export function BrowserPane({ embedded = false, onBackToMenu }: { embedded?: boolean; onBackToMenu?: () => void } = {}) {
   const browserPaneOpen = useBabelStore((s) => s.browserPaneOpen);
   const browserUrl = useBabelStore((s) => s.browserUrl);
   const setBrowserUrl = useBabelStore((s) => s.setBrowserUrl);
-  const toggleBrowserPane = useBabelStore((s) => s.toggleBrowserPane);
+  const closeRightSidebar = useBabelStore((s) => s.closeRightSidebar);
 
   const [urlInput, setUrlInput] = useState(browserUrl);
   const [pageTitle, setPageTitle] = useState("Embedded Browser");
@@ -91,7 +92,7 @@ export function BrowserPane() {
     };
   }, [isElectron, browserPaneOpen, mobileMode]);
 
-  if (!browserPaneOpen) return null;
+  if (!embedded && !browserPaneOpen) return null;
 
   const navigateTo = (raw: string) => {
     const clean = /^https?:\/\//i.test(raw.trim()) ? raw.trim() : `http://${raw.trim()}`;
@@ -108,6 +109,7 @@ export function BrowserPane() {
     <aside className="sheet anim-drawer-in flex w-[clamp(380px,46%,720px)] shrink-0 flex-col">
       <div className="flex h-10 shrink-0 items-center justify-between gap-1 border-b border-hairline px-2">
         <div className="flex items-center gap-0.5">
+          {onBackToMenu && <RightSidebarBackButton onClick={onBackToMenu} />}
           <button
             type="button"
             aria-label="Back"
@@ -186,7 +188,7 @@ export function BrowserPane() {
           <button
             type="button"
             aria-label="Close Browser pane"
-            onClick={() => toggleBrowserPane()}
+            onClick={() => closeRightSidebar()}
             className="flex h-7 w-7 items-center justify-center rounded-ctl text-ink-3 hover:bg-hover hover:text-ink-1"
           >
             <X className="h-3.5 w-3.5" />

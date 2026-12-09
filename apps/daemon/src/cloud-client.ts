@@ -248,6 +248,10 @@ export class CloudClientService {
 
   async createManagedRelayNode(name: string, defaultWorkspace?: string): Promise<{
     nodeId: string;
+    shortCode: string;
+    expiresAt: string;
+    installLinux: string;
+    installWindows: string;
     pairingLink: string;
     nodeCommand: string;
   }> {
@@ -256,6 +260,10 @@ export class CloudClientService {
       name: string;
       relayUrl: string;
       nodeToken: string;
+      shortCode: string;
+      expiresAt: string;
+      installLinux: string;
+      installWindows: string;
       pairingLink: string;
       nodeCommand: string;
     }>("/api/relay/nodes", {
@@ -272,6 +280,14 @@ export class CloudClientService {
       defaultWorkspace: defaultWorkspace ?? null
     });
 
-    return { nodeId: res.nodeId, pairingLink: res.pairingLink, nodeCommand: res.nodeCommand };
+    return {
+      nodeId: res.nodeId,
+      shortCode: res.shortCode,
+      expiresAt: res.expiresAt,
+      installLinux: res.installLinux,
+      installWindows: res.installWindows,
+      pairingLink: res.pairingLink,
+      nodeCommand: res.nodeCommand
+    };
   }
 }

@@ -9,7 +9,7 @@ import type {
   RuntimeId,
   RuntimeSpec
 } from "@babel-harness/contracts";
-import { detectCliBinary } from "@babel-harness/runtime-adapters";
+import { detectCliBinary, fetchWithTls } from "@babel-harness/runtime-adapters";
 import type { LocalSecretVault } from "./crypto-vault.js";
 
 interface ProviderPreset {
@@ -333,7 +333,12 @@ export class ProviderRegistry {
           headers.authorization = `Bearer ${provider.apiKey}`;
           headers["x-api-key"] = provider.apiKey;
         }
-        const res = await fetch(url, { headers, signal: AbortSignal.timeout(2500) });
+        const res = await fetchWithTls(url, {
+          headers,
+          signal: AbortSignal.timeout(2500),
+          caCertPath: provider.caCertPath,
+          allowInsecureTls: provider.allowInsecureTls
+        });
         if (res.ok) {
           const data = (await res.json()) as { data?: Array<{ id?: string; name?: string }> };
           for (const m of (data.data ?? []).slice(0, 60)) {
@@ -485,7 +490,12 @@ export class ProviderRegistry {
         headers["x-api-key"] = p.apiKey;
       }
       if (p.protocol === "anthropic") headers["anthropic-version"] = "2023-06-01";
-      const res = await fetch(url, { headers, signal: AbortSignal.timeout(5000) });
+      const res = await fetchWithTls(url, {
+        headers,
+        signal: AbortSignal.timeout(5000),
+        caCertPath: p.caCertPath,
+        allowInsecureTls: p.allowInsecureTls
+      });
       if (res.ok) {
         const body = (await res.json().catch(() => ({}))) as { data?: unknown[] };
         return { ok: true, detail: `Connected (${res.status})`, modelCount: Array.isArray(body.data) ? body.data.length : undefined };

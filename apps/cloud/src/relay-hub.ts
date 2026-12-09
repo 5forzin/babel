@@ -11,9 +11,35 @@ interface RelayRoom {
 /**
  * In-memory WebSocket Relay pairing outbound `babel-node` daemons behind NAT/CGNAT
  * with authenticated Babel Desktop clients belonging to the same Babel Cloud account.
+ * Includes a 25s ping keepalive so Cloudflare Proxy / reverse proxies never idle-close sockets.
  */
 export class BabelRelayHub {
   private readonly rooms = new Map<string, RelayRoom>();
+  private readonly heartbeatTimer: NodeJS.Timeout;
+
+  constructor() {
+    this.heartbeatTimer = setInterval(() => {
+      for (const room of this.rooms.values()) {
+        if (room.nodeSocket && room.nodeSocket.readyState === 1) {
+          try {
+            room.nodeSocket.ping();
+          } catch {
+            /* ignore */
+          }
+        }
+        for (const client of room.clients) {
+          if (client.readyState === 1) {
+            try {
+              client.ping();
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      }
+    }, 25_000);
+    this.heartbeatTimer.unref?.();
+  }
 
   private getOrCreateRoom(nodeId: string, userId: string): RelayRoom {
     let room = this.rooms.get(nodeId);
@@ -36,6 +62,11 @@ export class BabelRelayHub {
     room.nodeSocket = ws;
     onSeen?.();
 
+    const onlineFrame = JSON.stringify({ type: "relay.status", nodeId, online: true });
+    for (const client of room.clients) {
+      if (client.readyState === 1) client.send(onlineFrame);
+    }
+
     ws.on("message", (raw) => {
       const text = String(raw);
       try {
@@ -55,6 +86,10 @@ export class BabelRelayHub {
     ws.on("close", () => {
       if (room.nodeSocket === ws) {
         room.nodeSocket = null;
+        const offlineFrame = JSON.stringify({ type: "relay.status", nodeId, online: false });
+        for (const client of room.clients) {
+          if (client.readyState === 1) client.send(offlineFrame);
+        }
       }
     });
   }
@@ -66,7 +101,7 @@ export class BabelRelayHub {
     if (room.lastTelemetry && ws.readyState === 1) {
       ws.send(room.lastTelemetry);
     } else if (!room.nodeSocket && ws.readyState === 1) {
-      ws.send(JSON.stringify({ type: "relay.status", online: false, detail: "Remote node is not connected to relay yet." }));
+      ws.send(JSON.stringify({ type: "relay.status", nodeId, online: false, detail: "Remote node is not connected to relay yet." }));
     }
 
     ws.on("message", (raw) => {
@@ -103,6 +138,7 @@ export class BabelRelayHub {
   }
 
   closeAll(): void {
+    clearInterval(this.heartbeatTimer);
     for (const room of this.rooms.values()) {
       try {
         room.nodeSocket?.terminate();

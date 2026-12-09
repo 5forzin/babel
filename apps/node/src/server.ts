@@ -4,7 +4,8 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import type { NodeTelemetry } from "@babel-harness/contracts";
+import type { EffortLevel, NodeTelemetry, NormalizedAgentEvent, ProviderProtocol, RuntimeId } from "@babel-harness/contracts";
+import { createWorkspaceTools, runAgentTurn } from "@babel-harness/runtime-adapters";
 import WebSocket, { WebSocketServer } from "ws";
 
 export interface BabelNodeConfig {
@@ -13,6 +14,10 @@ export interface BabelNodeConfig {
   port: number;
   authToken: string;
   allowedWorkspaces: string[];
+  cloudUrl?: string;
+  relayUrl?: string;
+  nodeId?: string;
+  relayToken?: string;
 }
 
 export function isWorkspaceAllowed(candidateDir: string, allowedWorkspaces: string[]): boolean {
@@ -22,6 +27,32 @@ export function isWorkspaceAllowed(candidateDir: string, allowedWorkspaces: stri
     const rel = path.relative(cleanRoot, resolved);
     return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
   });
+}
+
+function resolveRemoteWorkspace(requestedDir: unknown, allowedWorkspaces: string[]): { ok: true; dir: string } | { ok: false; error: string } {
+  const fallback = allowedWorkspaces[0];
+  if (!fallback) return { ok: false, error: "No allowed workspace configured on this Babel Node." };
+
+  const raw = typeof requestedDir === "string" ? requestedDir.trim() : "";
+  if (!raw) {
+    return { ok: true, dir: path.resolve(fallback) };
+  }
+
+  // If a Windows client passes a Windows drive path to a Linux node (or vice versa), fall back to node's primary workspace
+  const isWinPath = /^[a-zA-Z]:[\\/]/.test(raw);
+  if ((process.platform !== "win32" && isWinPath) || (process.platform === "win32" && raw.startsWith("/") && !raw.startsWith("//"))) {
+    return { ok: true, dir: path.resolve(fallback) };
+  }
+
+  if (!isWorkspaceAllowed(raw, allowedWorkspaces)) {
+    return { ok: false, error: `Workspace "${raw}" is outside this Babel Node's allowed workspace roots (${allowedWorkspaces.join(", ")}).` };
+  }
+
+  const resolved = path.resolve(raw);
+  if (!fs.existsSync(resolved)) {
+    return { ok: false, error: `Workspace directory does not exist on remote node: ${resolved}` };
+  }
+  return { ok: true, dir: resolved };
 }
 
 export function detectPreferredHost(): { host: string; transport: "ws" | "tailscale" } {
@@ -106,7 +137,8 @@ function runScopedCommand(
 async function handleNodeSocketMessage(
   ws: WebSocket,
   raw: WebSocket.RawData,
-  allowedWorkspaces: string[]
+  allowedWorkspaces: string[],
+  onLog?: (msg: string) => void
 ): Promise<void> {
   let msg: { type?: string; requestId?: string; method?: string; params?: Record<string, unknown> };
   try {
@@ -129,34 +161,116 @@ async function handleNodeSocketMessage(
     return;
   }
 
-  if (msg.method === "node.spawn_task") {
-    const requestedDir =
-      typeof msg.params?.workspaceDir === "string" && msg.params.workspaceDir.trim()
-        ? msg.params.workspaceDir.trim()
-        : allowedWorkspaces[0];
+  // Execute a scoped workspace tool (list_dir, read_file, write_file, edit_file, grep_search, run_command)
+  if (msg.method === "node.tool_exec") {
+    const toolName = typeof msg.params?.toolName === "string" ? msg.params.toolName : "";
+    const toolArgs = (msg.params?.args && typeof msg.params.args === "object"
+      ? msg.params.args
+      : {}) as Record<string, unknown>;
+    const allowWrite = msg.params?.allowWrite === true;
 
-    if (!requestedDir || !isWorkspaceAllowed(requestedDir, allowedWorkspaces)) {
-      ws.send(
-        JSON.stringify({
-          type: "rpc.response",
-          requestId: msg.requestId,
-          ok: false,
-          error: `Workspace "${requestedDir}" is outside this Babel Node's allowed workspace roots.`
-        })
-      );
+    const wsRes = resolveRemoteWorkspace(msg.params?.workspaceDir, allowedWorkspaces);
+    if (!wsRes.ok) {
+      ws.send(JSON.stringify({ type: "rpc.response", requestId: msg.requestId, ok: false, error: wsRes.error }));
       return;
     }
 
-    const resolvedDir = path.resolve(requestedDir);
-    if (!fs.existsSync(resolvedDir)) {
+    const tools = createWorkspaceTools(wsRes.dir, { allowWrite });
+    const tool = tools.find((t) => t.name === toolName);
+    if (!tool) {
+      ws.send(JSON.stringify({ type: "rpc.response", requestId: msg.requestId, ok: false, error: `Unknown remote tool: ${toolName}` }));
+      return;
+    }
+
+    onLog?.(`[babel-node] tool ${toolName} (${wsRes.dir})`);
+    if (ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: "rpc.progress", requestId: msg.requestId, detail: `Running ${toolName} on ${os.hostname()}` }));
+    }
+
+    try {
+      const result = await tool.execute(toolArgs);
+      ws.send(
+        JSON.stringify({
+          type: "rpc.response",
+          requestId: msg.requestId,
+          ok: true,
+          result: { ok: result.ok, output: result.output, workspaceDir: wsRes.dir }
+        })
+      );
+    } catch (err) {
       ws.send(
         JSON.stringify({
           type: "rpc.response",
           requestId: msg.requestId,
           ok: false,
-          error: `Workspace directory does not exist on remote node: ${resolvedDir}`
+          error: err instanceof Error ? err.message : String(err)
         })
       );
+    }
+    return;
+  }
+
+  // Direct remote agent turn execution (for public/local providers reachable from the node itself)
+  if (msg.method === "node.run_agent_turn") {
+    const wsRes = resolveRemoteWorkspace(msg.params?.workspaceDir, allowedWorkspaces);
+    if (!wsRes.ok) {
+      ws.send(JSON.stringify({ type: "rpc.response", requestId: msg.requestId, ok: false, error: wsRes.error }));
+      return;
+    }
+
+    const allowWrite = msg.params?.allowWrite === true;
+    const tools = createWorkspaceTools(wsRes.dir, { allowWrite });
+    const prompt = typeof msg.params?.prompt === "string" ? msg.params.prompt : "";
+    if (!prompt.trim()) {
+      ws.send(JSON.stringify({ type: "rpc.response", requestId: msg.requestId, ok: false, error: "Prompt is required." }));
+      return;
+    }
+
+    onLog?.(`[babel-node] agent turn (${String(msg.params?.modelId || "default")}) in ${wsRes.dir}`);
+    try {
+      const result = await runAgentTurn({
+        sessionId: String(msg.params?.sessionId || `rn_${crypto.randomBytes(4).toString("hex")}`),
+        runtime: (String(msg.params?.runtime || "openai-api")) as RuntimeId,
+        protocol: (String(msg.params?.protocol || "openai")) as ProviderProtocol,
+        modelId: String(msg.params?.modelId || ""),
+        upstreamModelId: String(msg.params?.upstreamModelId || msg.params?.modelId || ""),
+        prompt,
+        history: Array.isArray(msg.params?.history)
+          ? (msg.params.history as Array<{ role: "user" | "assistant"; content: string }>)
+          : [],
+        systemContext: typeof msg.params?.systemContext === "string" ? msg.params.systemContext : undefined,
+        workspaceDir: wsRes.dir,
+        effort: (String(msg.params?.effort || "high")) as EffortLevel,
+        enableTools: true,
+        tools,
+        baseUrl: typeof msg.params?.baseUrl === "string" ? msg.params.baseUrl : "",
+        apiKey: typeof msg.params?.apiKey === "string" ? msg.params.apiKey : "",
+        allowInsecureTls: Boolean(msg.params?.allowInsecureTls),
+        onEvent: (event: NormalizedAgentEvent) => {
+          if (ws.readyState === 1) {
+            ws.send(JSON.stringify({ type: "rpc.event", requestId: msg.requestId, event }));
+          }
+        }
+      });
+
+      ws.send(JSON.stringify({ type: "rpc.response", requestId: msg.requestId, ok: true, result }));
+    } catch (err) {
+      ws.send(
+        JSON.stringify({
+          type: "rpc.response",
+          requestId: msg.requestId,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err)
+        })
+      );
+    }
+    return;
+  }
+
+  if (msg.method === "node.spawn_task") {
+    const wsRes = resolveRemoteWorkspace(msg.params?.workspaceDir, allowedWorkspaces);
+    if (!wsRes.ok) {
+      ws.send(JSON.stringify({ type: "rpc.response", requestId: msg.requestId, ok: false, error: wsRes.error }));
       return;
     }
 
@@ -179,7 +293,8 @@ async function handleNodeSocketMessage(
       return;
     }
 
-    const res = await runScopedCommand(cmd, resolvedDir, (chunk) => {
+    onLog?.(`[babel-node] exec: ${cmd.slice(0, 100)}`);
+    const res = await runScopedCommand(cmd, wsRes.dir, (chunk) => {
       if (ws.readyState === 1) {
         ws.send(JSON.stringify({ type: "rpc.progress", requestId: msg.requestId, detail: chunk.trim() }));
       }
@@ -251,7 +366,7 @@ export function createBabelNodeServer(config: BabelNodeConfig) {
 
 /**
  * Connects this remote machine outbound to Babel Cloud Relay (wss://babel.sforzin.dev/ws/relay)
- * so machines behind NAT/CGNAT connect seamlessly with zero open inbound ports.
+ * so Linux & Windows machines behind NAT/CGNAT connect seamlessly with zero open inbound ports.
  */
 export function connectBabelNodeToRelay(options: {
   relayUrl: string;
@@ -263,6 +378,7 @@ export function connectBabelNodeToRelay(options: {
   let stopped = false;
   let activeWs: WebSocket | null = null;
   let reconnectTimer: NodeJS.Timeout | null = null;
+  let pingTimer: NodeJS.Timeout | null = null;
 
   const connect = () => {
     if (stopped) return;
@@ -274,13 +390,29 @@ export function connectBabelNodeToRelay(options: {
     ws.on("open", () => {
       options.onLog?.(`[babel-node] connected outbound to Babel Relay (${options.nodeId})`);
       ws.send(JSON.stringify({ type: "telemetry", telemetry: collectTelemetry(options.allowedWorkspaces) }));
+
+      if (pingTimer) clearInterval(pingTimer);
+      pingTimer = setInterval(() => {
+        if (ws.readyState === 1) {
+          try {
+            ws.ping();
+          } catch {
+            /* ignore */
+          }
+        }
+      }, 25_000);
+      pingTimer.unref?.();
     });
 
     ws.on("message", (raw) => {
-      void handleNodeSocketMessage(ws, raw, options.allowedWorkspaces);
+      void handleNodeSocketMessage(ws, raw, options.allowedWorkspaces, options.onLog);
     });
 
     ws.on("close", () => {
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
       if (!stopped) {
         options.onLog?.("[babel-node] relay disconnected, retrying in 4s...");
         reconnectTimer = setTimeout(connect, 4000);
@@ -298,6 +430,7 @@ export function connectBabelNodeToRelay(options: {
     close() {
       stopped = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (pingTimer) clearInterval(pingTimer);
       try {
         activeWs?.close();
       } catch {

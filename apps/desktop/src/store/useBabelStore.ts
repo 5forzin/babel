@@ -18,6 +18,7 @@ import { babelApi, type CloudStatus, type MessageRecord, type SessionRecord, typ
 
 export type PrimaryView = "chat" | "library" | "automations" | "nodes" | "modules";
 export type SettingsTab = "general" | "account" | "providers" | "models" | "modules";
+export type RightSidebarMode = "menu" | "browser" | "diff" | "review";
 
 interface StreamingState {
   active: boolean;
@@ -55,6 +56,9 @@ interface BabelStore {
 
   activeView: PrimaryView;
   sidebarOpen: boolean;
+  rightSidebarOpen: boolean;
+  rightSidebarMode: RightSidebarMode;
+  overviewOpen: boolean;
   browserPaneOpen: boolean;
   browserUrl: string;
   terminalPaneOpen: boolean;
@@ -106,6 +110,11 @@ interface BabelStore {
   refreshBootstrap: () => Promise<void>;
   setActiveView: (view: PrimaryView) => void;
   toggleSidebar: () => void;
+  toggleRightSidebar: (mode?: RightSidebarMode) => void;
+  setRightSidebarMode: (mode: RightSidebarMode) => void;
+  closeRightSidebar: () => void;
+  toggleOverview: () => void;
+  setOverviewOpen: (open: boolean) => void;
   toggleBrowserPane: (url?: string) => void;
   setBrowserUrl: (url: string) => void;
   toggleTerminalPane: () => void;
@@ -178,6 +187,9 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
 
   activeView: "chat",
   sidebarOpen: true,
+  rightSidebarOpen: false,
+  rightSidebarMode: "menu",
+  overviewOpen: false,
   browserPaneOpen: false,
   browserUrl: "http://127.0.0.1:5173",
   terminalPaneOpen: false,
@@ -308,23 +320,82 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
     }
   },
 
-  setActiveView: (view) => set({ activeView: view, composerPopover: null }),
+  setActiveView: (view) => set({ activeView: view, composerPopover: null, overviewOpen: false }),
   toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
-  toggleBrowserPane: (url) =>
-    set((s) => ({
-      browserPaneOpen: url ? true : !s.browserPaneOpen,
-      browserUrl: url ?? s.browserUrl,
+  toggleRightSidebar: (mode) =>
+    set((s) => {
+      if (mode) {
+        const nextOpen = s.rightSidebarOpen && s.rightSidebarMode === mode ? false : true;
+        return {
+          rightSidebarOpen: nextOpen,
+          rightSidebarMode: nextOpen ? mode : "menu",
+          overviewOpen: false,
+          browserPaneOpen: nextOpen && mode === "browser",
+          diffDrawerOpen: nextOpen && mode === "diff",
+          reviewDrawerOpen: nextOpen && mode === "review"
+        };
+      }
+      const nextOpen = !s.rightSidebarOpen;
+      const nextMode = nextOpen ? s.rightSidebarMode : "menu";
+      return {
+        rightSidebarOpen: nextOpen,
+        rightSidebarMode: nextMode,
+        overviewOpen: false,
+        browserPaneOpen: nextOpen && nextMode === "browser",
+        diffDrawerOpen: nextOpen && nextMode === "diff",
+        reviewDrawerOpen: nextOpen && nextMode === "review"
+      };
+    }),
+  setRightSidebarMode: (mode) =>
+    set({
+      rightSidebarOpen: true,
+      rightSidebarMode: mode,
+      overviewOpen: false,
+      browserPaneOpen: mode === "browser",
+      diffDrawerOpen: mode === "diff",
+      reviewDrawerOpen: mode === "review"
+    }),
+  closeRightSidebar: () =>
+    set({
+      rightSidebarOpen: false,
+      rightSidebarMode: "menu",
+      browserPaneOpen: false,
       diffDrawerOpen: false,
       reviewDrawerOpen: false
-    })),
+    }),
+  toggleOverview: () => set((s) => ({ overviewOpen: !s.overviewOpen })),
+  setOverviewOpen: (open) => set({ overviewOpen: open }),
+  toggleBrowserPane: (url) =>
+    set((s) => {
+      const open = url ? true : !(s.rightSidebarOpen && s.rightSidebarMode === "browser");
+      return {
+        rightSidebarOpen: open,
+        rightSidebarMode: open ? "browser" : "menu",
+        overviewOpen: false,
+        browserPaneOpen: open,
+        browserUrl: url ?? s.browserUrl,
+        diffDrawerOpen: false,
+        reviewDrawerOpen: false
+      };
+    }),
   setBrowserUrl: (url) => set({ browserUrl: url }),
-  toggleTerminalPane: () => set((s) => ({ terminalPaneOpen: !s.terminalPaneOpen })),
+  toggleTerminalPane: () => set((s) => ({ terminalPaneOpen: !s.terminalPaneOpen, overviewOpen: false })),
   openDiffDrawer: (file = null) => {
-    set({ diffDrawerOpen: true, reviewDrawerOpen: false, browserPaneOpen: false, selectedDiffFile: file });
+    set({
+      rightSidebarOpen: true,
+      rightSidebarMode: "diff",
+      overviewOpen: false,
+      diffDrawerOpen: true,
+      reviewDrawerOpen: false,
+      browserPaneOpen: false,
+      selectedDiffFile: file
+    });
     void get().refreshDiff(file);
   },
-  closeDiffDrawer: () => set({ diffDrawerOpen: false }),
-  closeReviewDrawer: () => set({ reviewDrawerOpen: false }),
+  closeDiffDrawer: () =>
+    set({ rightSidebarMode: "menu", diffDrawerOpen: false }),
+  closeReviewDrawer: () =>
+    set({ rightSidebarMode: "menu", reviewDrawerOpen: false }),
   openSettings: (tab = "general") => set({ activeModal: "settings", settingsTab: tab, composerPopover: null }),
   setActiveModal: (modal) => set({ activeModal: modal, composerPopover: null }),
   setComposerPopover: (p) => set({ composerPopover: p }),
@@ -602,6 +673,9 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
     if (!sid) return;
     const reviewer = get().dualReview.reviewerModelId || get().selectedModelId;
     set({
+      rightSidebarOpen: true,
+      rightSidebarMode: "review",
+      overviewOpen: false,
       reviewDrawerOpen: true,
       diffDrawerOpen: false,
       browserPaneOpen: false,

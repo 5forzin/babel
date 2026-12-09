@@ -1,3 +1,4 @@
+import { fetchWithTls } from "./tls-fetch.js";
 import {
   extractLowerMaxTokensCeiling,
   resolveMaxOutputTokens,
@@ -102,11 +103,13 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
         headers.authorization = `Bearer ${input.apiKey}`;
       }
 
-      const candidate = await fetch(endpoint, {
+      const candidate = await fetchWithTls(endpoint, {
         method: "POST",
         headers,
         body: JSON.stringify(payload),
-        signal: input.signal
+        signal: input.signal,
+        caCertPath: input.caCertPath,
+        allowInsecureTls: input.allowInsecureTls
       });
 
       if (candidate.ok) {

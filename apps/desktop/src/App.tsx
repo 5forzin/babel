@@ -1,15 +1,14 @@
-import { PanelLeft } from "lucide-react";
 import { useEffect } from "react";
 import { AutomationsView } from "./components/AutomationsView";
-import { BrowserPane } from "./components/BrowserPane";
+import { IconSidebarLeft } from "./components/BabelIcons";
 import { ChatCanvas } from "./components/ChatCanvas";
 import { CommandPalette } from "./components/CommandPalette";
-import { DiffDrawer } from "./components/DiffDrawer";
 import { LibraryView } from "./components/LibraryView";
 import { ModulesView } from "./components/ModulesView";
 import { NodesView } from "./components/NodesView";
+import { OverviewPopover } from "./components/OverviewPopover";
 import { ProviderOnboarding } from "./components/ProviderOnboarding";
-import { ReviewDrawer } from "./components/ReviewDrawer";
+import { RightSidebar } from "./components/RightSidebar";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { TerminalPane } from "./components/TerminalPane";
@@ -68,7 +67,7 @@ export function App() {
           onClick={toggleSidebar}
           className="rail-toggle titlebar-no-drag"
         >
-          <PanelLeft className="h-4 w-4" strokeWidth={1.6} />
+          <IconSidebarLeft size={16} />
         </button>
       )}
 
@@ -91,12 +90,11 @@ export function App() {
           <TerminalPane />
         </div>
 
-        {/* Optional right split pane: Embedded Browser, Git Diff, or Dual Review */}
-        <BrowserPane />
-        <DiffDrawer />
-        <ReviewDrawer />
+        {/* Docked Right Sidebar (Tools launcher, Embedded Browser, Git Diff, Dual Review) */}
+        <RightSidebar />
       </main>
 
+      <OverviewPopover />
       <SettingsModal />
       <CommandPalette />
       <ProviderOnboarding />

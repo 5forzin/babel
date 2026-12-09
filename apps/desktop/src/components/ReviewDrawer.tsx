@@ -2,25 +2,27 @@ import { Scale, X } from "lucide-react";
 import { formatModelShortName } from "../lib/api";
 import { useBabelStore } from "../store/useBabelStore";
 import { MarkdownView } from "./MarkdownView";
+import { RightSidebarBackButton } from "./RightSidebar";
 
-export function ReviewDrawer() {
+export function ReviewDrawer({ embedded = false, onBackToMenu }: { embedded?: boolean; onBackToMenu?: () => void } = {}) {
   const reviewDrawerOpen = useBabelStore((s) => s.reviewDrawerOpen);
-  const closeReviewDrawer = useBabelStore((s) => s.closeReviewDrawer);
+  const closeRightSidebar = useBabelStore((s) => s.closeRightSidebar);
   const manifest = useBabelStore((s) => s.manifest);
   const dualReview = useBabelStore((s) => s.dualReview);
   const setReviewerModelId = useBabelStore((s) => s.setReviewerModelId);
   const runDualReview = useBabelStore((s) => s.runDualReview);
 
-  if (!reviewDrawerOpen) return null;
+  if (!embedded && !reviewDrawerOpen) return null;
 
   return (
     <aside className="sheet anim-drawer-in flex w-[clamp(360px,42%,640px)] shrink-0 flex-col">
-      <div className="flex h-10 shrink-0 items-center justify-between border-b border-hairline p-1 pl-3">
-        <div className="flex items-center gap-2">
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-hairline p-1 pl-2">
+        <div className="flex items-center gap-1.5">
+          {onBackToMenu && <RightSidebarBackButton onClick={onBackToMenu} />}
           <Scale className="h-4 w-4 text-ink-2" />
           <h2 className="text-[13px] font-medium text-ink-1">Dual Review</h2>
         </div>
-        <button type="button" onClick={closeReviewDrawer} className="flex h-8 w-8 items-center justify-center rounded-ctl text-ink-3 hover:bg-hover hover:text-ink-1">
+        <button type="button" onClick={closeRightSidebar} className="flex h-8 w-8 items-center justify-center rounded-ctl text-ink-3 hover:bg-hover hover:text-ink-1">
           <X className="h-4 w-4" />
         </button>
       </div>

@@ -17,7 +17,7 @@
   --cta-primary-fg:       #0D0E11;
 
   --accent-primary:     oklch(0.660 0.155 255);
-  --logo-fg:            oklch(0.955 0.004 260);
+  --logo-fg:            #FFFFFF;
   --provider-claude:    #D97757;
   --provider-openai:    #F3F4F6;
   --provider-grok:      #F3F4F6;

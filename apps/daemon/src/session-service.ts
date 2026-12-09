@@ -227,14 +227,79 @@ export class SessionService {
 
   buildAgentTools(options: {
     workspaceDir: string;
+    nodeId?: string;
     sessionId?: string;
     permissionMode: PermissionMode;
     onEvent?: (ev: NormalizedAgentEvent) => void;
     knowledgeSourceIds?: string[];
   }): AgentToolSpec[] {
     const allowWrite = options.permissionMode === "auto" || options.permissionMode === "full";
+    const targetNodeId = options.nodeId && options.nodeId !== "local" ? options.nodeId : null;
+    const baseWorkspaceTools = createWorkspaceTools(options.workspaceDir, { allowWrite });
+
+    // When targeting a remote Babel Node, transparently proxy all workspace file & shell tools
+    // directly to the remote Linux/Windows machine over its WebSocket/Relay link!
+    const workspaceTools: AgentToolSpec[] = targetNodeId
+      ? baseWorkspaceTools.map((spec) => ({
+          name: spec.name,
+          description: `${spec.description} (Executes remotely on Babel Node "${targetNodeId}")`,
+          inputSchema: spec.inputSchema,
+          execute: async (args) => {
+            const node = this.nodeHub.getNode(targetNodeId);
+            const taskId = `rt_${crypto.randomBytes(4).toString("hex")}`;
+            options.onEvent?.({
+              type: "subagent.progress",
+              taskId,
+              nodeId: targetNodeId,
+              nodeName: node?.name ?? targetNodeId,
+              status: "running",
+              detail: `${spec.name}`
+            });
+            try {
+              const res = await this.nodeHub.executeRemoteTool({
+                nodeId: targetNodeId,
+                toolName: spec.name,
+                args,
+                workspaceDir: node?.defaultWorkspace ?? options.workspaceDir,
+                allowWrite,
+                onProgress: (detail) => {
+                  options.onEvent?.({
+                    type: "subagent.progress",
+                    taskId,
+                    nodeId: targetNodeId,
+                    nodeName: node?.name ?? targetNodeId,
+                    status: "running",
+                    detail
+                  });
+                }
+              });
+              options.onEvent?.({
+                type: "subagent.progress",
+                taskId,
+                nodeId: targetNodeId,
+                nodeName: node?.name ?? targetNodeId,
+                status: res.ok ? "done" : "error",
+                detail: res.output.slice(0, 140)
+              });
+              return res;
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              options.onEvent?.({
+                type: "subagent.progress",
+                taskId,
+                nodeId: targetNodeId,
+                nodeName: node?.name ?? targetNodeId,
+                status: "error",
+                detail: msg
+              });
+              return { ok: false, output: msg };
+            }
+          }
+        }))
+      : baseWorkspaceTools;
+
     const tools: AgentToolSpec[] = [
-      ...createWorkspaceTools(options.workspaceDir, { allowWrite }),
+      ...workspaceTools,
       {
         name: "babel_library_search",
         description: "Search the user's Living Component & Pattern Library via SQLite FTS5.",
@@ -476,6 +541,7 @@ export class SessionService {
 
   private buildSystemContext(options: {
     workspaceDir: string;
+    nodeId?: string;
     activeToolNames: string[];
     libraryPackIds?: string[];
   }): string {
@@ -483,6 +549,17 @@ export class SessionService {
       "You are Babel, a modular, local-first AI agent harness assisting the user directly inside their engineering workspace.",
       "Be direct, accurate, and practical. Prefer reusing the user's curated components and learned rules."
     ];
+
+    if (options.nodeId && options.nodeId !== "local") {
+      const target = this.nodeHub.getNode(options.nodeId);
+      if (target) {
+        parts.push(
+          `[Active Remote Execution Target]\n` +
+            `You are operating directly on remote Babel Node "${target.name}" (${target.id}, OS: ${target.telemetry?.platform ?? "unknown"}/${target.telemetry?.arch ?? "unknown"}, workspace: ${target.defaultWorkspace ?? target.telemetry?.workspaces?.[0] ?? "default"}).\n` +
+            `Every workspace tool (list_dir, read_file, write_file, edit_file, grep_search, run_command) executes natively on this remote machine.`
+        );
+      }
+    }
 
     const nodes = this.nodeHub.listNodes().filter((n) => !n.isLocal);
     if (nodes.length > 0) {
@@ -568,12 +645,14 @@ export class SessionService {
     try {
       const tools = this.buildAgentTools({
         workspaceDir: session.workspaceDir,
+        nodeId,
         sessionId: session.id,
         permissionMode,
         onEvent: wrappedEvent
       });
       const systemContext = this.buildSystemContext({
         workspaceDir: session.workspaceDir,
+        nodeId,
         activeToolNames: tools.map((t) => t.name)
       });
 
@@ -774,11 +853,13 @@ export class SessionService {
 
     const tools = this.buildAgentTools({
       workspaceDir: input.workspaceDir || process.cwd(),
+      nodeId: input.nodeId,
       permissionMode: input.permissionMode,
       knowledgeSourceIds: input.knowledgeSourceIds
     });
     const systemContext = this.buildSystemContext({
       workspaceDir: input.workspaceDir || process.cwd(),
+      nodeId: input.nodeId,
       activeToolNames: tools.map((t) => t.name),
       libraryPackIds: input.libraryPackIds
     });

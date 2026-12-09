@@ -166,6 +166,17 @@ export function openCloudDatabase(sqlitePath: string): DatabaseSync {
       last_seen_at TEXT,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS relay_pair_codes (
+      code TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      node_id TEXT NOT NULL REFERENCES relay_nodes(id) ON DELETE CASCADE,
+      node_token TEXT NOT NULL,
+      default_workspace TEXT,
+      expires_at TEXT NOT NULL,
+      claimed_at TEXT,
+      created_at TEXT NOT NULL
+    );
   `);
 
   seedInitialRegistry(db);

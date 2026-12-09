@@ -265,9 +265,20 @@ export class NodeHubService {
       ws.on("message", (raw) => {
         try {
           const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+          if (msg.type === "relay.status") {
+            const isOnline = msg.online === true;
+            this.liveStatus.set(id, isOnline ? "online" : "offline");
+            if (isOnline) {
+              const reqId = `hs_${crypto.randomBytes(4).toString("hex")}`;
+              ws.send(JSON.stringify({ type: "rpc.request", requestId: reqId, method: "node.telemetry", params: {} }));
+            }
+            return;
+          }
+
           if (msg.type === "telemetry" || (msg.type === "rpc.response" && msg.method === "node.telemetry")) {
             const telemetry = (msg.telemetry ?? msg.result) as NodeTelemetry | undefined;
             const now = new Date().toISOString();
+            this.liveStatus.set(id, "online");
             if (telemetry) {
               this.db
                 .prepare("UPDATE nodes SET telemetry_json = ?, last_seen_at = ?, last_error = NULL, updated_at = ? WHERE id = ?")
@@ -352,6 +363,31 @@ export class NodeHubService {
       conn!.pending.set(requestId, { resolve, reject, timer });
       conn!.ws.send(JSON.stringify({ type: "rpc.request", requestId, method, params }));
     });
+  }
+
+  async executeRemoteTool(input: {
+    nodeId: string;
+    toolName: string;
+    args: Record<string, unknown>;
+    workspaceDir?: string;
+    allowWrite: boolean;
+    onProgress?: (detail: string) => void;
+  }): Promise<{ ok: boolean; output: string }> {
+    const res = await this.callNodeRpc(
+      input.nodeId,
+      "node.tool_exec",
+      {
+        toolName: input.toolName,
+        args: input.args,
+        workspaceDir: input.workspaceDir,
+        allowWrite: input.allowWrite
+      },
+      { timeoutMs: 120_000, onProgress: input.onProgress }
+    );
+    return {
+      ok: res.ok !== false,
+      output: typeof res.output === "string" ? res.output : JSON.stringify(res)
+    };
   }
 
   async spawnRemoteTask(input: {

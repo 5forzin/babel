@@ -15,7 +15,14 @@ export function NodesView() {
   const [adding, setAdding] = useState(false);
   const [pairCode, setPairCode] = useState("");
   const [relayName, setRelayName] = useState("");
-  const [relayResult, setRelayResult] = useState<{ nodeCommand: string; pairingLink: string } | null>(null);
+  const [relayResult, setRelayResult] = useState<{
+    shortCode: string;
+    installLinux: string;
+    installWindows: string;
+    nodeCommand: string;
+    pairingLink: string;
+  } | null>(null);
+  const [installOs, setInstallOs] = useState<"linux" | "windows">("linux");
   const [name, setName] = useState("");
   const [endpoint, setEndpoint] = useState("ws://127.0.0.1:8790");
   const [transport, setTransport] = useState<NodeTransport>("ws");
@@ -157,10 +164,16 @@ export function NodesView() {
                   onClick={async () => {
                     try {
                       const res = await babelApi.cloudCreateRelayNode(relayName.trim());
-                      setRelayResult({ nodeCommand: res.nodeCommand, pairingLink: res.pairingLink });
+                      setRelayResult({
+                        shortCode: res.shortCode,
+                        installLinux: res.installLinux,
+                        installWindows: res.installWindows,
+                        nodeCommand: res.nodeCommand,
+                        pairingLink: res.pairingLink
+                      });
                       setRelayName("");
                       await refreshNodes();
-                      showToast("Created Babel Relay Node");
+                      showToast(`Pairing code ${res.shortCode} ready`);
                     } catch (err) {
                       showToast(err instanceof Error ? err.message : String(err));
                     }
@@ -183,22 +196,78 @@ export function NodesView() {
         </div>
 
         {relayResult && (
-          <div className="space-y-2 rounded-card border border-strong bg-surface-2 p-4 text-[12px]">
-            <div className="flex items-center justify-between">
-              <span className="font-medium text-ink-1">Run this single command on your remote machine:</span>
-              <button
-                type="button"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(relayResult.nodeCommand);
-                  showToast("Copied remote node command");
-                }}
-                className="flex h-7 items-center gap-1 rounded-ctl px-2 text-ink-2 hover:bg-hover hover:text-ink-1"
-              >
-                <Copy className="h-3.5 w-3.5" />
-                <span>Copy</span>
-              </button>
+          <div className="space-y-3 rounded-card border border-strong bg-surface-2 p-4 text-[12px]">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-[11px] uppercase tracking-wider text-ink-3">Instant Pairing Code (valid 30m)</div>
+                <div className="mt-1 flex items-center gap-2">
+                  <span className="rounded-ctl border border-strong bg-canvas px-3 py-1.5 text-[18px] font-semibold tracking-[0.12em] text-ink-1 tabular-nums">
+                    {relayResult.shortCode}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(relayResult.shortCode);
+                      showToast(`Copied code ${relayResult.shortCode}`);
+                    }}
+                    className="flex h-8 items-center gap-1.5 rounded-ctl border border-hairline px-2.5 text-ink-2 hover:bg-hover hover:text-ink-1"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>Copy code</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="inline-flex rounded-ctl border border-hairline bg-canvas p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setInstallOs("linux")}
+                  className={`rounded-tiny px-2.5 py-1 text-[11px] font-medium ${
+                    installOs === "linux" ? "bg-surface-2 text-ink-1" : "text-ink-3 hover:text-ink-1"
+                  }`}
+                >
+                  Linux / macOS
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInstallOs("windows")}
+                  className={`rounded-tiny px-2.5 py-1 text-[11px] font-medium ${
+                    installOs === "windows" ? "bg-surface-2 text-ink-1" : "text-ink-3 hover:text-ink-1"
+                  }`}
+                >
+                  Windows
+                </button>
+              </div>
             </div>
-            <pre className="overflow-x-auto rounded-ctl bg-canvas p-2.5 text-[11px] text-ink-1">{relayResult.nodeCommand}</pre>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-ink-3">
+                <span>
+                  {installOs === "linux"
+                    ? "1-line install & connect (Linux / macOS):"
+                    : "1-line install on Windows PowerShell, then enter the code above:"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cmd = installOs === "linux" ? relayResult.installLinux : relayResult.installWindows;
+                    void navigator.clipboard?.writeText(cmd);
+                    showToast("Copied installer command");
+                  }}
+                  className="flex h-6 items-center gap-1 rounded-tiny px-2 text-ink-2 hover:bg-hover hover:text-ink-1"
+                >
+                  <Copy className="h-3 w-3" />
+                  <span>Copy</span>
+                </button>
+              </div>
+              <pre className="overflow-x-auto rounded-ctl bg-canvas p-2.5 text-[11px] text-ink-1">
+                {installOs === "linux" ? relayResult.installLinux : relayResult.installWindows}
+              </pre>
+              <div className="text-[11px] text-ink-3">
+                Already installed <code className="text-ink-2">babel-node</code>? Run{" "}
+                <code className="text-ink-1">{relayResult.nodeCommand}</code>
+              </div>
+            </div>
           </div>
         )}
 

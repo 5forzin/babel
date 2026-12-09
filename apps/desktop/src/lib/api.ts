@@ -145,7 +145,16 @@ export const babelApi = {
   cloudSync: () =>
     apiJson<{ pushedLibrary: number; pushedPlaybooks: number; pulledLibrary: number; pulledPlaybooks: number; syncedAt: string; cloud: CloudStatus }>("/api/cloud/sync", { method: "POST", body: "{}" }),
   cloudCreateRelayNode: (name: string, defaultWorkspace?: string) =>
-    apiJson<{ nodeId: string; pairingLink: string; nodeCommand: string; nodes: RemoteNodeRecord[] }>("/api/cloud/relay/create", {
+    apiJson<{
+      nodeId: string;
+      shortCode: string;
+      expiresAt: string;
+      installLinux: string;
+      installWindows: string;
+      pairingLink: string;
+      nodeCommand: string;
+      nodes: RemoteNodeRecord[];
+    }>("/api/cloud/relay/create", {
       method: "POST",
       body: JSON.stringify({ name, defaultWorkspace })
     }),
