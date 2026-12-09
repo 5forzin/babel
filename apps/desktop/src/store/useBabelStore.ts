@@ -14,10 +14,18 @@ import type {
 } from "@babel-harness/contracts";
 import { evaluateSendPolicy, redactSecrets } from "@babel-harness/secret-guard";
 import { create } from "zustand";
-import { babelApi, type CloudStatus, type MessageRecord, type SessionRecord, type StoredToolCall, type UserProfile } from "../lib/api";
+import {
+  babelApi,
+  type CloudStatus,
+  type MessageRecord,
+  type ProjectRecord,
+  type SessionRecord,
+  type StoredToolCall,
+  type UserProfile
+} from "../lib/api";
 
 export type PrimaryView = "chat" | "library" | "automations" | "nodes" | "modules";
-export type SettingsTab = "general" | "appearance" | "providers" | "models" | "environment" | "modules" | "account";
+export type SettingsTab = "general" | "appearance" | "providers" | "models" | "environment" | "modules" | "account" | "project";
 export type RightSidebarMode = "menu" | "browser" | "diff" | "review";
 export type ThemeMode = "system" | "light" | "dark";
 export type ContrastMode = "default" | "strong";
@@ -146,6 +154,7 @@ interface BabelStore {
   reviewDrawerOpen: boolean;
   activeModal: null | "settings" | "commands" | "handoff" | "onboarding";
   settingsTab: SettingsTab;
+  activeSettingsProjectId: string | null;
   composerPopover: null | "models" | "effort" | "mode" | "node";
 
   workspaceDir: string;
@@ -154,6 +163,9 @@ interface BabelStore {
   selectedDiffFile: string | null;
   diffError: string | null;
 
+  projects: ProjectRecord[];
+  selectedProjectFilter: string | null; // null = All, "none" = Not in Project, or project.id
+  showArchivedSessions: boolean;
   sessions: SessionRecord[];
   activeSessionId: string | null;
   messages: MessageRecord[];
@@ -202,6 +214,7 @@ interface BabelStore {
   closeDiffDrawer: () => void;
   closeReviewDrawer: () => void;
   openSettings: (tab?: SettingsTab) => void;
+  openProjectSettings: (projectId: string) => void;
   setActiveModal: (modal: BabelStore["activeModal"]) => void;
   setComposerPopover: (p: BabelStore["composerPopover"]) => void;
   setTheme: (theme: "dark" | "light") => Promise<void>;
@@ -215,10 +228,23 @@ interface BabelStore {
   refreshWorkspace: () => Promise<void>;
   refreshDiff: (file?: string | null) => Promise<void>;
 
-  createNewSession: (opts?: { nodeId?: string; workspaceDir?: string }) => Promise<void>;
+  createNewSession: (opts?: { nodeId?: string; workspaceDir?: string; projectId?: string | null }) => Promise<void>;
   selectSession: (id: string) => Promise<void>;
   renameSession: (id: string, title: string) => Promise<void>;
+  archiveSession: (id: string) => Promise<void>;
+  unarchiveSession: (id: string) => Promise<void>;
+  togglePinSession: (id: string) => Promise<void>;
+  toggleUnreadSession: (id: string) => Promise<void>;
+  forkSession: (id: string) => Promise<void>;
+  moveSessionToProject: (id: string, projectId: string | null) => Promise<void>;
+  copySessionTranscript: (id: string) => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
+  setSelectedProjectFilter: (projectId: string | null) => void;
+  setShowArchivedSessions: (show: boolean) => void;
+  refreshProjects: () => Promise<void>;
+  saveProject: (input: { id?: string; name?: string; rootDir: string; nodeId?: string; instructions?: string }) => Promise<ProjectRecord>;
+  updateProject: (id: string, patch: Partial<ProjectRecord>) => Promise<void>;
+  deleteProject: (id: string) => Promise<void>;
   goBack: () => Promise<void>;
   goForward: () => Promise<void>;
 
@@ -279,6 +305,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
   reviewDrawerOpen: false,
   activeModal: null,
   settingsTab: "general",
+  activeSettingsProjectId: null,
   composerPopover: null,
 
   workspaceDir: "",
@@ -287,6 +314,9 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
   selectedDiffFile: null,
   diffError: null,
 
+  projects: [],
+  selectedProjectFilter: null,
+  showArchivedSessions: false,
   sessions: [],
   activeSessionId: null,
   messages: [],
@@ -331,9 +361,10 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
   initialize: async () => {
     set({ loadingBootstrap: true });
     try {
-      const [{ manifest, profile, cloud }, { sessions }, libRes, pbRes, modRes, autoRes] = await Promise.all([
+      const [{ manifest, profile, cloud }, { sessions }, { projects }, libRes, pbRes, modRes, autoRes] = await Promise.all([
         babelApi.bootstrap(),
         babelApi.listSessions(),
+        babelApi.listProjects(),
         babelApi.listLibrary(),
         babelApi.listPlaybooks(),
         babelApi.listModules(),
@@ -357,6 +388,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
         theme: resolvedTheme,
         uiPrefs: mergedPrefs,
         workspaceDir,
+        projects,
         sessions,
         selectedModelId: defaultModel,
         permissionMode: profile.permissionMode,
@@ -375,8 +407,9 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
       });
 
       if (workspaceDir) void get().refreshWorkspace();
-      if (sessions.length > 0) {
-        void get().selectSession(sessions[0].id);
+      const firstActive = sessions.find((s) => !s.archivedAt);
+      if (firstActive) {
+        void get().selectSession(firstActive.id);
       }
     } catch (err) {
       set({
@@ -511,6 +544,8 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
   closeReviewDrawer: () =>
     set({ rightSidebarMode: "menu", reviewDrawerOpen: false }),
   openSettings: (tab = "general") => set({ activeModal: "settings", settingsTab: tab, composerPopover: null }),
+  openProjectSettings: (projectId) =>
+    set({ activeModal: "settings", settingsTab: "project", activeSettingsProjectId: projectId, composerPopover: null }),
   setActiveModal: (modal) => set({ activeModal: modal, composerPopover: null }),
   setComposerPopover: (p) => set({ composerPopover: p }),
   setShowMetrics: (v) => set({ showMetrics: v }),
@@ -584,16 +619,25 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
 
   createNewSession: async (opts) => {
     const state = get();
+    const filterProj =
+      opts?.projectId !== undefined
+        ? opts.projectId
+        : state.selectedProjectFilter && state.selectedProjectFilter !== "none"
+          ? state.selectedProjectFilter
+          : undefined;
+    const matchedProj = filterProj ? state.projects.find((p) => p.id === filterProj) : null;
     const { session } = await babelApi.createSession({
-      workspaceDir: opts?.workspaceDir || state.workspaceDir,
-      modelId: state.selectedModelId,
-      nodeId: opts?.nodeId || state.selectedNodeId || "local",
+      workspaceDir: opts?.workspaceDir || matchedProj?.rootDir || state.workspaceDir,
+      projectId: filterProj,
+      modelId: matchedProj?.defaultModelId || state.selectedModelId,
+      nodeId: opts?.nodeId || matchedProj?.nodeId || state.selectedNodeId || "local",
       effort: state.effort,
-      permissionMode: state.permissionMode
+      permissionMode: matchedProj?.defaultPermissionMode || state.permissionMode
     });
     const nextHist = [...state.navHistory.slice(0, state.navIndex + 1), session.id];
     set({
       activeView: "chat",
+      showArchivedSessions: false,
       sessions: [session, ...state.sessions],
       activeSessionId: session.id,
       selectedNodeId: session.nodeId,
@@ -608,21 +652,31 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
     const state = get();
     const { session, messages } = await babelApi.getSessionMessages(id);
     if (!session) return;
+    let resolvedSession = session;
+    if (session.unread) {
+      try {
+        const res = await babelApi.updateSession(id, { unread: false });
+        resolvedSession = res.session;
+      } catch {
+        /* ignore */
+      }
+    }
     const isSame = state.navHistory[state.navIndex] === id;
     const nextHist = isSame ? state.navHistory : [...state.navHistory.slice(0, state.navIndex + 1), id];
-    set({
+    set((s) => ({
       activeView: "chat",
-      activeSessionId: session.id,
+      activeSessionId: resolvedSession.id,
+      sessions: s.sessions.map((item) => (item.id === id ? resolvedSession : item)),
       messages,
-      selectedModelId: session.modelId || state.selectedModelId,
-      selectedNodeId: session.nodeId || "local",
-      effort: session.effort,
-      permissionMode: session.permissionMode,
-      workspaceDir: session.workspaceDir || state.workspaceDir,
+      selectedModelId: resolvedSession.modelId || state.selectedModelId,
+      selectedNodeId: resolvedSession.nodeId || "local",
+      effort: resolvedSession.effort,
+      permissionMode: resolvedSession.permissionMode,
+      workspaceDir: resolvedSession.workspaceDir || state.workspaceDir,
       navHistory: nextHist,
       navIndex: isSame ? state.navIndex : nextHist.length - 1,
       errorBanner: null
-    });
+    }));
     void get().refreshWorkspace();
   },
 
@@ -631,15 +685,109 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
     set((s) => ({ sessions: s.sessions.map((item) => (item.id === id ? session : item)) }));
   },
 
+  archiveSession: async (id) => {
+    const { session } = await babelApi.updateSession(id, { archived: true });
+    const nextSessions = get().sessions.map((item) => (item.id === id ? session : item));
+    const wasActive = get().activeSessionId === id;
+    set({ sessions: nextSessions });
+    get().showToast(`Archived "${session.title}"`);
+    if (wasActive && !get().showArchivedSessions) {
+      const nextActive = nextSessions.find((s) => !s.archivedAt);
+      if (nextActive) await get().selectSession(nextActive.id);
+      else set({ activeSessionId: null, messages: [] });
+    }
+  },
+
+  unarchiveSession: async (id) => {
+    const { session } = await babelApi.updateSession(id, { archived: false });
+    set((s) => ({ sessions: s.sessions.map((item) => (item.id === id ? session : item)) }));
+    get().showToast(`Restored "${session.title}"`);
+  },
+
+  togglePinSession: async (id) => {
+    const cur = get().sessions.find((s) => s.id === id);
+    if (!cur) return;
+    const { session } = await babelApi.updateSession(id, { pinned: !cur.pinned });
+    set((s) => ({ sessions: s.sessions.map((item) => (item.id === id ? session : item)) }));
+    get().showToast(session.pinned ? `Pinned "${session.title}"` : `Unpinned "${session.title}"`);
+  },
+
+  toggleUnreadSession: async (id) => {
+    const cur = get().sessions.find((s) => s.id === id);
+    if (!cur) return;
+    const { session } = await babelApi.updateSession(id, { unread: !cur.unread });
+    set((s) => ({ sessions: s.sessions.map((item) => (item.id === id ? session : item)) }));
+  },
+
+  forkSession: async (id) => {
+    const { session, sessions } = await babelApi.forkSession(id);
+    set({ sessions, showArchivedSessions: false });
+    await get().selectSession(session.id);
+    get().showToast(`Forked conversation`);
+  },
+
+  moveSessionToProject: async (id, projectId) => {
+    const { session } = await babelApi.updateSession(id, { projectId });
+    set((s) => ({ sessions: s.sessions.map((item) => (item.id === id ? session : item)) }));
+    const projName = projectId ? get().projects.find((p) => p.id === projectId)?.name : null;
+    get().showToast(projName ? `Moved to project "${projName}"` : "Removed from project");
+  },
+
+  copySessionTranscript: async (id) => {
+    const { session, messages } = await babelApi.getSessionMessages(id);
+    const header = `# ${session?.title ?? "Babel Conversation"}\n\n`;
+    const body = messages
+      .map((m) => `### ${m.role === "user" ? "User" : m.role === "assistant" ? "Babel" : "System"}\n\n${m.content}`)
+      .join("\n\n---\n\n");
+    await navigator.clipboard?.writeText(header + body);
+    get().showToast("Copied transcript to clipboard");
+  },
+
   deleteSession: async (id) => {
     await babelApi.deleteSession(id);
     const remaining = get().sessions.filter((s) => s.id !== id);
     const activeWasDeleted = get().activeSessionId === id;
     set({ sessions: remaining });
+    get().showToast("Conversation deleted");
     if (activeWasDeleted) {
-      if (remaining[0]) await get().selectSession(remaining[0].id);
+      const nextActive = remaining.find((s) => (get().showArchivedSessions ? Boolean(s.archivedAt) : !s.archivedAt));
+      if (nextActive) await get().selectSession(nextActive.id);
       else set({ activeSessionId: null, messages: [] });
     }
+  },
+
+  setSelectedProjectFilter: (projectId) => set({ selectedProjectFilter: projectId }),
+  setShowArchivedSessions: (show) => set({ showArchivedSessions: show }),
+
+  refreshProjects: async () => {
+    const { projects } = await babelApi.listProjects();
+    set({ projects });
+  },
+
+  saveProject: async (input) => {
+    const { project, projects } = await babelApi.saveProject(input);
+    set({ projects });
+    get().showToast(`Added project "${project.name}"`);
+    return project;
+  },
+
+  updateProject: async (id, patch) => {
+    const { projects } = await babelApi.updateProject(id, patch);
+    set({ projects });
+    get().showToast("Project saved");
+  },
+
+  deleteProject: async (id) => {
+    const { projects } = await babelApi.deleteProject(id);
+    const { sessions } = await babelApi.listSessions();
+    set((s) => ({
+      projects,
+      sessions,
+      selectedProjectFilter: s.selectedProjectFilter === id ? null : s.selectedProjectFilter,
+      activeSettingsProjectId: s.activeSettingsProjectId === id ? null : s.activeSettingsProjectId,
+      settingsTab: s.activeSettingsProjectId === id ? "general" : s.settingsTab
+    }));
+    get().showToast("Project removed");
   },
 
   goBack: async () => {

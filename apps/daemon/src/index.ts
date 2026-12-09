@@ -24,6 +24,7 @@ import { getWorkspaceDiff, inspectWorkspaceGit } from "./git-service.js";
 import { LearningService } from "./learning-service.js";
 import { LibraryService } from "./library-service.js";
 import { NodeHubService } from "./node-hub.js";
+import { ProjectService } from "./project-service.js";
 import { ProviderRegistry } from "./provider-registry.js";
 import { SessionService } from "./session-service.js";
 import { TerminalService } from "./terminal-service.js";
@@ -73,6 +74,22 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
   const browserBridge = new BrowserBridge();
   const terminalService = new TerminalService();
   const nodeHub = new NodeHubService(db, vault, config.defaultWorkspaceDir);
+  const projects = new ProjectService(db);
+  // Seed initial Projects from existing workspace & sessions on first upgrade (never overwrites manual "Not in Project")
+  if (projects.listProjects().length === 0) {
+    const profileRow = db.prepare("SELECT default_workspace_dir FROM user_profile WHERE id = 1").get() as
+      | { default_workspace_dir?: string }
+      | undefined;
+    const initialDir = String(profileRow?.default_workspace_dir || config.defaultWorkspaceDir || "").trim();
+    if (initialDir) projects.ensureProjectForDir(initialDir);
+    const legacySessions = db
+      .prepare("SELECT id, workspace_dir FROM sessions WHERE project_id IS NULL AND workspace_dir != ''")
+      .all() as Array<{ id: string; workspace_dir: string }>;
+    for (const s of legacySessions) {
+      const proj = projects.ensureProjectForDir(s.workspace_dir);
+      if (proj) db.prepare("UPDATE sessions SET project_id = ? WHERE id = ?").run(proj.id, s.id);
+    }
+  }
   const cloudClient = new CloudClientService(db, vault, library, learning, nodeHub);
 
   const moduleHost = new BabelModuleHost({
@@ -116,7 +133,8 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
     learning,
     browserBridge,
     terminalService,
-    nodeHub
+    nodeHub,
+    projects
   );
 
   const automations = new AutomationService(db, moduleHost, (spec) =>
@@ -640,6 +658,77 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         return sendJson(res, 200, { diff: getWorkspaceDiff(dir, file) });
       }
 
+      // Projects (Workspace-scoped configuration, rules, and conversation grouping)
+      if (pathname === "/api/projects" && req.method === "GET") {
+        const profile = getProfile();
+        if (projects.listProjects().length === 0 && profile.defaultWorkspaceDir) {
+          projects.ensureProjectForDir(profile.defaultWorkspaceDir, "local");
+        }
+        return sendJson(res, 200, { projects: projects.listProjects() });
+      }
+      if (pathname === "/api/projects" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        if (typeof body.rootDir !== "string" || !body.rootDir.trim()) {
+          return sendJson(res, 400, { error: "rootDir is required." });
+        }
+        const project = projects.upsertProject({
+          id: typeof body.id === "string" ? body.id : undefined,
+          name: typeof body.name === "string" && body.name.trim()
+            ? body.name.trim()
+            : body.rootDir.trim().split(/[/\\]/).filter(Boolean).pop() || "Project",
+          rootDir: body.rootDir.trim(),
+          nodeId: typeof body.nodeId === "string" ? body.nodeId : "local",
+          defaultModelId: typeof body.defaultModelId === "string" ? body.defaultModelId || null : undefined,
+          defaultPermissionMode:
+            typeof body.defaultPermissionMode === "string"
+              ? (body.defaultPermissionMode as PermissionMode)
+              : body.defaultPermissionMode === null
+                ? null
+                : undefined,
+          instructions: typeof body.instructions === "string" ? body.instructions : undefined,
+          libraryPackIds: Array.isArray(body.libraryPackIds)
+            ? body.libraryPackIds.filter((x): x is string => typeof x === "string")
+            : undefined,
+          color: typeof body.color === "string" ? body.color : undefined
+        });
+        return sendJson(res, 201, { project, projects: projects.listProjects() });
+      }
+      const projIdMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
+      if (projIdMatch && req.method === "PATCH") {
+        const pid = decodeURIComponent(projIdMatch[1]);
+        const cur = projects.getProject(pid);
+        if (!cur) return sendJson(res, 404, { error: "Project not found." });
+        const body = await readJsonBody(req);
+        const project = projects.upsertProject({
+          id: cur.id,
+          name: typeof body.name === "string" ? body.name : cur.name,
+          rootDir: typeof body.rootDir === "string" ? body.rootDir : cur.rootDir,
+          nodeId: typeof body.nodeId === "string" ? body.nodeId : cur.nodeId,
+          defaultModelId:
+            body.defaultModelId === null
+              ? null
+              : typeof body.defaultModelId === "string"
+                ? body.defaultModelId || null
+                : cur.defaultModelId,
+          defaultPermissionMode:
+            body.defaultPermissionMode === null
+              ? null
+              : typeof body.defaultPermissionMode === "string"
+                ? (body.defaultPermissionMode as PermissionMode)
+                : cur.defaultPermissionMode,
+          instructions: typeof body.instructions === "string" ? body.instructions : cur.instructions,
+          libraryPackIds: Array.isArray(body.libraryPackIds)
+            ? body.libraryPackIds.filter((x): x is string => typeof x === "string")
+            : cur.libraryPackIds,
+          color: body.color === null ? null : typeof body.color === "string" ? body.color : cur.color
+        });
+        return sendJson(res, 200, { project, projects: projects.listProjects() });
+      }
+      if (projIdMatch && req.method === "DELETE") {
+        const ok = projects.deleteProject(decodeURIComponent(projIdMatch[1]));
+        return sendJson(res, ok ? 200 : 404, { ok, projects: projects.listProjects() });
+      }
+
       // Sessions & Streaming Turns
       if (pathname === "/api/sessions" && req.method === "GET") {
         return sendJson(res, 200, { sessions: sessions.listSessions() });
@@ -649,6 +738,8 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         const session = sessions.createSession({
           title: typeof body.title === "string" ? body.title : undefined,
           workspaceDir: typeof body.workspaceDir === "string" ? body.workspaceDir : config.defaultWorkspaceDir,
+          projectId:
+            body.projectId === null ? null : typeof body.projectId === "string" ? body.projectId : undefined,
           nodeId: typeof body.nodeId === "string" ? body.nodeId : "local",
           modelId: typeof body.modelId === "string" ? body.modelId : "",
           effort: (body.effort as EffortLevel) ?? "high",
@@ -726,6 +817,12 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         }
         return;
       }
+      const sessForkMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/fork$/);
+      if (sessForkMatch && req.method === "POST") {
+        const sid = decodeURIComponent(sessForkMatch[1]);
+        const forked = sessions.forkSession(sid);
+        return sendJson(res, forked ? 201 : 404, { session: forked, sessions: sessions.listSessions() });
+      }
       const sessHandoffMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/handoff$/);
       if (sessHandoffMatch && req.method === "POST") {
         const sid = decodeURIComponent(sessHandoffMatch[1]);
@@ -739,10 +836,16 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         const body = await readJsonBody(req);
         const updated = sessions.updateSession(sid, {
           title: typeof body.title === "string" ? body.title : undefined,
+          workspaceDir: typeof body.workspaceDir === "string" ? body.workspaceDir : undefined,
+          projectId:
+            body.projectId === null ? null : typeof body.projectId === "string" ? body.projectId : undefined,
           modelId: typeof body.modelId === "string" ? body.modelId : undefined,
           nodeId: typeof body.nodeId === "string" ? body.nodeId : undefined,
           effort: typeof body.effort === "string" ? (body.effort as EffortLevel) : undefined,
-          permissionMode: typeof body.permissionMode === "string" ? (body.permissionMode as PermissionMode) : undefined
+          permissionMode: typeof body.permissionMode === "string" ? (body.permissionMode as PermissionMode) : undefined,
+          pinned: typeof body.pinned === "boolean" ? body.pinned : undefined,
+          unread: typeof body.unread === "boolean" ? body.unread : undefined,
+          archived: typeof body.archived === "boolean" ? body.archived : undefined
         });
         return sendJson(res, updated ? 200 : 404, { session: updated });
       }

@@ -48,16 +48,34 @@ export interface StoredToolCall {
   outputSummary?: string;
 }
 
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  rootDir: string;
+  nodeId: string;
+  defaultModelId: string | null;
+  defaultPermissionMode: PermissionMode | null;
+  instructions: string;
+  libraryPackIds: string[];
+  color: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface SessionRecord {
   id: string;
   title: string;
   workspaceDir: string;
+  projectId: string | null;
   nodeId: string;
   modelId: string;
   runtime: RuntimeId;
   runtimeSessionId: string | null;
   effort: EffortLevel;
   permissionMode: PermissionMode;
+  pinned: boolean;
+  unread: boolean;
+  archivedAt: string | null;
   gitRepo: string | null;
   gitBranch: string | null;
   createdAt: string;
@@ -269,13 +287,34 @@ export const babelApi = {
       method: "DELETE"
     }),
 
+  listProjects: () => apiJson<{ projects: ProjectRecord[] }>("/api/projects"),
+  saveProject: (input: {
+    id?: string;
+    name?: string;
+    rootDir: string;
+    nodeId?: string;
+    defaultModelId?: string | null;
+    defaultPermissionMode?: PermissionMode | null;
+    instructions?: string;
+    libraryPackIds?: string[];
+  }) => apiJson<{ project: ProjectRecord; projects: ProjectRecord[] }>("/api/projects", { method: "POST", body: JSON.stringify(input) }),
+  updateProject: (id: string, patch: Partial<ProjectRecord>) =>
+    apiJson<{ project: ProjectRecord; projects: ProjectRecord[] }>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch)
+    }),
+  deleteProject: (id: string) =>
+    apiJson<{ ok: boolean; projects: ProjectRecord[] }>(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
   listSessions: () => apiJson<{ sessions: SessionRecord[] }>("/api/sessions"),
-  createSession: (input: { workspaceDir: string; modelId: string; nodeId?: string; effort?: EffortLevel; permissionMode?: PermissionMode }) =>
+  createSession: (input: { workspaceDir: string; projectId?: string | null; modelId: string; nodeId?: string; effort?: EffortLevel; permissionMode?: PermissionMode }) =>
     apiJson<{ session: SessionRecord }>("/api/sessions", { method: "POST", body: JSON.stringify(input) }),
   getSessionMessages: (id: string) =>
     apiJson<{ session: SessionRecord | null; messages: MessageRecord[] }>(`/api/sessions/${encodeURIComponent(id)}/messages`),
-  updateSession: (id: string, patch: Partial<SessionRecord>) =>
+  updateSession: (id: string, patch: Partial<SessionRecord> & { archived?: boolean }) =>
     apiJson<{ session: SessionRecord }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  forkSession: (id: string) =>
+    apiJson<{ session: SessionRecord; sessions: SessionRecord[] }>(`/api/sessions/${encodeURIComponent(id)}/fork`, { method: "POST", body: "{}" }),
   deleteSession: (id: string) => apiJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   abortSession: (id: string) => apiJson<{ aborted: boolean }>(`/api/sessions/${encodeURIComponent(id)}/abort`, { method: "POST" }),
   handoffSession: (id: string, targetModelId: string) =>

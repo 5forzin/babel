@@ -132,6 +132,50 @@ test("Babel daemon boots, seeds Living Library FTS5, stores encrypted BYOK provi
     } finally {
       await remoteNode.close();
     }
+
+    // Projects CRUD + Session Pin, Unread, Fork, Archive/Unarchive
+    const projRes = await fetch(`${base}/api/projects`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name: "Alpha App",
+        rootDir: path.join(tmp, "alpha-app"),
+        instructions: "Always run strict TypeScript checks."
+      })
+    });
+    assert.equal(projRes.status, 201);
+    const projData = (await projRes.json()) as { project: { id: string; name: string } };
+    assert.equal(projData.project.name, "Alpha App");
+
+    const sessRes = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ projectId: projData.project.id, title: "Initial Thread" })
+    });
+    assert.equal(sessRes.status, 201);
+    const sessData = (await sessRes.json()) as { session: { id: string; projectId: string | null } };
+    assert.equal(sessData.session.projectId, projData.project.id);
+
+    const patchRes = await fetch(`${base}/api/sessions/${sessData.session.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ pinned: true, unread: true, archived: true })
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = (await patchRes.json()) as { session: { pinned: boolean; unread: boolean; archivedAt: string | null } };
+    assert.equal(patched.session.pinned, true);
+    assert.equal(patched.session.unread, true);
+    assert.ok(patched.session.archivedAt);
+
+    const forkRes = await fetch(`${base}/api/sessions/${sessData.session.id}/fork`, {
+      method: "POST",
+      headers
+    });
+    assert.equal(forkRes.status, 201);
+    const forked = (await forkRes.json()) as { session: { id: string; title: string; archivedAt: string | null } };
+    assert.notEqual(forked.session.id, sessData.session.id);
+    assert.match(forked.session.title, /Fork/);
+    assert.equal(forked.session.archivedAt, null);
   } finally {
     await daemon.close();
     fs.rmSync(tmp, { recursive: true, force: true });

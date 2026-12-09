@@ -24,6 +24,9 @@ export function App() {
   const toggleSidebar = useBabelStore((s) => s.toggleSidebar);
   const createNewSession = useBabelStore((s) => s.createNewSession);
   const setActiveModal = useBabelStore((s) => s.setActiveModal);
+  const activeSessionId = useBabelStore((s) => s.activeSessionId);
+  const togglePinSession = useBabelStore((s) => s.togglePinSession);
+  const archiveSession = useBabelStore((s) => s.archiveSession);
 
   useEffect(() => {
     void initialize();
@@ -31,20 +34,26 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "b") {
         e.preventDefault();
         toggleSidebar();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setActiveModal("commands");
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
+      } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "n") {
         e.preventDefault();
         void createNewSession();
+      } else if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "p" && activeSessionId) {
+        e.preventDefault();
+        void togglePinSession(activeSessionId);
+      } else if ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === "a" && activeSessionId) {
+        e.preventDefault();
+        void archiveSession(activeSessionId);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [toggleSidebar, setActiveModal, createNewSession]);
+  }, [toggleSidebar, setActiveModal, createNewSession, activeSessionId, togglePinSession, archiveSession]);
 
   if (!initialized) {
     return (

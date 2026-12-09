@@ -1,9 +1,11 @@
 import type { PermissionMode, ProviderKind, ProviderProtocol } from "@babel-harness/contracts";
 import {
+  ArchiveRestore,
   Briefcase,
   Check,
   ChevronDown,
   Cloud,
+  FolderPlus,
   KeyRound,
   LogOut,
   Monitor,
@@ -19,7 +21,7 @@ import {
   X
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { babelApi, prettifyModelLabel } from "../lib/api";
+import { babelApi, formatRelativeTime, prettifyModelLabel } from "../lib/api";
 import {
   useBabelStore,
   type ContrastMode,
@@ -67,6 +69,7 @@ const SEARCH_INDEX: Array<{ tab: SettingsTab; label: string; keywords: string }>
   { tab: "models", label: "Models Catalog & Visibility", keywords: "models claude gpt kimi grok default hide show" },
   { tab: "environment", label: "Browser & Remote Nodes", keywords: "environment browser url nodes relay contabo ssh" },
   { tab: "modules", label: "Installed Modules & Plugins", keywords: "modules plugins sdk packs knowledge sources" },
+  { tab: "project", label: "Projects & Archived Conversations", keywords: "projects folder workspace instructions archived conversations restore" },
   { tab: "account", label: "Account, Plans & Cloud Sync", keywords: "account login pro plus plan sync invite stripe hub" }
 ];
 
@@ -221,7 +224,9 @@ function PillDropdown<T extends string>({
 export function SettingsModal() {
   const activeModal = useBabelStore((s) => s.activeModal);
   const settingsTab = useBabelStore((s) => s.settingsTab);
+  const activeSettingsProjectId = useBabelStore((s) => s.activeSettingsProjectId);
   const openSettings = useBabelStore((s) => s.openSettings);
+  const openProjectSettings = useBabelStore((s) => s.openProjectSettings);
   const setActiveModal = useBabelStore((s) => s.setActiveModal);
   const setActiveView = useBabelStore((s) => s.setActiveView);
   const profile = useBabelStore((s) => s.profile);
@@ -233,6 +238,15 @@ export function SettingsModal() {
   const manifest = useBabelStore((s) => s.manifest);
   const modules = useBabelStore((s) => s.modules);
   const nodes = useBabelStore((s) => s.nodes);
+  const projects = useBabelStore((s) => s.projects);
+  const sessions = useBabelStore((s) => s.sessions);
+  const saveProject = useBabelStore((s) => s.saveProject);
+  const updateProject = useBabelStore((s) => s.updateProject);
+  const deleteProject = useBabelStore((s) => s.deleteProject);
+  const unarchiveSession = useBabelStore((s) => s.unarchiveSession);
+  const deleteSession = useBabelStore((s) => s.deleteSession);
+  const moveSessionToProject = useBabelStore((s) => s.moveSessionToProject);
+  const selectSession = useBabelStore((s) => s.selectSession);
   const browserUrl = useBabelStore((s) => s.browserUrl);
   const setBrowserUrl = useBabelStore((s) => s.setBrowserUrl);
   const workspaceDir = useBabelStore((s) => s.workspaceDir);
@@ -251,6 +265,17 @@ export function SettingsModal() {
   const [searchQuery, setSearchQuery] = useState("");
   const [modelSearch, setModelSearch] = useState("");
   const [browserUrlDraft, setBrowserUrlDraft] = useState(browserUrl);
+
+  // Project editor & add-project state
+  const [addingRailProject, setAddingRailProject] = useState(false);
+  const [newRailProjectPath, setNewRailProjectPath] = useState("");
+  const [projNameDraft, setProjNameDraft] = useState("");
+  const [projDirDraft, setProjDirDraft] = useState("");
+  const [projInstructionsDraft, setProjInstructionsDraft] = useState("");
+  const [projNodeDraft, setProjNodeDraft] = useState("local");
+  const [projPermDraft, setProjPermDraft] = useState<string>("__inherit__");
+  const [projModelDraft, setProjModelDraft] = useState<string>("__inherit__");
+  const [projSaving, setProjSaving] = useState(false);
 
   // Providers form state
   const [addingProvider, setAddingProvider] = useState(false);
@@ -277,6 +302,24 @@ export function SettingsModal() {
   useEffect(() => {
     setBrowserUrlDraft(browserUrl);
   }, [browserUrl]);
+
+  const activeProject = useMemo(
+    () =>
+      settingsTab === "project" && activeSettingsProjectId && activeSettingsProjectId !== "__unassigned__"
+        ? projects.find((p) => p.id === activeSettingsProjectId) ?? null
+        : null,
+    [settingsTab, activeSettingsProjectId, projects]
+  );
+
+  useEffect(() => {
+    if (!activeProject) return;
+    setProjNameDraft(activeProject.name);
+    setProjDirDraft(activeProject.rootDir);
+    setProjInstructionsDraft(activeProject.instructions);
+    setProjNodeDraft(activeProject.nodeId || "local");
+    setProjPermDraft(activeProject.defaultPermissionMode ?? "__inherit__");
+    setProjModelDraft(activeProject.defaultModelId ?? "__inherit__");
+  }, [activeProject]);
 
   useEffect(() => {
     if (activeModal !== "settings") return;
@@ -440,6 +483,35 @@ export function SettingsModal() {
     }
   };
 
+  const handleAddProjectFromRail = async () => {
+    if (window.babelDesktop?.pickFolder) {
+      const picked = await window.babelDesktop.pickFolder();
+      if (!picked) return;
+      const proj = await saveProject({ rootDir: picked });
+      openProjectSettings(proj.id);
+      return;
+    }
+    setNewRailProjectPath(workspaceDir || "");
+    setAddingRailProject((v) => !v);
+  };
+
+  const handleSaveProjectEdits = async () => {
+    if (!activeProject) return;
+    setProjSaving(true);
+    try {
+      await updateProject(activeProject.id, {
+        name: projNameDraft.trim() || activeProject.name,
+        rootDir: projDirDraft.trim() || activeProject.rootDir,
+        instructions: projInstructionsDraft,
+        nodeId: projNodeDraft,
+        defaultPermissionMode: projPermDraft === "__inherit__" ? null : (projPermDraft as PermissionMode),
+        defaultModelId: projModelDraft === "__inherit__" ? null : projModelDraft
+      });
+    } finally {
+      setProjSaving(false);
+    }
+  };
+
   const primaryTabs: Array<{ id: SettingsTab; label: string }> = [
     { id: "general", label: "General" },
     { id: "appearance", label: "Appearance" },
@@ -456,8 +528,17 @@ export function SettingsModal() {
     providers: { title: "Providers", subtitle: "Manage locally encrypted BYOK API keys, gateways, and custom CA certs." },
     environment: { title: "Environment", subtitle: "Configure Embedded Browser defaults and paired Babel Nodes." },
     modules: { title: "Modules", subtitle: "Enable or disable built-in and community SDK extensions." },
-    account: { title: "Account & Plans", subtitle: "Manage your Babel Cloud session, sync, and managed Relay capacity." }
+    account: { title: "Account & Plans", subtitle: "Manage your Babel Cloud session, sync, and managed Relay capacity." },
+    project: activeProject
+      ? { title: activeProject.name, subtitle: activeProject.rootDir }
+      : {
+          title: "Conversations",
+          subtitle: "Manage conversations not linked to a project and restore archived threads."
+        }
   };
+
+  const archivedSessions = sessions.filter((s) => Boolean(s.archivedAt));
+  const unassignedSessions = sessions.filter((s) => !s.archivedAt && !s.projectId);
 
   const displayName = cloud?.account?.name || profile?.name || "Anthony Sforzin";
   const displayEmail = cloud?.account?.email || "Local workspace";
@@ -542,6 +623,84 @@ export function SettingsModal() {
                     );
                   })}
                 </nav>
+
+                {/* Projects Section (matching Antigravity / Codex workspace anchors) */}
+                <div className="mt-5 flex items-center justify-between px-2.5 pb-1.5">
+                  <span className="text-[11px] font-medium text-ink-3">Projects</span>
+                  <button
+                    type="button"
+                    title="Add Project"
+                    aria-label="Add Project"
+                    onClick={() => void handleAddProjectFromRail()}
+                    className="flex h-5 w-5 items-center justify-center rounded-tiny text-ink-3 hover:bg-hover hover:text-ink-1"
+                  >
+                    <Plus className="h-3.5 w-3.5" strokeWidth={1.8} />
+                  </button>
+                </div>
+
+                {addingRailProject && (
+                  <div className="mb-2 px-1.5">
+                    <input
+                      type="text"
+                      autoFocus
+                      value={newRailProjectPath}
+                      onChange={(e) => setNewRailProjectPath(e.target.value)}
+                      placeholder="Folder path..."
+                      onKeyDown={async (e) => {
+                        if (e.key === "Enter" && newRailProjectPath.trim()) {
+                          const proj = await saveProject({ rootDir: newRailProjectPath.trim() });
+                          setAddingRailProject(false);
+                          openProjectSettings(proj.id);
+                        } else if (e.key === "Escape") {
+                          setAddingRailProject(false);
+                        }
+                      }}
+                      className="babel-input h-7.5 w-full px-2 text-[11.5px]"
+                    />
+                  </div>
+                )}
+
+                <div className="space-y-0.5">
+                  {projects.length === 0 ? (
+                    <div className="px-2.5 py-1 text-[12px] text-ink-3">No projects yet</div>
+                  ) : (
+                    projects.map((p) => {
+                      const active = settingsTab === "project" && activeSettingsProjectId === p.id;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => openProjectSettings(p.id)}
+                          className={`flex h-8 w-full items-center justify-between rounded-ctl px-2.5 text-[13px] transition-colors ${
+                            active
+                              ? "bg-surface-2 font-medium text-ink-1 shadow-capsule"
+                              : "text-ink-2 hover:bg-hover hover:text-ink-1"
+                          }`}
+                        >
+                          <span className="truncate">{p.name}</span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+
+                <div className="mt-5 px-2.5 pb-1.5 text-[11px] font-medium text-ink-3">Not in Project</div>
+                <div className="space-y-0.5">
+                  <button
+                    type="button"
+                    onClick={() => openProjectSettings("__unassigned__")}
+                    className={`flex h-8 w-full items-center justify-between rounded-ctl px-2.5 text-[13px] transition-colors ${
+                      settingsTab === "project" && activeSettingsProjectId === "__unassigned__"
+                        ? "bg-surface-2 font-medium text-ink-1 shadow-capsule"
+                        : "text-ink-2 hover:bg-hover hover:text-ink-1"
+                    }`}
+                  >
+                    <span>Conversations</span>
+                    {archivedSessions.length > 0 && (
+                      <span className="text-[11px] text-ink-3 tabular-nums">{archivedSessions.length}</span>
+                    )}
+                  </button>
+                </div>
 
                 <div className="mt-5 px-2.5 pb-1.5 text-[11px] font-medium text-ink-3">Workspace</div>
                 <div className="space-y-0.5">
@@ -1392,6 +1551,252 @@ export function SettingsModal() {
                         </button>
                       </div>
                     )}
+                  </div>
+                </div>
+              )}
+
+              {/* ===================== PROJECT / CONVERSATIONS ===================== */}
+              {settingsTab === "project" && activeProject && (
+                <div className="space-y-6">
+                  <SettingGroup title="Identity" subtitle="Anchor conversations, instructions, and tool execution to this repository or folder.">
+                    <SettingRow
+                      title="Project name"
+                      description="Displayed in the sidebar and project filter."
+                      control={
+                        <input
+                          type="text"
+                          value={projNameDraft}
+                          onChange={(e) => setProjNameDraft(e.target.value)}
+                          className="babel-input h-8 w-[220px] px-3 text-[12.5px]"
+                        />
+                      }
+                    />
+                    <SettingRow
+                      title="Root directory"
+                      description="Absolute workspace path for local or remote agent execution."
+                      control={
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            value={projDirDraft}
+                            onChange={(e) => setProjDirDraft(e.target.value)}
+                            className="babel-input h-8 w-[220px] px-3 font-mono text-[11.5px]"
+                          />
+                          {window.babelDesktop?.pickFolder && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const picked = await window.babelDesktop?.pickFolder();
+                                if (picked) setProjDirDraft(picked);
+                              }}
+                              className="h-8 rounded-full border border-hairline bg-surface-2/80 px-3 text-[12px] font-medium text-ink-1 hover:border-strong"
+                            >
+                              Browse
+                            </button>
+                          )}
+                        </div>
+                      }
+                    />
+                  </SettingGroup>
+
+                  <SettingGroup
+                    title="Project Instructions"
+                    subtitle="Injected automatically into the system context for every conversation inside this project."
+                  >
+                    <div className="p-4">
+                      <textarea
+                        rows={5}
+                        value={projInstructionsDraft}
+                        onChange={(e) => setProjInstructionsDraft(e.target.value)}
+                        placeholder="e.g. Use pnpm, follow Conventional Commits in English, prefer TypeScript strict mode, run unit tests before finishing..."
+                        className="babel-input w-full resize-y p-3 text-[12.5px] leading-[19px]"
+                      />
+                    </div>
+                  </SettingGroup>
+
+                  <SettingGroup
+                    title="Execution Defaults"
+                    subtitle="New conversations created inside this project inherit these defaults automatically."
+                  >
+                    <SettingRow
+                      title="Default Node"
+                      description="Run commands and file tools locally or on a paired Babel Node."
+                      control={
+                        <PillDropdown
+                          value={projNodeDraft}
+                          options={nodes.map((n) => ({
+                            value: n.id,
+                            label: n.isLocal ? "This Computer (Local)" : n.name,
+                            description: n.isLocal ? "Host workspace" : `${n.transport} · ${n.status}`
+                          }))}
+                          onChange={setProjNodeDraft}
+                          minWidth={172}
+                          ariaLabel="Project default node"
+                        />
+                      }
+                    />
+                    <SettingRow
+                      title="Default Permission Mode"
+                      description="Override the global agent permission level for this project."
+                      control={
+                        <PillDropdown
+                          value={projPermDraft}
+                          options={[
+                            { value: "__inherit__", label: "Inherit Global", description: "Use Settings > General default" },
+                            ...permissionDropdownOptions
+                          ]}
+                          onChange={setProjPermDraft}
+                          minWidth={172}
+                          ariaLabel="Project default permission mode"
+                        />
+                      }
+                    />
+                    <SettingRow
+                      title="Default Model"
+                      description="Preferred model when starting a new conversation in this project."
+                      control={
+                        <PillDropdown
+                          value={projModelDraft}
+                          options={[
+                            { value: "__inherit__", label: "Inherit Global", description: "Use active composer model" },
+                            ...(manifest?.models ?? []).slice(0, 40).map((m) => ({
+                              value: m.id,
+                              label: prettifyModelLabel(m.label),
+                              description: m.provider
+                            }))
+                          ]}
+                          onChange={setProjModelDraft}
+                          minWidth={172}
+                          ariaLabel="Project default model"
+                        />
+                      }
+                    />
+                  </SettingGroup>
+
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={projSaving}
+                      onClick={() => void handleSaveProjectEdits()}
+                      className="h-8.5 rounded-full bg-cta-bg px-4 text-[12.5px] font-medium text-cta-fg disabled:opacity-50"
+                    >
+                      {projSaving ? "Saving..." : "Save Project"}
+                    </button>
+                  </div>
+
+                  <SettingGroup title="Danger Zone">
+                    <SettingRow
+                      title="Remove project"
+                      description="Removes this project entry from Babel. Files on disk and existing conversations are preserved."
+                      control={
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await deleteProject(activeProject.id);
+                            openSettings("general");
+                          }}
+                          className="h-8 rounded-full border border-danger/40 bg-danger/10 px-3.5 text-[12px] font-medium text-danger hover:bg-danger/20"
+                        >
+                          Remove
+                        </button>
+                      }
+                    />
+                  </SettingGroup>
+                </div>
+              )}
+
+              {settingsTab === "project" && !activeProject && (
+                <div className="space-y-6">
+                  <SettingGroup
+                    title={`Archived Conversations (${archivedSessions.length})`}
+                    subtitle="Archived chats stay hidden from the main sidebar until you restore or permanently delete them."
+                  >
+                    {archivedSessions.length === 0 ? (
+                      <div className="px-4 py-4 text-[12.5px] text-ink-3">
+                        No archived conversations. Hover any chat in the sidebar and click the Archive button to tuck it away safely.
+                      </div>
+                    ) : (
+                      archivedSessions.map((s) => (
+                        <div key={s.id} className="flex items-center justify-between gap-4 px-4 py-3">
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[13px] font-medium text-ink-1">{s.title}</div>
+                            <div className="mt-0.5 text-[11.5px] text-ink-3">
+                              Archived {s.archivedAt ? formatRelativeTime(s.archivedAt) : ""} ago
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void unarchiveSession(s.id)}
+                              className="inline-flex h-7.5 items-center gap-1.5 rounded-full border border-hairline bg-surface-2 px-3 text-[12px] font-medium text-ink-1 hover:border-strong"
+                            >
+                              <ArchiveRestore className="h-3.5 w-3.5" strokeWidth={1.7} />
+                              <span>Restore</span>
+                            </button>
+                            <button
+                              type="button"
+                              title="Delete permanently"
+                              onClick={() => void deleteSession(s.id)}
+                              className="flex h-7.5 w-7.5 items-center justify-center rounded-full border border-hairline text-ink-3 hover:border-danger/40 hover:text-danger"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.7} />
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </SettingGroup>
+
+                  <SettingGroup
+                    title={`Not in Project (${unassignedSessions.length})`}
+                    subtitle="Standalone conversations that are not attached to a specific repository or project folder."
+                  >
+                    {unassignedSessions.length === 0 ? (
+                      <div className="px-4 py-4 text-[12.5px] text-ink-3">
+                        All active conversations are organized inside a Project.
+                      </div>
+                    ) : (
+                      unassignedSessions.map((s) => (
+                        <div key={s.id} className="flex items-center justify-between gap-4 px-4 py-3">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveModal(null);
+                              void selectSession(s.id);
+                            }}
+                            className="min-w-0 flex-1 text-left"
+                          >
+                            <div className="truncate text-[13px] font-medium text-ink-1 hover:underline">{s.title}</div>
+                            <div className="mt-0.5 text-[11.5px] text-ink-3">Updated {formatRelativeTime(s.updatedAt)} ago</div>
+                          </button>
+                          {projects.length > 0 && (
+                            <PillDropdown
+                              value="__none__"
+                              options={[
+                                { value: "__none__", label: "Move to project..." },
+                                ...projects.map((p) => ({ value: p.id, label: p.name }))
+                              ]}
+                              onChange={(pid) => {
+                                if (pid !== "__none__") void moveSessionToProject(s.id, pid);
+                              }}
+                              minWidth={150}
+                              ariaLabel={`Assign ${s.title} to project`}
+                            />
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </SettingGroup>
+
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => void handleAddProjectFromRail()}
+                      className="inline-flex h-8.5 items-center gap-2 rounded-full border border-strong bg-surface-2 px-4 text-[12.5px] font-medium text-ink-1 hover:bg-surface-3"
+                    >
+                      <FolderPlus className="h-3.5 w-3.5" />
+                      <span>Add New Project</span>
+                    </button>
                   </div>
                 </div>
               )}

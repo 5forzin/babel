@@ -40,16 +40,34 @@ export function openBabelDatabase(sqlitePath: string): DatabaseSync {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS projects (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      root_dir TEXT NOT NULL UNIQUE,
+      node_id TEXT NOT NULL DEFAULT 'local',
+      default_model_id TEXT,
+      default_permission_mode TEXT,
+      instructions TEXT NOT NULL DEFAULT '',
+      library_pack_ids_json TEXT NOT NULL DEFAULT '[]',
+      color TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS sessions (
       id TEXT PRIMARY KEY,
       title TEXT NOT NULL,
       workspace_dir TEXT NOT NULL,
+      project_id TEXT,
       node_id TEXT NOT NULL DEFAULT 'local',
       model_id TEXT NOT NULL,
       runtime TEXT NOT NULL,
       runtime_session_id TEXT,
       effort TEXT NOT NULL DEFAULT 'high',
       permission_mode TEXT NOT NULL DEFAULT 'ask',
+      pinned INTEGER NOT NULL DEFAULT 0,
+      unread INTEGER NOT NULL DEFAULT 0,
+      archived_at TEXT,
       git_repo TEXT,
       git_branch TEXT,
       created_at TEXT NOT NULL,
@@ -223,6 +241,15 @@ export function openBabelDatabase(sqlitePath: string): DatabaseSync {
     INSERT OR IGNORE INTO cloud_session (id, hub_url, token_enc, account_json, last_synced_at, updated_at)
     VALUES (1, ?, '', NULL, NULL, ?)
   `).run(process.env.BABEL_CLOUD_URL?.trim() || "https://babel.sforzin.dev", now);
+
+  // Backwards-compatible column migrations for existing sessions tables
+  const sessionCols = new Set(
+    (db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!sessionCols.has("project_id")) db.exec("ALTER TABLE sessions ADD COLUMN project_id TEXT;");
+  if (!sessionCols.has("pinned")) db.exec("ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;");
+  if (!sessionCols.has("unread")) db.exec("ALTER TABLE sessions ADD COLUMN unread INTEGER NOT NULL DEFAULT 0;");
+  if (!sessionCols.has("archived_at")) db.exec("ALTER TABLE sessions ADD COLUMN archived_at TEXT;");
 
   return db;
 }

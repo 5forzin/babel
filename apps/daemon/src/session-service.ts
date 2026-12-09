@@ -16,6 +16,7 @@ import { getWorkspaceDiff, inspectWorkspaceGit } from "./git-service.js";
 import type { LearningService } from "./learning-service.js";
 import type { LibraryService } from "./library-service.js";
 import type { NodeHubService } from "./node-hub.js";
+import type { ProjectService } from "./project-service.js";
 import type { ProviderRegistry } from "./provider-registry.js";
 import type { TerminalService } from "./terminal-service.js";
 
@@ -32,12 +33,16 @@ export interface SessionRecord {
   id: string;
   title: string;
   workspaceDir: string;
+  projectId: string | null;
   nodeId: string;
   modelId: string;
   runtime: RuntimeId;
   runtimeSessionId: string | null;
   effort: EffortLevel;
   permissionMode: PermissionMode;
+  pinned: boolean;
+  unread: boolean;
+  archivedAt: string | null;
   gitRepo: string | null;
   gitBranch: string | null;
   createdAt: string;
@@ -75,21 +80,28 @@ export class SessionService {
     private readonly learning: LearningService,
     private readonly browserBridge: BrowserBridge,
     private readonly terminalService: TerminalService,
-    private readonly nodeHub: NodeHubService
+    private readonly nodeHub: NodeHubService,
+    private readonly projects?: ProjectService
   ) {}
 
   listSessions(): SessionRecord[] {
-    const rows = this.db.prepare("SELECT * FROM sessions ORDER BY updated_at DESC LIMIT 100").all() as Array<Record<string, unknown>>;
+    const rows = this.db
+      .prepare("SELECT * FROM sessions ORDER BY pinned DESC, updated_at DESC LIMIT 200")
+      .all() as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       id: String(r.id),
       title: String(r.title),
       workspaceDir: String(r.workspace_dir),
+      projectId: r.project_id ? String(r.project_id) : null,
       nodeId: String(r.node_id || "local"),
       modelId: String(r.model_id),
       runtime: String(r.runtime) as RuntimeId,
       runtimeSessionId: r.runtime_session_id ? String(r.runtime_session_id) : null,
       effort: (String(r.effort || "high")) as EffortLevel,
       permissionMode: (String(r.permission_mode || "ask")) as PermissionMode,
+      pinned: Number(r.pinned || 0) === 1,
+      unread: Number(r.unread || 0) === 1,
+      archivedAt: r.archived_at ? String(r.archived_at) : null,
       gitRepo: r.git_repo ? String(r.git_repo) : null,
       gitBranch: r.git_branch ? String(r.git_branch) : null,
       createdAt: String(r.created_at),
@@ -129,6 +141,7 @@ export class SessionService {
   createSession(input: {
     title?: string;
     workspaceDir: string;
+    projectId?: string | null;
     nodeId?: string;
     modelId: string;
     effort?: EffortLevel;
@@ -136,23 +149,38 @@ export class SessionService {
   }): SessionRecord {
     const now = new Date().toISOString();
     const id = `sess_${crypto.randomBytes(6).toString("hex")}`;
-    const resolved = this.providers.resolveModelSelection(input.modelId);
-    const git = inspectWorkspaceGit(input.workspaceDir);
+    const matchedProject =
+      input.projectId !== undefined
+        ? input.projectId
+          ? this.projects?.getProject(input.projectId) ?? null
+          : null
+        : this.projects?.findByDir(input.workspaceDir) ?? null;
+
+    const effectiveDir = matchedProject?.rootDir || input.workspaceDir;
+    const effectiveModel = input.modelId || matchedProject?.defaultModelId || "";
+    const effectiveNode = input.nodeId?.trim() || matchedProject?.nodeId || "local";
+    const effectiveMode = input.permissionMode ?? matchedProject?.defaultPermissionMode ?? "ask";
+    const resolved = this.providers.resolveModelSelection(effectiveModel);
+    const git = inspectWorkspaceGit(effectiveDir);
 
     this.db
       .prepare(`
-        INSERT INTO sessions (id, title, workspace_dir, node_id, model_id, runtime, effort, permission_mode, git_repo, git_branch, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO sessions (
+          id, title, workspace_dir, project_id, node_id, model_id, runtime, effort, permission_mode,
+          pinned, unread, archived_at, git_repo, git_branch, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, ?, ?, ?, ?)
       `)
       .run(
         id,
         input.title?.trim() || "New conversation",
-        input.workspaceDir,
-        input.nodeId?.trim() || "local",
-        input.modelId,
+        effectiveDir,
+        matchedProject?.id ?? null,
+        effectiveNode,
+        effectiveModel,
         resolved.runtime,
         input.effort ?? "high",
-        input.permissionMode ?? "ask",
+        effectiveMode,
         git.repo,
         git.branch,
         now,
@@ -162,32 +190,114 @@ export class SessionService {
     return this.getSession(id)!;
   }
 
-  updateSession(id: string, patch: Partial<Pick<SessionRecord, "title" | "modelId" | "nodeId" | "effort" | "permissionMode" | "workspaceDir">>): SessionRecord | null {
+  updateSession(
+    id: string,
+    patch: Partial<
+      Pick<SessionRecord, "title" | "modelId" | "nodeId" | "effort" | "permissionMode" | "workspaceDir" | "projectId" | "pinned" | "unread">
+    > & { archived?: boolean }
+  ): SessionRecord | null {
     const existing = this.getSession(id);
     if (!existing) return null;
     const now = new Date().toISOString();
     const nextModel = patch.modelId ?? existing.modelId;
     const resolved = this.providers.resolveModelSelection(nextModel);
 
+    let nextProjectId = patch.projectId !== undefined ? patch.projectId : existing.projectId;
+    let nextWorkspaceDir = patch.workspaceDir ?? existing.workspaceDir;
+    if (patch.projectId && patch.workspaceDir === undefined) {
+      const proj = this.projects?.getProject(patch.projectId);
+      if (proj) nextWorkspaceDir = proj.rootDir;
+    } else if (patch.projectId === null && patch.workspaceDir === undefined) {
+      nextProjectId = null;
+    }
+
+    const nextArchivedAt =
+      patch.archived === true ? now : patch.archived === false ? null : existing.archivedAt;
+    const nextPinned = patch.pinned !== undefined ? patch.pinned : patch.archived === true ? false : existing.pinned;
+    const nextUnread = patch.unread !== undefined ? patch.unread : existing.unread;
+
     this.db
       .prepare(`
         UPDATE sessions
-        SET title = ?, workspace_dir = ?, node_id = ?, model_id = ?, runtime = ?, effort = ?, permission_mode = ?, updated_at = ?
+        SET title = ?, workspace_dir = ?, project_id = ?, node_id = ?, model_id = ?, runtime = ?,
+            effort = ?, permission_mode = ?, pinned = ?, unread = ?, archived_at = ?, updated_at = ?
         WHERE id = ?
       `)
       .run(
         patch.title ?? existing.title,
-        patch.workspaceDir ?? existing.workspaceDir,
+        nextWorkspaceDir,
+        nextProjectId,
         patch.nodeId ?? existing.nodeId,
         nextModel,
         resolved.runtime,
         patch.effort ?? existing.effort,
         patch.permissionMode ?? existing.permissionMode,
+        nextPinned ? 1 : 0,
+        nextUnread ? 1 : 0,
+        nextArchivedAt,
         now,
         id
       );
 
     return this.getSession(id);
+  }
+
+  forkSession(id: string): SessionRecord | null {
+    const source = this.getSession(id);
+    if (!source) return null;
+    const now = new Date().toISOString();
+    const forkedId = `sess_${crypto.randomBytes(6).toString("hex")}`;
+    const forkedTitle = source.title.endsWith("(Fork)") ? source.title : `${source.title} (Fork)`;
+
+    this.db
+      .prepare(`
+        INSERT INTO sessions (
+          id, title, workspace_dir, project_id, node_id, model_id, runtime, runtime_session_id,
+          effort, permission_mode, pinned, unread, archived_at, git_repo, git_branch, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0, 0, NULL, ?, ?, ?, ?)
+      `)
+      .run(
+        forkedId,
+        forkedTitle,
+        source.workspaceDir,
+        source.projectId,
+        source.nodeId,
+        source.modelId,
+        source.runtime,
+        source.effort,
+        source.permissionMode,
+        source.gitRepo,
+        source.gitBranch,
+        now,
+        now
+      );
+
+    const msgs = this.db
+      .prepare("SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC")
+      .all(id) as Array<Record<string, unknown>>;
+
+    const insertMsg = this.db.prepare(`
+      INSERT INTO messages (id, session_id, role, content, thinking, model_id, runtime, tool_calls_json, usage_json, handoff_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const m of msgs) {
+      insertMsg.run(
+        `msg_${crypto.randomBytes(6).toString("hex")}`,
+        forkedId,
+        String(m.role),
+        String(m.content),
+        String(m.thinking || ""),
+        m.model_id ? String(m.model_id) : null,
+        m.runtime ? String(m.runtime) : null,
+        String(m.tool_calls_json || "[]"),
+        m.usage_json ? String(m.usage_json) : null,
+        m.handoff_json ? String(m.handoff_json) : null,
+        String(m.created_at)
+      );
+    }
+
+    return this.getSession(forkedId);
   }
 
   deleteSession(id: string): boolean {
@@ -541,6 +651,7 @@ export class SessionService {
 
   private buildSystemContext(options: {
     workspaceDir: string;
+    projectId?: string | null;
     nodeId?: string;
     activeToolNames: string[];
     libraryPackIds?: string[];
@@ -549,6 +660,21 @@ export class SessionService {
       "You are Babel, a modular, local-first AI agent harness assisting the user directly inside their engineering workspace.",
       "Be direct, accurate, and practical. Prefer reusing the user's curated components and learned rules."
     ];
+
+    const project =
+      (options.projectId ? this.projects?.getProject(options.projectId) : null) ??
+      this.projects?.findByDir(options.workspaceDir) ??
+      null;
+    if (project?.instructions?.trim()) {
+      parts.push(`[Project Instructions: ${project.name}]\n${project.instructions.trim()}`);
+    }
+
+    const effectiveLibraryPacks =
+      options.libraryPackIds && options.libraryPackIds.length > 0
+        ? options.libraryPackIds
+        : project?.libraryPackIds && project.libraryPackIds.length > 0
+          ? project.libraryPackIds
+          : undefined;
 
     if (options.nodeId && options.nodeId !== "local") {
       const target = this.nodeHub.getNode(options.nodeId);
@@ -569,7 +695,7 @@ export class SessionService {
       );
     }
 
-    const libManifest = this.library.buildPromptManifest(options.libraryPackIds);
+    const libManifest = this.library.buildPromptManifest(effectiveLibraryPacks);
     if (libManifest) parts.push(libManifest);
 
     const learned = this.learning.buildPromptContext(options.workspaceDir, options.activeToolNames);
@@ -652,6 +778,7 @@ export class SessionService {
       });
       const systemContext = this.buildSystemContext({
         workspaceDir: session.workspaceDir,
+        projectId: session.projectId,
         nodeId,
         activeToolNames: tools.map((t) => t.name)
       });
