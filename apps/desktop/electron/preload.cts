@@ -1,10 +1,18 @@
 import { contextBridge, ipcRenderer } from "electron";
 
+const bootConfig = (ipcRenderer.sendSync("app:bootstrap-config") as {
+  serverUrl?: string;
+  apiToken?: string;
+} | null) ?? {
+  serverUrl: `http://127.0.0.1:${process.env.PORT || "8780"}`,
+  apiToken: process.env.BABEL_TOKEN || ""
+};
+
 contextBridge.exposeInMainWorld("babelDesktop", {
   isElectron: true,
   platform: process.platform,
-  serverUrl: `http://127.0.0.1:${process.env.PORT || "8780"}`,
-  apiToken: process.env.BABEL_TOKEN || "",
+  serverUrl: bootConfig.serverUrl || `http://127.0.0.1:${process.env.PORT || "8780"}`,
+  apiToken: bootConfig.apiToken || "",
   pickFolder: (): Promise<string | null> => ipcRenderer.invoke("workspace:pick-folder"),
   getAppInfo: (): Promise<{
     platform: string;

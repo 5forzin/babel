@@ -51,11 +51,16 @@ export class EmbeddedBrowserManager {
     wc.on("did-navigate", () => emitState());
     wc.on("did-navigate-in-page", () => emitState());
     wc.on("page-title-updated", () => emitState());
-    wc.on("console-message", (_ev, level, message) => {
-      const levels = ["verbose", "info", "warning", "error"];
+    wc.on("console-message", (ev) => {
+      const levelMap: Record<string, string> = {
+        debug: "verbose",
+        info: "info",
+        warning: "warning",
+        error: "error"
+      };
       this.consoleLogs.push({
-        level: levels[level] ?? "info",
-        text: message.slice(0, 600),
+        level: levelMap[ev.level] ?? String(ev.level || "info"),
+        text: String(ev.message || "").slice(0, 600),
         timestamp: new Date().toISOString()
       });
       if (this.consoleLogs.length > 100) {

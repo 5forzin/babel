@@ -114,7 +114,14 @@ async function createWindow(): Promise<void> {
 
   mainWindow.once("ready-to-show", () => {
     mainWindow?.show();
+    mainWindow?.focus();
   });
+  setTimeout(() => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  }, 1500);
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
@@ -161,6 +168,13 @@ async function createWindow(): Promise<void> {
     mainWindow = null;
   });
 }
+
+ipcMain.on("app:bootstrap-config", (ev) => {
+  ev.returnValue = {
+    serverUrl: DAEMON_URL,
+    apiToken: LAUNCH_API_TOKEN
+  };
+});
 
 ipcMain.handle("workspace:pick-folder", async () => {
   if (!mainWindow) return null;
