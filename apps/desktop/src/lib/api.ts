@@ -1,8 +1,11 @@
 import type {
   AutomationRun,
   AutomationSpec,
+  BabelPlan,
   BootstrapManifest,
   CatalogModel,
+  CloudAccount,
+  CloudRegistryItem,
   EffortLevel,
   HandoffPacket,
   KnowledgeSearchResult,
@@ -18,6 +21,13 @@ import type {
   ToolLearningNote,
   WorkspaceGitInfo
 } from "@babel-harness/contracts";
+
+export interface CloudStatus {
+  hubUrl: string;
+  signedIn: boolean;
+  account: CloudAccount | null;
+  lastSyncedAt: string | null;
+}
 
 export interface UserProfile {
   name: string;
@@ -110,9 +120,40 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const babelApi = {
   bootstrap: () =>
-    apiJson<{ manifest: BootstrapManifest; profile: UserProfile; browserState: { connected: boolean; url: string; title: string } }>("/api/bootstrap"),
+    apiJson<{ manifest: BootstrapManifest; profile: UserProfile; cloud: CloudStatus; browserState: { connected: boolean; url: string; title: string } }>("/api/bootstrap"),
   updateProfile: (patch: Partial<UserProfile>) =>
     apiJson<{ profile: UserProfile }>("/api/profile", { method: "PATCH", body: JSON.stringify(patch) }),
+
+  cloudStatus: () => apiJson<{ cloud: CloudStatus }>("/api/cloud/status"),
+  cloudSetHubUrl: (hubUrl: string) =>
+    apiJson<{ cloud: CloudStatus }>("/api/cloud/hub-url", { method: "PATCH", body: JSON.stringify({ hubUrl }) }),
+  cloudRegister: (email: string, password: string, name: string) =>
+    apiJson<{ cloud: CloudStatus }>("/api/cloud/register", { method: "POST", body: JSON.stringify({ email, password, name }) }),
+  cloudLogin: (email: string, password: string) =>
+    apiJson<{ cloud: CloudStatus }>("/api/cloud/login", { method: "POST", body: JSON.stringify({ email, password }) }),
+  cloudLogout: () => apiJson<{ cloud: CloudStatus }>("/api/cloud/logout", { method: "POST", body: "{}" }),
+  cloudRedeem: (code: string) =>
+    apiJson<{ cloud: CloudStatus }>("/api/cloud/redeem", { method: "POST", body: JSON.stringify({ code }) }),
+  cloudCheckout: (plan: "plus" | "pro") =>
+    apiJson<{ checkoutUrl: string | null; message?: string }>("/api/cloud/checkout", { method: "POST", body: JSON.stringify({ plan }) }),
+  cloudRegistry: (q = "") =>
+    apiJson<{ items: CloudRegistryItem[]; viewerPlan: BabelPlan }>(`/api/cloud/registry${q ? `?q=${encodeURIComponent(q)}` : ""}`),
+  cloudInstall: (id: string) =>
+    apiJson<{ item: LibraryItem }>("/api/cloud/registry/install", { method: "POST", body: JSON.stringify({ id }) }),
+  cloudPublish: (libraryItemId: string, requiredPlan: BabelPlan = "free") =>
+    apiJson<{ item: CloudRegistryItem }>("/api/cloud/registry/publish", { method: "POST", body: JSON.stringify({ libraryItemId, requiredPlan }) }),
+  cloudSync: () =>
+    apiJson<{ pushedLibrary: number; pushedPlaybooks: number; pulledLibrary: number; pulledPlaybooks: number; syncedAt: string; cloud: CloudStatus }>("/api/cloud/sync", { method: "POST", body: "{}" }),
+  cloudCreateRelayNode: (name: string, defaultWorkspace?: string) =>
+    apiJson<{ nodeId: string; pairingLink: string; nodeCommand: string; nodes: RemoteNodeRecord[] }>("/api/cloud/relay/create", {
+      method: "POST",
+      body: JSON.stringify({ name, defaultWorkspace })
+    }),
+  pairNodeFromCode: (pairingLink: string) =>
+    apiJson<{ node: RemoteNodeRecord; nodes: RemoteNodeRecord[] }>("/api/nodes/pair-code", {
+      method: "POST",
+      body: JSON.stringify({ pairingLink })
+    }),
 
   upsertProvider: (input: ProviderUpsertInput) =>
     apiJson<{ provider: ProviderConfig; manifest: BootstrapManifest }>("/api/providers", {
@@ -181,7 +222,7 @@ export const babelApi = {
   registerNode: (input: {
     name: string;
     endpoint: string;
-    transport?: "ws" | "wss" | "ssh-tunnel" | "tailscale";
+    transport?: "ws" | "wss" | "ssh-tunnel" | "tailscale" | "relay";
     sshTarget?: string;
     authToken: string;
     defaultWorkspace?: string;

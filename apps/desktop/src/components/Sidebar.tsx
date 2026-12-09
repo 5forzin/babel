@@ -28,6 +28,7 @@ function projectLabel(s: SessionRecord): string {
 
 export function Sidebar() {
   const profile = useBabelStore((s) => s.profile);
+  const cloud = useBabelStore((s) => s.cloud);
   const activeView = useBabelStore((s) => s.activeView);
   const sessions = useBabelStore((s) => s.sessions);
   const nodes = useBabelStore((s) => s.nodes);
@@ -306,12 +307,17 @@ export function Sidebar() {
           <Sparkles className="h-4 w-4" strokeWidth={1.6} />
         </button>
 
-        <span
-          title={profile?.name || "Developer"}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-surface-2 text-[11px] font-medium text-ink-2 shadow-capsule"
+        <button
+          type="button"
+          title={cloud?.signedIn ? `${cloud.account?.name} (${cloud.account?.plan.toUpperCase()})` : "Babel Account & Plans"}
+          onClick={() => openSettings("account")}
+          className="flex h-7 items-center gap-1.5 rounded-full bg-surface-2 px-2 text-[11px] font-medium text-ink-2 shadow-capsule hover:bg-surface-3 hover:text-ink-1"
         >
-          {(profile?.name || "B").slice(0, 2).toUpperCase()}
-        </span>
+          <span>{(cloud?.account?.name || profile?.name || "B").slice(0, 2).toUpperCase()}</span>
+          {cloud?.signedIn && cloud.account && cloud.account.plan !== "free" && (
+            <span className="text-[9px] font-semibold uppercase text-accent">{cloud.account.plan}</span>
+          )}
+        </button>
       </div>
     </aside>
   );

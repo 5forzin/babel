@@ -1,5 +1,5 @@
 import type { PermissionMode, ProviderKind, ProviderProtocol } from "@babel-harness/contracts";
-import { Check, ChevronDown, Plug, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { Check, ChevronDown, Cloud, KeyRound, LogOut, Plug, Plus, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
 import { useRef, useState } from "react";
 import { babelApi } from "../lib/api";
 import { useBabelStore, type SettingsTab } from "../store/useBabelStore";
@@ -25,6 +25,10 @@ export function SettingsModal() {
   const setActiveModal = useBabelStore((s) => s.setActiveModal);
   const setActiveView = useBabelStore((s) => s.setActiveView);
   const profile = useBabelStore((s) => s.profile);
+  const cloud = useBabelStore((s) => s.cloud);
+  const setCloudStatus = useBabelStore((s) => s.setCloudStatus);
+  const refreshLibrary = useBabelStore((s) => s.refreshLibrary);
+  const refreshPlaybooks = useBabelStore((s) => s.refreshPlaybooks);
   const manifest = useBabelStore((s) => s.manifest);
   const theme = useBabelStore((s) => s.theme);
   const setTheme = useBabelStore((s) => s.setTheme);
@@ -47,6 +51,16 @@ export function SettingsModal() {
   const [provModels, setProvModels] = useState("");
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; detail: string }>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+
+  // Babel Cloud Account & Plans state
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPass, setAuthPass] = useState("");
+  const [authName, setAuthName] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const [showAdvancedHub, setShowAdvancedHub] = useState(false);
+  const [hubUrlDraft, setHubUrlDraft] = useState("");
 
   if (activeModal !== "settings") return null;
 
@@ -112,8 +126,72 @@ export function SettingsModal() {
     showToast("Provider removed");
   };
 
+  const handleCloudAuth = async () => {
+    if (!authEmail.trim() || !authPass) return;
+    setCloudBusy(true);
+    try {
+      const res =
+        authMode === "register"
+          ? await babelApi.cloudRegister(authEmail.trim(), authPass, authName.trim() || authEmail.split("@")[0])
+          : await babelApi.cloudLogin(authEmail.trim(), authPass);
+      setCloudStatus(res.cloud);
+      setAuthPass("");
+      showToast(`Signed in as ${res.cloud.account?.name ?? authEmail}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
+  const handleRedeemInvite = async () => {
+    if (!inviteCode.trim()) return;
+    setCloudBusy(true);
+    try {
+      const { cloud: next } = await babelApi.cloudRedeem(inviteCode.trim());
+      setCloudStatus(next);
+      setInviteCode("");
+      showToast(`Activated Babel ${next.account?.plan.toUpperCase() ?? "Plan"}!`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
+  const handleCloudSync = async () => {
+    setCloudBusy(true);
+    try {
+      const res = await babelApi.cloudSync();
+      setCloudStatus(res.cloud);
+      await Promise.all([refreshLibrary(), refreshPlaybooks()]);
+      showToast(`Synced ${res.pushedLibrary} components & ${res.pushedPlaybooks} rules`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
+  const handleUpgrade = async (plan: "plus" | "pro") => {
+    setCloudBusy(true);
+    try {
+      const res = await babelApi.cloudCheckout(plan);
+      if (res.checkoutUrl) {
+        window.open(res.checkoutUrl, "_blank", "noopener,noreferrer");
+      } else {
+        showToast(res.message || "Redeem an invite code or configure Stripe on Babel Cloud.");
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
   const tabs: Array<{ id: SettingsTab; label: string }> = [
     { id: "general", label: "General" },
+    { id: "account", label: "Account & Plans" },
     { id: "providers", label: "Providers (BYOK)" },
     { id: "models", label: "Models" }
   ];
@@ -157,7 +235,13 @@ export function SettingsModal() {
         <div className="flex min-w-0 flex-1 flex-col">
           <div className="flex h-12 shrink-0 items-center justify-between border-b border-hairline px-5">
             <h2 className="text-[14px] font-medium text-ink-1">
-              {settingsTab === "general" ? "General" : settingsTab === "providers" ? "Providers (BYOK)" : "Model Visibility"}
+              {settingsTab === "general"
+                ? "General"
+                : settingsTab === "account"
+                  ? "Babel Account & Plans"
+                  : settingsTab === "providers"
+                    ? "Providers (BYOK)"
+                    : "Model Visibility"}
             </h2>
             <button type="button" onClick={() => setActiveModal(null)} className="flex h-8 w-8 items-center justify-center rounded-ctl text-ink-3 hover:bg-hover hover:text-ink-1">
               <X className="h-4 w-4" />
@@ -252,6 +336,200 @@ export function SettingsModal() {
                   <Switch checked={showMetrics} onChange={setShowMetrics} ariaLabel="Toggle execution metrics" />
                 </div>
               </>
+            )}
+
+            {settingsTab === "account" && (
+              <div className="space-y-5">
+                {cloud?.signedIn && cloud.account ? (
+                  <div className="space-y-3 rounded-card border border-strong bg-surface-1 p-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <div className="flex h-10 w-10 items-center justify-center rounded-full bg-surface-2 text-[13px] font-semibold text-ink-1">
+                          {cloud.account.name.slice(0, 2).toUpperCase()}
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-[14px] font-medium text-ink-1">{cloud.account.name}</span>
+                            <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[10px] font-semibold uppercase text-accent">
+                              {cloud.account.plan}
+                            </span>
+                          </div>
+                          <div className="text-[12px] text-ink-3">{cloud.account.email}</div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {cloud.account.cloudSyncEnabled && (
+                          <button
+                            type="button"
+                            disabled={cloudBusy}
+                            onClick={() => void handleCloudSync()}
+                            className="flex h-8 items-center gap-1.5 rounded-ctl bg-cta-bg px-3 text-[12px] font-medium text-cta-fg"
+                          >
+                            <Cloud className="h-3.5 w-3.5" />
+                            <span>Sync Now</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const { cloud: next } = await babelApi.cloudLogout();
+                            setCloudStatus(next);
+                            showToast("Signed out of Babel Cloud");
+                          }}
+                          className="flex h-8 items-center gap-1 rounded-ctl border border-hairline px-2.5 text-[12px] text-ink-2 hover:bg-hover hover:text-ink-1"
+                        >
+                          <LogOut className="h-3.5 w-3.5" />
+                          <span>Sign out</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 rounded-ctl bg-canvas/70 px-3 py-2 text-[11px] text-ink-3">
+                      <div>Cloud Sync: <strong className="text-ink-1">{cloud.account.cloudSyncEnabled ? "Included" : "Plus/Pro"}</strong></div>
+                      <div>Node Relay: <strong className="text-ink-1">{cloud.account.relayNodeLimit > 100 ? "Unlimited" : cloud.account.relayNodeLimit > 0 ? `Up to ${cloud.account.relayNodeLimit}` : "Plus/Pro"}</strong></div>
+                      <div>24/7 Cloud Auto: <strong className="text-ink-1">{cloud.account.cloudAutomationsEnabled ? "Included" : "Pro"}</strong></div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3 rounded-card border border-hairline bg-surface-1 p-4">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <div className="text-[13px] font-medium text-ink-1">
+                          {authMode === "login" ? "Sign in to Babel Cloud" : "Create your Babel account"}
+                        </div>
+                        <div className="text-[12px] text-ink-3">
+                          Unlock curated Component Packs, cross-machine Cloud Sync, and zero-config Babel Node Relay.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setAuthMode(authMode === "login" ? "register" : "login")}
+                        className="text-[12px] text-accent hover:underline"
+                      >
+                        {authMode === "login" ? "Create account" : "Have an account?"}
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {authMode === "register" && (
+                        <input value={authName} onChange={(e) => setAuthName(e.target.value)} placeholder="Your name" className="babel-input h-9 px-3 text-[13px] sm:col-span-2" />
+                      )}
+                      <input type="email" value={authEmail} onChange={(e) => setAuthEmail(e.target.value)} placeholder="Email" className="babel-input h-9 px-3 text-[13px]" />
+                      <input type="password" value={authPass} onChange={(e) => setAuthPass(e.target.value)} placeholder="Password (min 8 chars)" className="babel-input h-9 px-3 text-[13px]" />
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        disabled={cloudBusy}
+                        onClick={() => void handleCloudAuth()}
+                        className="h-8 rounded-ctl bg-cta-bg px-4 text-[12px] font-medium text-cta-fg"
+                      >
+                        {authMode === "login" ? "Sign in" : "Create Account"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Obsidian-style Plus & Pro Plans */}
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="flex flex-col justify-between rounded-card border border-strong bg-surface-1 p-4">
+                    <div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[14px] font-semibold text-ink-1">Babel Plus</span>
+                        <span className="text-[14px] font-semibold text-ink-1 tabular-nums">$9/mo</span>
+                      </div>
+                      <ul className="mt-2.5 space-y-1 text-[12px] text-ink-2">
+                        <li>• Cloud Sync (Living Library &amp; Playbooks)</li>
+                        <li>• Plus Curated UI Component Registry packs</li>
+                        <li>• Managed Babel Relay (up to 5 remote machines)</li>
+                      </ul>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={cloudBusy || cloud?.account?.plan === "plus" || cloud?.account?.plan === "pro"}
+                      onClick={() => void handleUpgrade("plus")}
+                      className="mt-4 h-8 w-full rounded-ctl bg-cta-bg text-[12px] font-medium text-cta-fg disabled:opacity-40"
+                    >
+                      {cloud?.account?.plan === "plus" ? "Current Plan" : cloud?.account?.plan === "pro" ? "Included in Pro" : "Upgrade to Plus"}
+                    </button>
+                  </div>
+
+                  <div className="flex flex-col justify-between rounded-card border border-hairline bg-surface-1 p-4">
+                    <div>
+                      <div className="flex items-center justify-between">
+                        <span className="flex items-center gap-1.5 text-[14px] font-semibold text-ink-1">
+                          <Sparkles className="h-3.5 w-3.5 text-warning" />
+                          <span>Babel Pro</span>
+                        </span>
+                        <span className="text-[14px] font-semibold text-ink-1 tabular-nums">$24/mo</span>
+                      </div>
+                      <ul className="mt-2.5 space-y-1 text-[12px] text-ink-2">
+                        <li>• Everything in Plus + Exclusive Pro Packs</li>
+                        <li>• Unlimited Babel Relay remote machines</li>
+                        <li>• 24/7 Cloud Automations &amp; Shared Workspaces</li>
+                      </ul>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={cloudBusy || cloud?.account?.plan === "pro"}
+                      onClick={() => void handleUpgrade("pro")}
+                      className="mt-4 h-8 w-full rounded-ctl border border-strong text-[12px] font-medium text-ink-1 hover:bg-hover disabled:opacity-40"
+                    >
+                      {cloud?.account?.plan === "pro" ? "Current Plan" : "Upgrade to Pro"}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Invite Code Redemption */}
+                {cloud?.signedIn && (
+                  <div className="flex items-center gap-2 rounded-card border border-hairline bg-surface-1 p-3">
+                    <KeyRound className="h-4 w-4 shrink-0 text-ink-3" />
+                    <input
+                      value={inviteCode}
+                      onChange={(e) => setInviteCode(e.target.value)}
+                      placeholder="Have an invite code? (e.g. BABEL-PRO-...)"
+                      className="min-w-0 flex-1 bg-transparent text-[12px] text-ink-1 placeholder:text-ink-3 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={cloudBusy || !inviteCode.trim()}
+                      onClick={() => void handleRedeemInvite()}
+                      className="h-7 rounded-ctl bg-surface-2 px-3 text-[12px] font-medium text-ink-1 hover:bg-hover disabled:opacity-40"
+                    >
+                      Redeem
+                    </button>
+                  </div>
+                )}
+
+                {/* Collapsible Self-Host override (hidden cleanly by default) */}
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHubUrlDraft(cloud?.hubUrl || "https://babel.sforzin.dev");
+                      setShowAdvancedHub((v) => !v);
+                    }}
+                    className="text-[11px] text-ink-3 hover:text-ink-1"
+                  >
+                    {showAdvancedHub ? "Hide self-hosted hub settings" : "Advanced: Self-hosted Babel Hub"}
+                  </button>
+                  {showAdvancedHub && (
+                    <div className="mt-2 flex items-center gap-2">
+                      <input value={hubUrlDraft} onChange={(e) => setHubUrlDraft(e.target.value)} className="babel-input h-8 flex-1 px-2.5 text-[12px]" />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const { cloud: next } = await babelApi.cloudSetHubUrl(hubUrlDraft);
+                          setCloudStatus(next);
+                          showToast("Updated Babel Hub URL");
+                        }}
+                        className="h-8 rounded-ctl border border-hairline px-3 text-[12px] text-ink-1 hover:bg-hover"
+                      >
+                        Save
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
             )}
 
             {settingsTab === "providers" && (

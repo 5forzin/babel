@@ -14,10 +14,10 @@ import type {
 } from "@babel-harness/contracts";
 import { evaluateSendPolicy, redactSecrets } from "@babel-harness/secret-guard";
 import { create } from "zustand";
-import { babelApi, type MessageRecord, type SessionRecord, type StoredToolCall, type UserProfile } from "../lib/api";
+import { babelApi, type CloudStatus, type MessageRecord, type SessionRecord, type StoredToolCall, type UserProfile } from "../lib/api";
 
 export type PrimaryView = "chat" | "library" | "automations" | "nodes" | "modules";
-export type SettingsTab = "general" | "providers" | "models" | "modules";
+export type SettingsTab = "general" | "account" | "providers" | "models" | "modules";
 
 interface StreamingState {
   active: boolean;
@@ -50,6 +50,7 @@ interface BabelStore {
   loadingBootstrap: boolean;
   manifest: BootstrapManifest | null;
   profile: UserProfile | null;
+  cloud: CloudStatus | null;
   theme: "dark" | "light";
 
   activeView: PrimaryView;
@@ -152,6 +153,7 @@ interface BabelStore {
   refreshModules: () => Promise<void>;
   refreshNodes: () => Promise<void>;
   refreshAutomations: () => Promise<void>;
+  setCloudStatus: (cloud: CloudStatus) => void;
 }
 
 const initialStreaming: StreamingState = {
@@ -171,6 +173,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
   loadingBootstrap: false,
   manifest: null,
   profile: null,
+  cloud: null,
   theme: "dark",
 
   activeView: "chat",
@@ -234,7 +237,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
   initialize: async () => {
     set({ loadingBootstrap: true });
     try {
-      const [{ manifest, profile }, { sessions }, libRes, pbRes, modRes, autoRes] = await Promise.all([
+      const [{ manifest, profile, cloud }, { sessions }, libRes, pbRes, modRes, autoRes] = await Promise.all([
         babelApi.bootstrap(),
         babelApi.listSessions(),
         babelApi.listLibrary(),
@@ -252,6 +255,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
         loadingBootstrap: false,
         manifest,
         profile,
+        cloud,
         theme: profile.theme,
         workspaceDir,
         sessions,
@@ -287,12 +291,13 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
   refreshBootstrap: async () => {
     set({ loadingBootstrap: true });
     try {
-      const { manifest, profile } = await babelApi.bootstrap();
+      const { manifest, profile, cloud } = await babelApi.bootstrap();
       const curModel = get().selectedModelId;
       const validCur = manifest.models.some((m) => m.id === curModel);
       set({
         manifest,
         profile,
+        cloud,
         nodes: manifest.nodes,
         modules: manifest.modules,
         selectedModelId: validCur ? curModel : manifest.models[0]?.id || "",
@@ -683,5 +688,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
   refreshAutomations: async () => {
     const { automations, runs } = await babelApi.listAutomations();
     set({ automations, automationRuns: runs });
-  }
+  },
+
+  setCloudStatus: (cloud) => set({ cloud })
 }));

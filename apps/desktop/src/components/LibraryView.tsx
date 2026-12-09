@@ -1,6 +1,6 @@
-import type { KnowledgeSearchResult } from "@babel-harness/contracts";
-import { BookOpen, FolderPlus, Plus, Search, Send, Shield, Sparkles, Trash2, Wrench } from "lucide-react";
-import { useState } from "react";
+import type { CloudRegistryItem, KnowledgeSearchResult } from "@babel-harness/contracts";
+import { BookOpen, Cloud, CloudUpload, Download, FolderPlus, Lock, Plus, Search, Send, Shield, Sparkles, Trash2, Wrench } from "lucide-react";
+import { useEffect, useState } from "react";
 import { babelApi } from "../lib/api";
 import { useBabelStore } from "../store/useBabelStore";
 import { Switch } from "./Switch";
@@ -10,15 +10,40 @@ export function LibraryView() {
   const playbooks = useBabelStore((s) => s.playbooks);
   const toolNotes = useBabelStore((s) => s.toolNotes);
   const knowledgeSources = useBabelStore((s) => s.knowledgeSources);
+  const cloud = useBabelStore((s) => s.cloud);
   const refreshLibrary = useBabelStore((s) => s.refreshLibrary);
   const refreshPlaybooks = useBabelStore((s) => s.refreshPlaybooks);
   const setComposerDraft = useBabelStore((s) => s.setComposerDraft);
   const setActiveView = useBabelStore((s) => s.setActiveView);
+  const openSettings = useBabelStore((s) => s.openSettings);
   const showToast = useBabelStore((s) => s.showToast);
 
-  const [tab, setTab] = useState<"components" | "playbooks" | "research">("components");
+  const [tab, setTab] = useState<"components" | "cloud" | "playbooks" | "research">("components");
   const [searchQ, setSearchQ] = useState("");
   const [selectedPack, setSelectedPack] = useState<string>("ALL");
+
+  // Cloud Registry state
+  const [cloudQ, setCloudQ] = useState("");
+  const [cloudItems, setCloudItems] = useState<CloudRegistryItem[]>([]);
+  const [cloudLoading, setCloudLoading] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+
+  const loadCloudRegistry = async (q = cloudQ) => {
+    setCloudLoading(true);
+    setCloudError(null);
+    try {
+      const res = await babelApi.cloudRegistry(q);
+      setCloudItems(res.items);
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCloudLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === "cloud") void loadCloudRegistry(cloudQ);
+  }, [tab]);
 
   // Add component form
   const [addingComp, setAddingComp] = useState(false);
@@ -110,8 +135,9 @@ export function LibraryView() {
         <div className="flex items-center gap-1 rounded-ctl bg-surface-2 p-1">
           {[
             { id: "components", label: `Components (${libraryItems.length})`, icon: BookOpen },
-            { id: "playbooks", label: `Playbooks & Learning (${playbooks.length})`, icon: Sparkles },
-            { id: "research", label: `Knowledge Sources (${knowledgeSources.length})`, icon: Shield }
+            { id: "cloud", label: "Cloud Registry", icon: Cloud },
+            { id: "playbooks", label: `Playbooks (${playbooks.length})`, icon: Sparkles },
+            { id: "research", label: `Sources (${knowledgeSources.length})`, icon: Shield }
           ].map((t) => {
             const Icon = t.icon;
             return (
@@ -255,17 +281,37 @@ export function LibraryView() {
                     </pre>
                   </div>
                   <div className="mt-3 flex items-center justify-between pt-2 border-t border-hairline">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setComposerDraft(`Use my library component "${item.title}" (id: ${item.id}) to build: `);
-                        setActiveView("chat");
-                      }}
-                      className="flex h-7 items-center gap-1.5 rounded-ctl px-2 text-[12px] font-medium text-ink-1 hover:bg-hover"
-                    >
-                      <Send className="h-3.5 w-3.5" />
-                      <span>Use in Chat</span>
-                    </button>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setComposerDraft(`Use my library component "${item.title}" (id: ${item.id}) to build: `);
+                          setActiveView("chat");
+                        }}
+                        className="flex h-7 items-center gap-1.5 rounded-ctl px-2 text-[12px] font-medium text-ink-1 hover:bg-hover"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        <span>Use in Chat</span>
+                      </button>
+                      {cloud?.signedIn && (
+                        <button
+                          type="button"
+                          title="Publish to Babel Cloud Registry"
+                          onClick={async () => {
+                            try {
+                              await babelApi.cloudPublish(item.id, "free");
+                              showToast(`Published "${item.title}" to Babel Cloud`);
+                            } catch (err) {
+                              showToast(err instanceof Error ? err.message : String(err));
+                            }
+                          }}
+                          className="flex h-7 items-center gap-1 rounded-ctl px-2 text-[12px] text-ink-2 hover:bg-hover hover:text-ink-1"
+                        >
+                          <CloudUpload className="h-3.5 w-3.5" />
+                          <span>Publish</span>
+                        </button>
+                      )}
+                    </div>
                     <button
                       type="button"
                       onClick={async () => {
@@ -280,6 +326,111 @@ export function LibraryView() {
                 </div>
               ))}
             </div>
+          </div>
+        )}
+
+        {tab === "cloud" && (
+          <div className="mx-auto max-w-5xl space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void loadCloudRegistry(cloudQ);
+                }}
+                className="babel-input flex h-9 min-w-[260px] flex-1 items-center gap-2 px-3"
+              >
+                <Search className="h-4 w-4 text-ink-3" />
+                <input
+                  value={cloudQ}
+                  onChange={(e) => setCloudQ(e.target.value)}
+                  placeholder="Search Babel Cloud curated component packs..."
+                  className="w-full bg-transparent text-[13px] text-ink-1 placeholder:text-ink-3 focus:outline-none"
+                />
+              </form>
+              <button
+                type="button"
+                onClick={() => openSettings("account")}
+                className="flex h-9 items-center gap-1.5 rounded-ctl border border-hairline px-3 text-[12px] text-ink-1 hover:bg-hover"
+              >
+                <Cloud className="h-3.5 w-3.5" />
+                <span>{cloud?.signedIn ? `Plan: ${cloud.account?.plan.toUpperCase()}` : "Sign in / Upgrade"}</span>
+              </button>
+            </div>
+
+            {cloudError && (
+              <div className="rounded-card border border-hairline bg-surface-2/60 p-4 text-[13px] text-danger">
+                Could not reach Babel Cloud ({cloud?.hubUrl}): {cloudError}
+              </div>
+            )}
+
+            {cloudLoading ? (
+              <div className="py-10 text-center text-[13px] text-ink-3">Loading Babel Cloud Registry...</div>
+            ) : (
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                {cloudItems.map((item) => (
+                  <div key={item.id} className="flex flex-col justify-between rounded-card border border-hairline bg-surface-2/60 p-4">
+                    <div>
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <h3 className="text-[14px] font-medium text-ink-1">{item.title}</h3>
+                          <p className="mt-1 text-[12px] text-ink-3">{item.description}</p>
+                        </div>
+                        <span className="rounded-full border border-hairline bg-surface-3 px-2 py-0.5 text-[10px] font-semibold uppercase text-ink-2">
+                          {item.requiredPlan}
+                        </span>
+                      </div>
+                      {item.previewHtml && (
+                        <iframe
+                          title={item.title}
+                          sandbox="allow-scripts"
+                          srcDoc={item.previewHtml}
+                          className="mt-3 h-36 w-full rounded-ctl border border-hairline bg-canvas"
+                        />
+                      )}
+                      <div className="mt-2.5 flex flex-wrap gap-1">
+                        {item.tags.slice(0, 6).map((tag) => (
+                          <span key={tag} className="rounded-tiny bg-surface-3 px-1.5 py-0.5 text-[11px] text-ink-3">
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="mt-3 flex items-center justify-between border-t border-hairline pt-2.5">
+                      <span className="text-[11px] text-ink-3">
+                        by {item.authorName} · {item.downloads} installs
+                      </span>
+                      {item.locked ? (
+                        <button
+                          type="button"
+                          onClick={() => openSettings("account")}
+                          className="flex h-7 items-center gap-1.5 rounded-ctl border border-strong px-2.5 text-[12px] font-medium text-ink-1 hover:bg-hover"
+                        >
+                          <Lock className="h-3 w-3" />
+                          <span>Unlock with {item.requiredPlan.toUpperCase()}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await babelApi.cloudInstall(item.id);
+                              await refreshLibrary();
+                              showToast(`Installed "${item.title}" into your Living Library`);
+                            } catch (err) {
+                              showToast(err instanceof Error ? err.message : String(err));
+                            }
+                          }}
+                          className="flex h-7 items-center gap-1.5 rounded-ctl bg-cta-bg px-2.5 text-[12px] font-medium text-cta-fg"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span>Install to Library</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 

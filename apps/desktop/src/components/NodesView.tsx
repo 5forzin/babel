@@ -1,16 +1,21 @@
 import type { NodeTransport } from "@babel-harness/contracts";
-import { Cpu, MessageSquarePlus, Play, Plus, RefreshCw, Server, Terminal, Trash2 } from "lucide-react";
+import { Cloud, Copy, Cpu, Link2, MessageSquarePlus, Play, Plus, RefreshCw, Server, Terminal, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { babelApi } from "../lib/api";
 import { useBabelStore } from "../store/useBabelStore";
 
 export function NodesView() {
   const nodes = useBabelStore((s) => s.nodes);
+  const cloud = useBabelStore((s) => s.cloud);
   const refreshNodes = useBabelStore((s) => s.refreshNodes);
   const createNewSession = useBabelStore((s) => s.createNewSession);
+  const openSettings = useBabelStore((s) => s.openSettings);
   const showToast = useBabelStore((s) => s.showToast);
 
   const [adding, setAdding] = useState(false);
+  const [pairCode, setPairCode] = useState("");
+  const [relayName, setRelayName] = useState("");
+  const [relayResult, setRelayResult] = useState<{ nodeCommand: string; pairingLink: string } | null>(null);
   const [name, setName] = useState("");
   const [endpoint, setEndpoint] = useState("ws://127.0.0.1:8790");
   const [transport, setTransport] = useState<NodeTransport>("ws");
@@ -87,13 +92,115 @@ export function NodesView() {
           </button>
         </div>
 
-        {/* Setup Helper Strip */}
-        <div className="rounded-card border border-hairline bg-surface-2/50 p-4 text-[12px] text-ink-2">
-          <div className="font-medium text-ink-1">Install on any remote machine (Node 22+)</div>
-          <div className="mt-1.5 rounded-ctl bg-canvas px-3 py-2 text-ink-1">
-            node apps/node/dist/cli.js init &amp;&amp; node apps/node/dist/cli.js start
+        {/* 1-Click Pairing Code Bar + Managed Babel Cloud Relay */}
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          <div className="space-y-2 rounded-card border border-hairline bg-surface-2/50 p-4">
+            <div className="flex items-center gap-1.5 text-[13px] font-medium text-ink-1">
+              <Link2 className="h-4 w-4 text-ink-2" />
+              <span>1-Click Pair Link (`babel-pair://`)</span>
+            </div>
+            <p className="text-[12px] text-ink-3">
+              Run <code className="text-ink-1">node apps/node/dist/cli.js up</code> on the remote PC and paste its pairing link below.
+            </p>
+            <div className="flex items-center gap-2">
+              <input
+                value={pairCode}
+                onChange={(e) => setPairCode(e.target.value)}
+                placeholder="babel-pair://..."
+                className="babel-input h-8 flex-1 px-2.5 text-[12px]"
+              />
+              <button
+                type="button"
+                disabled={!pairCode.trim()}
+                onClick={async () => {
+                  try {
+                    const { node } = await babelApi.pairNodeFromCode(pairCode.trim());
+                    setPairCode("");
+                    await refreshNodes();
+                    showToast(`Paired "${node.name}"`);
+                    void handleConnect(node.id);
+                  } catch (err) {
+                    showToast(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                className="h-8 rounded-ctl bg-cta-bg px-3 text-[12px] font-medium text-cta-fg disabled:opacity-40"
+              >
+                Pair &amp; Connect
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-2 rounded-card border border-hairline bg-surface-2/50 p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[13px] font-medium text-ink-1">
+                <Cloud className="h-4 w-4 text-accent" />
+                <span>Babel Cloud Relay (Zero Open Ports)</span>
+              </div>
+              <span className="rounded-full bg-surface-3 px-2 py-0.5 text-[10px] font-semibold uppercase text-ink-2">
+                Plus / Pro
+              </span>
+            </div>
+            <p className="text-[12px] text-ink-3">
+              Connect remote PCs behind any router or CGNAT through Babel Cloud without VPN or SSH setup.
+            </p>
+            {cloud?.signedIn && (cloud.account?.relayNodeLimit ?? 0) > 0 ? (
+              <div className="flex items-center gap-2">
+                <input
+                  value={relayName}
+                  onChange={(e) => setRelayName(e.target.value)}
+                  placeholder="New machine name (e.g. Home PC)"
+                  className="babel-input h-8 flex-1 px-2.5 text-[12px]"
+                />
+                <button
+                  type="button"
+                  disabled={!relayName.trim()}
+                  onClick={async () => {
+                    try {
+                      const res = await babelApi.cloudCreateRelayNode(relayName.trim());
+                      setRelayResult({ nodeCommand: res.nodeCommand, pairingLink: res.pairingLink });
+                      setRelayName("");
+                      await refreshNodes();
+                      showToast("Created Babel Relay Node");
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  className="h-8 rounded-ctl bg-cta-bg px-3 text-[12px] font-medium text-cta-fg disabled:opacity-40"
+                >
+                  Generate
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => openSettings("account")}
+                className="h-8 rounded-ctl border border-strong px-3 text-[12px] font-medium text-ink-1 hover:bg-hover"
+              >
+                {cloud?.signedIn ? "Upgrade to Plus/Pro for Managed Relay" : "Sign in to Babel Cloud"}
+              </button>
+            )}
           </div>
         </div>
+
+        {relayResult && (
+          <div className="space-y-2 rounded-card border border-strong bg-surface-2 p-4 text-[12px]">
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-ink-1">Run this single command on your remote machine:</span>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(relayResult.nodeCommand);
+                  showToast("Copied remote node command");
+                }}
+                className="flex h-7 items-center gap-1 rounded-ctl px-2 text-ink-2 hover:bg-hover hover:text-ink-1"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                <span>Copy</span>
+              </button>
+            </div>
+            <pre className="overflow-x-auto rounded-ctl bg-canvas p-2.5 text-[11px] text-ink-1">{relayResult.nodeCommand}</pre>
+          </div>
+        )}
 
         {adding && (
           <div className="space-y-3 rounded-card border border-strong bg-surface-2 p-4">
