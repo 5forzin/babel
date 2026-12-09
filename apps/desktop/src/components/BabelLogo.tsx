@@ -1,6 +1,6 @@
 /**
- * Minimalist geometric Tower of Babel mark — three ascending stepped architectural tiers
- * with a clean central conduit, rendered in monochrome theme-aware `var(--logo-fg)`.
+ * Faceted Spire — Babel's modular chevron obelisk brand mark.
+ * Rendered in theme-aware monochrome `var(--logo-fg)` for crisp optical legibility from 16px to 256px.
  */
 export function BabelLogo({ size = 20, className = "" }: { size?: number; className?: string }) {
   return (
@@ -12,9 +12,9 @@ export function BabelLogo({ size = 20, className = "" }: { size?: number; classN
       aria-hidden="true"
       className={`shrink-0 ${className}`.trim()}
     >
-      <rect x="8.5" y="3.5" width="7" height="3.2" rx="1.2" fill="var(--logo-fg)" />
-      <rect x="5.5" y="9.4" width="13" height="3.6" rx="1.4" fill="var(--logo-fg)" />
-      <rect x="3" y="15.8" width="18" height="4.2" rx="1.6" fill="var(--logo-fg)" />
+      <path d="M12 2.2L17.4 6.6L12 9.8L6.6 6.6L12 2.2Z" fill="var(--logo-fg)" />
+      <path d="M5.2 9.1L12 13.1L18.8 9.1L20.4 12.4L12 17.3L3.6 12.4L5.2 9.1Z" fill="var(--logo-fg)" />
+      <path d="M3.1 15.1L12 20.2L20.9 15.1L21.7 17.4L12 22.4L2.3 17.4L3.1 15.1Z" fill="var(--logo-fg)" />
     </svg>
   );
 }

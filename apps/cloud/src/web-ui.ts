@@ -10,6 +10,7 @@ export function renderCloudPortalHtml(publicUrl: string): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect width='24' height='24' rx='5.5' fill='%230D0E11'/%3E%3Cg transform='translate(2.4 2.4) scale(0.8)'%3E%3Cpath d='M12 2.2L17.4 6.6L12 9.8L6.6 6.6L12 2.2Z' fill='%23EBEDEF'/%3E%3Cpath d='M5.2 9.1L12 13.1L18.8 9.1L20.4 12.4L12 17.3L3.6 12.4L5.2 9.1Z' fill='%23EBEDEF'/%3E%3Cpath d='M3.1 15.1L12 20.2L20.9 15.1L21.7 17.4L12 22.4L2.3 17.4L3.1 15.1Z' fill='%23EBEDEF'/%3E%3C/g%3E%3C/svg%3E" />
   <title>Babel Cloud — Modular AI Agent Harness &amp; Component Registry</title>
   <style>
     :root {
@@ -99,9 +100,9 @@ export function renderCloudPortalHtml(publicUrl: string): string {
     <div class="wrap nav">
       <a class="brand" href="/">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-          <rect x="8.5" y="3.5" width="7" height="3.2" rx="1.2" fill="#EBEDEF"/>
-          <rect x="5.5" y="9.4" width="13" height="3.6" rx="1.4" fill="#EBEDEF"/>
-          <rect x="3" y="15.8" width="18" height="4.2" rx="1.6" fill="#EBEDEF"/>
+          <path d="M12 2.2L17.4 6.6L12 9.8L6.6 6.6L12 2.2Z" fill="#EBEDEF"/>
+          <path d="M5.2 9.1L12 13.1L18.8 9.1L20.4 12.4L12 17.3L3.6 12.4L5.2 9.1Z" fill="#EBEDEF"/>
+          <path d="M3.1 15.1L12 20.2L20.9 15.1L21.7 17.4L12 22.4L2.3 17.4L3.1 15.1Z" fill="#EBEDEF"/>
         </svg>
         <span>Babel Cloud</span>
       </a>
