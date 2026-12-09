@@ -130,13 +130,18 @@ export function createBabelCloudServer(overrides?: Partial<CloudServerConfig>) {
     const pathname = url.pathname;
 
     try {
-      if (pathname === "/health" && req.method === "GET") {
+      if (pathname === "/health" && (req.method === "GET" || req.method === "HEAD")) {
+        if (req.method === "HEAD") {
+          res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+          res.end();
+          return;
+        }
         return sendJson(res, 200, { ok: true, service: "babel-cloud", publicUrl: config.publicUrl });
       }
 
-      if ((pathname === "/" || pathname === "/index.html") && req.method === "GET") {
+      if ((pathname === "/" || pathname === "/index.html") && (req.method === "GET" || req.method === "HEAD")) {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-        res.end(renderCloudPortalHtml(config.publicUrl));
+        res.end(req.method === "HEAD" ? undefined : renderCloudPortalHtml(config.publicUrl));
         return;
       }
 
