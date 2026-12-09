@@ -1,7 +1,8 @@
 import { ArrowRightLeft, MoreVertical, Pencil, Scale, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useBabelStore } from "../store/useBabelStore";
-import { IconOverview, IconSidebarRight } from "./BabelIcons";
+import { IconArchive, IconArchiveRestore, IconOverview, IconPlus, IconSidebarLeft, IconSidebarRight } from "./BabelIcons";
+import { BabelLogo } from "./BabelLogo";
 
 const VIEW_TITLES: Record<string, string> = {
   library: "Living Library & Playbooks",
@@ -12,15 +13,20 @@ const VIEW_TITLES: Record<string, string> = {
 
 export function TitleBar() {
   const activeView = useBabelStore((s) => s.activeView);
+  const sidebarOpen = useBabelStore((s) => s.sidebarOpen);
   const sessions = useBabelStore((s) => s.sessions);
   const activeSessionId = useBabelStore((s) => s.activeSessionId);
   const rightSidebarOpen = useBabelStore((s) => s.rightSidebarOpen);
   const overviewOpen = useBabelStore((s) => s.overviewOpen);
   const streaming = useBabelStore((s) => s.streaming);
 
+  const toggleSidebar = useBabelStore((s) => s.toggleSidebar);
+  const createNewSession = useBabelStore((s) => s.createNewSession);
   const toggleRightSidebar = useBabelStore((s) => s.toggleRightSidebar);
   const toggleOverview = useBabelStore((s) => s.toggleOverview);
   const renameSession = useBabelStore((s) => s.renameSession);
+  const archiveSession = useBabelStore((s) => s.archiveSession);
+  const unarchiveSession = useBabelStore((s) => s.unarchiveSession);
   const deleteSession = useBabelStore((s) => s.deleteSession);
   const setActiveModal = useBabelStore((s) => s.setActiveModal);
   const runDualReview = useBabelStore((s) => s.runDualReview);
@@ -57,7 +63,39 @@ export function TitleBar() {
 
   return (
     <header className="titlebar titlebar-drag shrink-0 select-none">
-      <div className="titlebar-no-drag flex min-w-0 items-center gap-2">
+      <div className="titlebar-no-drag flex min-w-0 items-center gap-1.5">
+        {!sidebarOpen && (
+          <div className="flex shrink-0 items-center gap-1 pr-1">
+            <button
+              type="button"
+              title="New Conversation"
+              aria-label="Babel Home"
+              onClick={() => void createNewSession()}
+              className="flex h-7 w-7 items-center justify-center rounded-ctl text-ink-1 hover:bg-hover"
+            >
+              <BabelLogo size={18} />
+            </button>
+            <button
+              type="button"
+              aria-label="Open sidebar"
+              title="Open sidebar (Ctrl+B)"
+              onClick={toggleSidebar}
+              className="flex h-7 w-7 items-center justify-center rounded-ctl text-ink-2 transition-colors hover:bg-hover hover:text-ink-1"
+            >
+              <IconSidebarLeft size={16} />
+            </button>
+            <button
+              type="button"
+              aria-label="New Conversation"
+              title="New Conversation (Ctrl+N)"
+              onClick={() => void createNewSession()}
+              className="flex h-7 w-7 items-center justify-center rounded-ctl text-ink-2 transition-colors hover:bg-hover hover:text-ink-1"
+            >
+              <IconPlus size={15} />
+            </button>
+            <span className="mx-1 h-4 w-px bg-hairline" aria-hidden="true" />
+          </div>
+        )}
         {activeView !== "chat" ? (
           <span className="px-2 text-[13px] font-medium text-ink-1">{VIEW_TITLES[activeView]}</span>
         ) : activeSession ? (
@@ -134,6 +172,22 @@ export function TitleBar() {
                   <span>Rename</span>
                 </button>
                 <div className="my-1 h-px bg-hairline" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    if (activeSession.archivedAt) void unarchiveSession(activeSession.id);
+                    else void archiveSession(activeSession.id);
+                  }}
+                  className="flex h-8 w-full items-center gap-2 rounded-ctl px-2 text-[13px] text-ink-1 hover:bg-hover"
+                >
+                  {activeSession.archivedAt ? (
+                    <IconArchiveRestore size={15} className="text-ink-2" />
+                  ) : (
+                    <IconArchive size={15} className="text-ink-2" />
+                  )}
+                  <span>{activeSession.archivedAt ? "Unarchive" : "Archive"}</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => {

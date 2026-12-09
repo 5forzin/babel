@@ -132,8 +132,11 @@
     height: 44px;
     align-items: center;
     justify-content: space-between;
-    padding-left: max(6px, calc(var(--toggle-x) + 36px - var(--rail-w)));
+    padding-left: 10px;
     padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 8px);
+  }
+  .shell[data-platform="darwin"][data-rail="closed"] .titlebar {
+    padding-left: 80px;
   }
 
   .workspace {

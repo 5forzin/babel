@@ -1,6 +1,5 @@
 import { useEffect } from "react";
 import { AutomationsView } from "./components/AutomationsView";
-import { IconSidebarLeft } from "./components/BabelIcons";
 import { ChatCanvas } from "./components/ChatCanvas";
 import { CommandPalette } from "./components/CommandPalette";
 import { LibraryView } from "./components/LibraryView";
@@ -69,17 +68,6 @@ export function App() {
       data-rail={sidebarOpen ? "open" : "closed"}
       data-platform={window.babelDesktop?.platform || "win32"}
     >
-      {!sidebarOpen && (
-        <button
-          type="button"
-          aria-label="Open sidebar"
-          onClick={toggleSidebar}
-          className="rail-toggle titlebar-no-drag"
-        >
-          <IconSidebarLeft size={16} />
-        </button>
-      )}
-
       <div className="rail">
         <Sidebar />
       </div>
