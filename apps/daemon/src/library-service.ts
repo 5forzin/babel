@@ -278,8 +278,10 @@ export class LibraryService {
   /**
    * Compact manifest injected into the agent system context (~120 tokens) so the agent
    * knows it can call `babel_library_search` / `babel_library_get` to reuse curated components.
+   * `formatToolName` renders the name under which the model reaches a tool, for a runtime that
+   * calls Babel's tools under other names than Babel's own.
    */
-  buildPromptManifest(activePackIds?: string[]): string {
+  buildPromptManifest(activePackIds?: string[], formatToolName: (name: string) => string = (name) => name): string {
     const items = this.list({ enabledOnly: true }).filter(
       (i) => !activePackIds || activePackIds.length === 0 || activePackIds.includes(i.packId)
     );
@@ -305,7 +307,7 @@ export class LibraryService {
       `[Babel Living Library]`,
       `The user maintains ${items.length} curated reusable components/patterns across packs: ${packList}.`,
       `Top tags: ${topTags}.`,
-      `Whenever building UI, components, templates, or domain patterns, call \`babel_library_search\` first and reuse matching curated components via \`babel_library_get\` instead of writing generic boilerplate.`
+      `Whenever building UI, components, templates, or domain patterns, call \`${formatToolName("babel_library_search")}\` first and reuse matching curated components via \`${formatToolName("babel_library_get")}\` instead of writing generic boilerplate.`
     ].join("\n");
   }
 }

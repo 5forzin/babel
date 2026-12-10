@@ -168,7 +168,9 @@ test("the daemon always requires its token and rejects opaque or foreign origins
     assert.equal((await request(port, { path: "/api/sessions", headers: bearer })).status, 200);
     assert.equal((await request(port, { path: "/mcp" })).status, 401);
     assert.equal((await request(port, { method: "POST", path: "/mcp/messages" })).status, 401);
-    assert.equal((await request(port, { path: "/mcp", headers: bearer })).status, 404);
+    // The MCP endpoint itself is served, over POST only; nothing else lives under its prefix.
+    assert.equal((await request(port, { path: "/mcp", headers: bearer })).status, 405);
+    assert.equal((await request(port, { path: "/mcp/messages", headers: bearer })).status, 404);
 
     const doctor = await request(port, { path: "/api/doctor", headers: bearer });
     assert.equal((JSON.parse(doctor.body) as { authEnabled: boolean }).authEnabled, true);

@@ -6,9 +6,12 @@ import test from "node:test";
 import {
   TurnGuardrailError,
   buildClaudeGuardrailArgs,
+  buildClaudeMcpConfig,
   classifyMaxTurnsProbeOutput,
   compileJsonSchema,
   isWindowsBatchShim,
+  mcpToolName,
+  prepareClaudeLaunchFiles,
   probeClaudeMaxTurnsSupport,
   runClaudeCliTurn,
   summarizeClaudeCliResult
@@ -21,6 +24,10 @@ import {
  * With --max-budget-usd it ends the turn the way the CLI reports an exhausted budget. With
  * --json-schema it returns the prompt, parsed as JSON, as the structured output, so a test chooses
  * the returned value through its prompt; a prompt that is not JSON yields no structured output.
+ *
+ * Every turn also records what its launch files held while it ran (the adapter removes them when
+ * the turn ends), and a prompt of the form "scenario:<name>" selects one of the special
+ * transcripts defined at the top of the turn handler.
  */
 const STAND_IN_CLI_SOURCE = `
 import fs from "node:fs";
@@ -76,7 +83,79 @@ process.stdin.on("end", () => {
   const emitText = (text) =>
     emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text } } });
   const usage = { input_tokens: 5, output_tokens: 7, cache_read_input_tokens: 11, cache_creation_input_tokens: 13 };
+
+  const readFlagFile = (flag) => {
+    const index = args.indexOf(flag);
+    if (index === -1) return null;
+    try {
+      return fs.readFileSync(args[index + 1], "utf8");
+    } catch (err) {
+      return "unreadable: " + err.message;
+    }
+  };
+  fs.appendFileSync(
+    logPath + ".launch",
+    JSON.stringify({
+      systemPrompt: readFlagFile("--append-system-prompt-file"),
+      mcpConfig: readFlagFile("--mcp-config"),
+      mcpToolIdleTimeout: process.env.CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT ?? null
+    }) + "\\n"
+  );
+
   emit({ type: "system", subtype: "init", session_id: "stand-in-session", model: "stand-in-model" });
+  const succeed = (text, extra) =>
+    emit({ type: "result", subtype: "success", is_error: false, result: text, session_id: "stand-in-session", usage, ...extra });
+
+  if (prompt === "scenario:crash") {
+    console.error("stand-in crash");
+    process.exit(3);
+  }
+  if (prompt === "scenario:hang") {
+    setInterval(() => {}, 1000);
+    return;
+  }
+  if (prompt === "scenario:slow-first-token") {
+    // The CLI measures its duration from its own start, which the adapter cannot see.
+    setTimeout(() => {
+      emitText("late");
+      succeed("late", { duration_ms: 20 });
+    }, 250);
+    return;
+  }
+  if (prompt === "scenario:late-ttft") {
+    emitText("ok");
+    succeed("ok", { ttft_ms: 900, duration_ms: 400 });
+    return;
+  }
+  if (prompt === "scenario:mcp-tool") {
+    emit({
+      type: "assistant",
+      message: {
+        content: [
+          { type: "tool_use", id: "toolu_stand_in", name: "mcp__babel__babel_library_search", input: { query: "card" } }
+        ]
+      }
+    });
+    emit({
+      type: "user",
+      message: {
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "toolu_stand_in",
+            content: [
+              { type: "text", text: "- [card-1] Spotlight card" },
+              { type: "image", source: {} },
+              { type: "text", text: "- [card-2] Pricing card" }
+            ]
+          }
+        ]
+      }
+    });
+    emitText("done");
+    succeed("done");
+    return;
+  }
 
   if (budgetIndex !== -1) {
     emitText("echo:" + prompt);
@@ -148,10 +227,28 @@ process.stdin.on("end", () => {
 });
 `;
 
+/** What the launch files of one turn held while the stand-in CLI was running. */
+interface StandInLaunch {
+  systemPrompt: string | null;
+  mcpConfig: string | null;
+  mcpToolIdleTimeout: string | null;
+}
+
 interface StandInCli {
   binaryPath: string;
   /** Recorded argument lists, excluding the version check issued by binary detection. */
   invocations: () => string[][];
+  /** One record per turn that reached the transcript stage, in order. */
+  launches: () => StandInLaunch[];
+}
+
+function readJsonLines<T>(filePath: string): T[] {
+  if (!fs.existsSync(filePath)) return [];
+  return fs
+    .readFileSync(filePath, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as T);
 }
 
 function createStandInCli(dir: string, mode: "current" | "legacy"): StandInCli {
@@ -172,16 +269,26 @@ function createStandInCli(dir: string, mode: "current" | "legacy"): StandInCli {
 
   return {
     binaryPath,
-    invocations: () =>
-      fs.existsSync(logPath)
-        ? fs
-            .readFileSync(logPath, "utf8")
-            .split("\n")
-            .filter(Boolean)
-            .map((line) => JSON.parse(line) as string[])
-            .filter((args) => !args.includes("--version"))
-        : []
+    invocations: () => readJsonLines<string[]>(logPath).filter((args) => !args.includes("--version")),
+    launches: () => readJsonLines<StandInLaunch>(`${logPath}.launch`)
   };
+}
+
+function flagValue(args: string[], flag: string): string | undefined {
+  const index = args.indexOf(flag);
+  return index === -1 ? undefined : args[index + 1];
+}
+
+/** Runs `fn` with the idle limit for MCP tool calls absent from the environment the CLI inherits. */
+async function withoutInheritedIdleTimeout<T>(fn: () => Promise<T>): Promise<T> {
+  const key = "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT";
+  const previous = process.env[key];
+  delete process.env[key];
+  try {
+    return await fn();
+  } finally {
+    if (previous !== undefined) process.env[key] = previous;
+  }
 }
 
 function createTempDir(): string {
@@ -654,3 +761,279 @@ test(
     }
   }
 );
+
+test("summarizeClaudeCliResult bounds the time to first token by the reported duration", () => {
+  const late = summarizeClaudeCliResult({ type: "result", subtype: "success", is_error: false, ttft_ms: 900, duration_ms: 400 });
+  assert.equal(late.ttftMs, 400);
+  assert.equal(late.durationMs, 400);
+
+  const early = summarizeClaudeCliResult({ type: "result", subtype: "success", is_error: false, ttft_ms: 120, duration_ms: 400 });
+  assert.equal(early.ttftMs, 120);
+
+  const withoutDuration = summarizeClaudeCliResult({ type: "result", subtype: "success", is_error: false, ttft_ms: 900 });
+  assert.equal(withoutDuration.ttftMs, 900, "without a duration there is nothing to bound the value by");
+  assert.equal("durationMs" in withoutDuration, false);
+});
+
+const bridge = { url: "http://127.0.0.1:8123/mcp", token: "bridge-token-0123456789" };
+
+test("buildClaudeMcpConfig describes the bridge as the only HTTP server, or no server at all", () => {
+  assert.deepEqual(buildClaudeMcpConfig(), { mcpServers: {} });
+  assert.deepEqual(buildClaudeMcpConfig(bridge), {
+    mcpServers: {
+      babel: {
+        type: "http",
+        url: "http://127.0.0.1:8123/mcp",
+        headers: { Authorization: "Bearer bridge-token-0123456789" }
+      }
+    }
+  });
+  assert.deepEqual(Object.keys(buildClaudeMcpConfig({ ...bridge, serverName: "babel_dev-2" }).mcpServers), ["babel_dev-2"]);
+  assert.equal(mcpToolName("babel_dev-2", "babel_research"), "mcp__babel_dev-2__babel_research");
+
+  assert.throws(() => buildClaudeMcpConfig({ ...bridge, serverName: "babel dev" }), /Invalid MCP bridge server name "babel dev"/);
+  assert.throws(() => buildClaudeMcpConfig({ ...bridge, serverName: "babel;rm" }), /Invalid MCP bridge server name/);
+  assert.throws(() => buildClaudeMcpConfig({ ...bridge, token: "  " }), /needs both an endpoint URL and a token/);
+  assert.throws(() => buildClaudeMcpConfig({ ...bridge, url: "" }), /needs both an endpoint URL and a token/);
+});
+
+test("prepareClaudeLaunchFiles writes the prompt and the MCP configuration into a private directory", () => {
+  const launch = prepareClaudeLaunchFiles({ systemContext: "  Follow the playbooks.\nLine two.  ", bridge });
+  try {
+    assert.equal(path.dirname(launch.dir), path.resolve(os.tmpdir()));
+    assert.match(path.basename(launch.dir), /^babel-claude-/);
+
+    const promptPath = flagValue(launch.args, "--append-system-prompt-file");
+    const configPath = flagValue(launch.args, "--mcp-config");
+    assert.ok(promptPath && configPath);
+    assert.equal(path.dirname(promptPath), launch.dir);
+    assert.equal(path.dirname(configPath), launch.dir);
+    assert.equal(launch.args.includes("--strict-mcp-config"), true);
+    assert.equal(fs.readFileSync(promptPath, "utf8"), "Follow the playbooks.\nLine two.");
+    assert.deepEqual(JSON.parse(fs.readFileSync(configPath, "utf8")), buildClaudeMcpConfig(bridge));
+    assert.equal(
+      launch.args.some((arg) => arg.includes(bridge.token)),
+      false,
+      "the token is handed over in a file, never as an argument"
+    );
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(launch.dir).mode & 0o077, 0, "the directory is closed to other users");
+      assert.equal(fs.statSync(configPath).mode & 0o077, 0, "the file that holds the token is closed to other users");
+    }
+  } finally {
+    launch.dispose();
+  }
+  assert.equal(fs.existsSync(launch.dir), false);
+  launch.dispose();
+
+  const bare = prepareClaudeLaunchFiles({ systemContext: "   " });
+  try {
+    assert.equal(bare.args.includes("--append-system-prompt-file"), false, "an empty prompt is not passed at all");
+    assert.deepEqual(bare.args.slice(0, 1), ["--mcp-config"]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(bare.args[1], "utf8")), { mcpServers: {} });
+    assert.deepEqual(bare.args.slice(2), ["--strict-mcp-config"]);
+  } finally {
+    bare.dispose();
+  }
+  assert.equal(fs.existsSync(bare.dir), false);
+
+  assert.throws(() => prepareClaudeLaunchFiles({ bridge: { ...bridge, serverName: "no spaces" } }), /Invalid MCP bridge server name/);
+});
+
+test(
+  "runClaudeCliTurn hands the system prompt and the bridge over as files and removes them after the turn",
+  { skip: shimUnsupported },
+  async () => {
+    const dir = createTempDir();
+    try {
+      const cli = createStandInCli(dir, "current");
+      // Longer than a command line may be, with characters a shell would interpret.
+      const systemContext = [
+        "[Babel Learned Playbooks]",
+        '- (global) Quoting: keep "double" and \'single\' quotes, %PATH%, ^carets, a|pipe, <tags> & ampersands.',
+        ...Array.from({ length: 400 }, (_, index) => `- (global) Rule ${index}: ${"x".repeat(40)}`),
+        "[End of context]"
+      ].join("\n");
+      assert.ok(systemContext.length > 16_000);
+
+      const events: Array<Record<string, unknown>> = [];
+      const result = await runClaudeCliTurn({
+        ...turnInput(dir, cli.binaryPath, events),
+        systemContext,
+        permissionMode: "auto",
+        mcpBridge: bridge
+      });
+      assert.equal(result.text, "echo:hello");
+
+      const [run, ...rest] = cli.invocations();
+      assert.deepEqual(rest, []);
+      assert.equal(run.includes("--append-system-prompt"), false, "the prompt is no longer an inline argument");
+      assert.equal(run.includes("--strict-mcp-config"), true);
+      assert.equal(flagValue(run, "--allowedTools"), "mcp__babel");
+      assert.equal(flagValue(run, "--permission-mode"), "acceptEdits");
+      assert.equal(run.some((arg) => arg.includes(bridge.token)), false, "the bridge token never reaches the command line");
+
+      const promptPath = flagValue(run, "--append-system-prompt-file");
+      const configPath = flagValue(run, "--mcp-config");
+      assert.ok(promptPath && configPath);
+      assert.equal(path.dirname(promptPath), path.dirname(configPath));
+      assert.match(path.basename(path.dirname(configPath)), /^babel-claude-/);
+
+      const [launch] = cli.launches();
+      assert.equal(launch.systemPrompt, systemContext, "the whole prompt arrives, unshortened and unaltered");
+      assert.deepEqual(JSON.parse(launch.mcpConfig ?? "null"), buildClaudeMcpConfig(bridge));
+      assert.equal(launch.mcpToolIdleTimeout, "0");
+
+      assert.equal(fs.existsSync(path.dirname(configPath)), false, "the launch files are gone once the turn has ended");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }
+);
+
+test(
+  "runClaudeCliTurn starts every turn on a strict MCP configuration, which is empty without a bridge",
+  { skip: shimUnsupported },
+  async () => {
+    const dir = createTempDir();
+    try {
+      const cli = createStandInCli(dir, "current");
+      await withoutInheritedIdleTimeout(async () => {
+        await runClaudeCliTurn(turnInput(dir, cli.binaryPath, []));
+        // A turn without tools gets no bridge, even when one is attached.
+        await runClaudeCliTurn({ ...turnInput(dir, cli.binaryPath, []), enableTools: false, mcpBridge: bridge });
+        await runClaudeCliTurn({
+          ...turnInput(dir, cli.binaryPath, []),
+          permissionMode: "review",
+          mcpBridge: { ...bridge, serverName: "babel_dev" }
+        });
+      });
+
+      const [plain, withoutTools, review] = cli.invocations();
+      const [plainLaunch, withoutToolsLaunch, reviewLaunch] = cli.launches();
+
+      for (const [run, launch] of [
+        [plain, plainLaunch],
+        [withoutTools, withoutToolsLaunch]
+      ] as const) {
+        assert.equal(run.includes("--strict-mcp-config"), true);
+        assert.equal(run.includes("--allowedTools"), false);
+        assert.equal(run.includes("--append-system-prompt-file"), false);
+        assert.deepEqual(JSON.parse(launch.mcpConfig ?? "null"), { mcpServers: {} });
+        assert.equal(launch.systemPrompt, null);
+        assert.equal(launch.mcpToolIdleTimeout, null, "the idle limit is only lifted for a turn that has a bridge");
+      }
+      assert.equal(flagValue(withoutTools, "--permission-mode"), "dontAsk");
+
+      assert.equal(flagValue(review, "--permission-mode"), "dontAsk");
+      assert.equal(flagValue(review, "--disallowedTools"), "Edit,Write,NotebookEdit,Bash,PowerShell");
+      assert.equal(flagValue(review, "--allowedTools"), "mcp__babel_dev", "a read-only turn still reaches the bridge");
+      assert.deepEqual(Object.keys((JSON.parse(reviewLaunch.mcpConfig ?? "{}") as { mcpServers: object }).mcpServers), ["babel_dev"]);
+      assert.equal(reviewLaunch.mcpToolIdleTimeout, "0");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }
+);
+
+test(
+  "runClaudeCliTurn removes the launch files when the CLI fails and when the turn is aborted",
+  { skip: shimUnsupported },
+  async () => {
+    const dir = createTempDir();
+    try {
+      const cli = createStandInCli(dir, "current");
+      const launchDirOf = (run: string[]): string => path.dirname(flagValue(run, "--mcp-config") ?? "");
+
+      await assert.rejects(
+        () =>
+          runClaudeCliTurn({
+            ...turnInput(dir, cli.binaryPath, []),
+            prompt: "scenario:crash",
+            systemContext: "context",
+            mcpBridge: bridge
+          }),
+        /stand-in crash/
+      );
+      const crashed = cli.invocations()[0];
+      assert.match(path.basename(launchDirOf(crashed)), /^babel-claude-/);
+      assert.equal(fs.existsSync(launchDirOf(crashed)), false, "a failed turn leaves no token behind");
+
+      const controller = new AbortController();
+      const hanging = runClaudeCliTurn({
+        ...turnInput(dir, cli.binaryPath, []),
+        prompt: "scenario:hang",
+        systemContext: "context",
+        mcpBridge: bridge,
+        signal: controller.signal,
+        onEvent(ev: unknown) {
+          if ((ev as { type?: string }).type === "session.init") controller.abort();
+        }
+      });
+      await assert.rejects(() => hanging, /Execution aborted by user\./);
+      const aborted = cli.invocations()[1];
+      assert.notEqual(launchDirOf(aborted), launchDirOf(crashed), "every turn gets a directory of its own");
+      assert.equal(fs.existsSync(launchDirOf(aborted)), false, "an aborted turn leaves no token behind");
+
+      await assert.rejects(
+        () => runClaudeCliTurn({ ...turnInput(dir, cli.binaryPath, []), mcpBridge: { ...bridge, serverName: "bad name" } }),
+        /Invalid MCP bridge server name "bad name"/
+      );
+      assert.equal(cli.invocations().length, 2, "the CLI is not started with an unusable bridge");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }
+);
+
+test(
+  "runClaudeCliTurn never reports a time to first token beyond the duration of the turn",
+  { skip: shimUnsupported },
+  async () => {
+    const dir = createTempDir();
+    try {
+      const cli = createStandInCli(dir, "current");
+
+      // The CLI reports a duration shorter than the time the adapter waited for the first token.
+      const slowEvents: Array<Record<string, unknown>> = [];
+      const slow = await runClaudeCliTurn({ ...turnInput(dir, cli.binaryPath, slowEvents), prompt: "scenario:slow-first-token" });
+      assert.equal(slow.durationMs, 20);
+      assert.equal(slow.ttftMs, 20, "the locally measured value is bounded by the reported duration");
+      const slowUsage = slowEvents.find((ev) => ev.type === "usage.update");
+      assert.equal(slowUsage?.ttftMs, 20);
+      assert.equal(slowUsage?.durationMs, 20);
+
+      // The CLI itself reports a time to first token beyond its duration.
+      const lateEvents: Array<Record<string, unknown>> = [];
+      const late = await runClaudeCliTurn({ ...turnInput(dir, cli.binaryPath, lateEvents), prompt: "scenario:late-ttft" });
+      assert.equal(late.durationMs, 400);
+      assert.equal(late.ttftMs, 400);
+      assert.equal(lateEvents.find((ev) => ev.type === "usage.update")?.ttftMs, 400);
+
+      // Without a reported duration both figures come from the adapter's clock and stay ordered.
+      const plain = await runClaudeCliTurn(turnInput(dir, cli.binaryPath, []));
+      assert.ok(typeof plain.ttftMs === "number" && plain.ttftMs <= plain.durationMs);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }
+);
+
+test("runClaudeCliTurn summarizes the text blocks of an MCP tool result", { skip: shimUnsupported }, async () => {
+  const dir = createTempDir();
+  try {
+    const cli = createStandInCli(dir, "current");
+    const events: Array<Record<string, unknown>> = [];
+    await runClaudeCliTurn({ ...turnInput(dir, cli.binaryPath, events), prompt: "scenario:mcp-tool", mcpBridge: bridge });
+
+    const started = events.find((ev) => ev.type === "tool.start");
+    assert.equal(started?.name, "mcp__babel__babel_library_search");
+    assert.equal(started?.callId, "toolu_stand_in");
+    const ended = events.find((ev) => ev.type === "tool.end");
+    assert.equal(ended?.callId, "toolu_stand_in");
+    assert.equal(ended?.ok, true);
+    assert.equal(ended?.outputSummary, "- [card-1] Spotlight card\n- [card-2] Pricing card");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

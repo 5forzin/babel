@@ -45,6 +45,12 @@ export interface ToolCallRequest {
   args: Record<string, unknown>;
   /** Set when the provider sent arguments that were not a JSON object; `args` then holds `{ raw }`. */
   argsParseError?: string;
+  /**
+   * Cancels this call alone. When set, hooks and the tool receive it in place of the signal of the
+   * execution context, so it must also fire when the turn itself is aborted. Used by callers that
+   * take calls one at a time from a remote client, such as the MCP endpoint.
+   */
+  signal?: AbortSignal;
 }
 
 export interface ToolHookInfo {
@@ -56,8 +62,9 @@ export interface ToolHookInfo {
 export type ToolGateDecision = { allow: true } | { allow: false; reason: string };
 
 /**
- * Extension points of the shared tool execution seam. They apply to every runtime whose tools are
- * executed by Babel (the HTTP adapters); the Claude CLI runtime executes its own tools.
+ * Extension points of the shared tool execution seam. They apply wherever Babel executes a tool:
+ * every tool of the HTTP runtimes, and the Babel tools a Claude CLI turn calls over its MCP
+ * bridge. The built-in tools of the Claude CLI are executed by the CLI and never reach the seam.
  */
 export interface ToolExecutionHooks {
   /**
@@ -72,6 +79,29 @@ export interface ToolExecutionHooks {
    * again before the next mutating call.
    */
   onBeforeFirstMutation?: (info: ToolHookInfo) => void | Promise<void>;
+}
+
+/** Default name under which the Claude CLI registers Babel's MCP endpoint. */
+export const DEFAULT_MCP_BRIDGE_SERVER_NAME = "babel";
+
+/**
+ * Babel's MCP endpoint as offered to one Claude CLI turn. The token is valid for that turn only.
+ */
+export interface McpBridgeConfig {
+  /** Streamable HTTP endpoint on the loopback interface, for example `http://127.0.0.1:8780/mcp`. */
+  url: string;
+  /** Bearer token the endpoint accepts until the turn ends. */
+  token: string;
+  /**
+   * Name the CLI registers the server under; its tools are then called `mcp__<serverName>__<tool>`.
+   * Letters, digits, `_` and `-` only. Defaults to `DEFAULT_MCP_BRIDGE_SERVER_NAME`.
+   */
+  serverName?: string;
+}
+
+/** Name under which the Claude CLI exposes the tool `toolName` of the MCP server `serverName`. */
+export function mcpToolName(serverName: string, toolName: string): string {
+  return `mcp__${serverName}__${toolName}`;
 }
 
 export interface AdapterRunInput {
@@ -110,8 +140,18 @@ export interface AdapterRunInput {
    * HTTP adapters between model requests.
    */
   maxBudgetTokens?: number;
-  /** Extension points of the shared tool execution seam; unused by the Claude CLI runtime. */
+  /**
+   * Extension points of the shared tool execution seam, read by the HTTP adapters. The Claude CLI
+   * adapter does not read them: the Babel tools of a CLI turn are executed by the daemon's MCP
+   * bridge, which carries its own hooks.
+   */
   toolHooks?: ToolExecutionHooks;
+  /**
+   * Babel's MCP endpoint for this turn. The Claude CLI runtime connects to it as its only MCP
+   * server and reaches Babel's own tools through it. HTTP runtimes ignore it: Babel executes their
+   * tools itself.
+   */
+  mcpBridge?: McpBridgeConfig;
   signal?: AbortSignal;
   onEvent: (event: NormalizedAgentEvent) => void;
 }

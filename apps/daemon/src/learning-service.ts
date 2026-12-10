@@ -210,8 +210,14 @@ export class LearningService {
    * tool runs are never included, because they hold raw arguments from unrelated projects. The
    * output depends on rule content and creation order alone (not on usage counters or update
    * times), so an unchanged rule set always renders byte-identical text for provider prompt caches.
+   * `activeToolNames` are Babel's own tool names; `formatToolName` renders the name under which the
+   * model reaches a tool, for a runtime that calls Babel's tools under other names.
    */
-  buildPromptContext(workspaceDir: string, activeToolNames: string[]): string {
+  buildPromptContext(
+    workspaceDir: string,
+    activeToolNames: string[],
+    formatToolName: (name: string) => string = (name) => name
+  ): string {
     const sections: string[] = [];
     const playbooks = this.listPlaybooks()
       .filter((p) => {
@@ -240,7 +246,7 @@ export class LearningService {
       if (notes.length > 0) {
         const lines = notes
           .slice(0, PROMPT_TOOL_NOTE_LIMIT)
-          .map((n) => `- ${n.tool_name}: ${n.note}${n.example_input ? ` (example: ${n.example_input})` : ""}`);
+          .map((n) => `- ${formatToolName(n.tool_name)}: ${n.note}${n.example_input ? ` (example: ${n.example_input})` : ""}`);
         if (notes.length > PROMPT_TOOL_NOTE_LIMIT) {
           lines.push(`- (${notes.length - PROMPT_TOOL_NOTE_LIMIT} more tool notes omitted: only the first ${PROMPT_TOOL_NOTE_LIMIT} are included)`);
         }

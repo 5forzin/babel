@@ -2,6 +2,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { PermissionMode } from "@babel-harness/contracts";
+
+const PERMISSION_MODES: readonly PermissionMode[] = ["review", "ask", "auto", "full"];
+
+/** Environment variable that sets `DaemonConfig.mcpMaxPermissionMode`. */
+export const MCP_MAX_PERMISSION_MODE_ENV = "BABEL_MCP_MAX_PERMISSION_MODE";
 
 export interface DaemonConfig {
   port: number;
@@ -16,6 +22,28 @@ export interface DaemonConfig {
   appVersion: string;
   embedded?: boolean;
   trustWorkspaceModules?: boolean;
+  /**
+   * Highest permission mode with which a client of the MCP endpoint can run a session or a swarm.
+   * A request for a higher mode is lowered to it. Defaults to "auto".
+   */
+  mcpMaxPermissionMode: PermissionMode;
+}
+
+/**
+ * Reads the permission ceiling of the MCP endpoint from the environment. A value that is not a
+ * permission mode is an error rather than a fallback to the default: a misspelled restriction must
+ * not leave the endpoint more permissive than the operator intended.
+ */
+function readMcpMaxPermissionMode(): PermissionMode {
+  const raw = process.env[MCP_MAX_PERMISSION_MODE_ENV]?.trim().toLowerCase();
+  if (!raw) return "auto";
+  const mode = PERMISSION_MODES.find((candidate) => candidate === raw);
+  if (!mode) {
+    throw new Error(
+      `Invalid ${MCP_MAX_PERMISSION_MODE_ENV} "${raw}": expected one of ${PERMISSION_MODES.join(", ")}.`
+    );
+  }
+  return mode;
 }
 
 export const DAEMON_TOKEN_FILE = "daemon.token";
@@ -73,6 +101,7 @@ export function loadDaemonConfig(overrides?: Partial<DaemonConfig>): DaemonConfi
     authToken,
     appVersion: overrides?.appVersion ?? "0.1.0",
     embedded: overrides?.embedded ?? false,
-    trustWorkspaceModules: overrides?.trustWorkspaceModules ?? process.env.BABEL_TRUST_WORKSPACE === "1"
+    trustWorkspaceModules: overrides?.trustWorkspaceModules ?? process.env.BABEL_TRUST_WORKSPACE === "1",
+    mcpMaxPermissionMode: overrides?.mcpMaxPermissionMode ?? readMcpMaxPermissionMode()
   };
 }

@@ -25,6 +25,8 @@ import { openBabelDatabase } from "./db.js";
 import { getWorkspaceDiff, inspectWorkspaceGit } from "./git-service.js";
 import { LearningService } from "./learning-service.js";
 import { LibraryService } from "./library-service.js";
+import { McpServer, TurnBridgeRegistry, resolveLoopbackMcpUrl } from "./mcp-server.js";
+import { createExternalMcpTools } from "./mcp-tools.js";
 import { NodeHubService } from "./node-hub.js";
 import { ProjectService } from "./project-service.js";
 import { ProviderRegistry } from "./provider-registry.js";
@@ -156,6 +158,12 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
     }
   };
 
+  // A Claude CLI turn reaches Babel's tools through the daemon's own MCP endpoint, so a turn gets a
+  // bridge only while the HTTP server listens on an address the local CLI can connect to.
+  const turnBridges = new TurnBridgeRegistry({
+    resolveEndpointUrl: () => resolveLoopbackMcpUrl(server.address())
+  });
+
   const sessions = new SessionService(
     db,
     providers,
@@ -166,7 +174,8 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
     terminalService,
     nodeHub,
     projects,
-    broadcastSyncEvent
+    broadcastSyncEvent,
+    turnBridges
   );
 
   const automations = new AutomationService(db, moduleHost, (spec) =>
@@ -259,6 +268,28 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
   const requiresAuth = (pathname: string): boolean =>
     pathname.startsWith("/api/") || pathname === "/mcp" || pathname.startsWith("/mcp/");
 
+  const mcpServer = new McpServer({
+    serverInfo: { name: "babel", title: "Babel", version: config.appVersion },
+    daemonToken: config.authToken,
+    daemonTools: createExternalMcpTools({
+      sessions,
+      providers,
+      nodeHub,
+      maxPermissionMode: config.mcpMaxPermissionMode,
+      getDefaults: (workspaceDir) => {
+        const profile = getProfile();
+        const dir = workspaceDir ?? profile.defaultWorkspaceDir;
+        return {
+          workspaceDir: profile.defaultWorkspaceDir,
+          // A project's own default model wins over the profile's for work inside that project.
+          modelId: projects.findByDir(dir)?.defaultModelId || profile.defaultModelId
+        };
+      }
+    }),
+    bridges: turnBridges,
+    isAllowedOrigin
+  });
+
   const attachSse = (res: ServerResponse) => {
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
@@ -292,7 +323,8 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
     if (origin !== undefined) {
       res.setHeader("access-control-allow-origin", origin);
       res.setHeader("access-control-allow-methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS");
-      res.setHeader("access-control-allow-headers", "content-type, authorization");
+      res.setHeader("access-control-allow-headers", "content-type, authorization, mcp-protocol-version, mcp-session-id");
+      res.setHeader("access-control-expose-headers", "mcp-session-id");
     }
     if (req.method === "OPTIONS") {
       res.writeHead(204);
@@ -306,6 +338,12 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
     try {
       if (pathname === "/health" && req.method === "GET") {
         return sendJson(res, 200, { ok: true, app: "babel-daemon", version: config.appVersion, pid: process.pid });
+      }
+
+      // The MCP endpoint authenticates its own requests: besides the daemon token it accepts the
+      // token of a running Claude CLI turn, which opens nothing else on this server.
+      if (pathname === "/mcp") {
+        return await mcpServer.handle(req, res);
       }
 
       if (requiresAuth(pathname) && !isAuthorized(req, url, false)) {
@@ -1144,6 +1182,7 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
     sessions,
     terminalService,
     browserBridge,
+    turnBridges,
     async listen(): Promise<number> {
       return new Promise<number>((resolve) => {
         server.listen(config.port, config.bindHost, () => {
@@ -1179,6 +1218,7 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         }
       }
       sessions.abortAll();
+      mcpServer.close();
       automations.stop();
       terminalService.closeAll();
       nodeHub.closeAll();

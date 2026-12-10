@@ -165,7 +165,8 @@ async function resolveBlockReason(
   state: TurnState
 ): Promise<string | null> {
   const hooks = context.hooks;
-  const info: ToolHookInfo = { call, tool, signal: context.signal };
+  const signal = call.signal ?? context.signal;
+  const info: ToolHookInfo = { call, tool, signal };
 
   if (hooks?.beforeToolExecute) {
     try {
@@ -189,7 +190,7 @@ async function resolveBlockReason(
     }
   }
 
-  return context.signal?.aborted ? ABORT_MESSAGE : null;
+  return signal?.aborted ? ABORT_MESSAGE : null;
 }
 
 async function runToolCall(
@@ -211,7 +212,7 @@ async function runToolCall(
       output = blockReason;
     } else {
       try {
-        const result = await tool.execute(call.args, { signal: context.signal });
+        const result = await tool.execute(call.args, { signal: call.signal ?? context.signal });
         ok = result.ok;
         output = result.output;
         diff = result.diff;

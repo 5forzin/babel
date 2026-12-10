@@ -6,6 +6,7 @@ import type {
   KnowledgeSearchResult,
   NormalizedAgentEvent,
   PermissionMode,
+  ProviderProtocol,
   RuntimeId
 } from "@babel-harness/contracts";
 import {
@@ -13,6 +14,7 @@ import {
   SUBMIT_RESULT_TOOL_NAME,
   assertTurnGuardrails,
   createWorkspaceTools,
+  mcpToolName,
   resolveGuardrailRuntimeKind,
   runAgentTurn,
   type AgentToolSpec
@@ -24,6 +26,7 @@ import { runWithConcurrency } from "./concurrency.js";
 import { getWorkspaceDiff, inspectWorkspaceGit } from "./git-service.js";
 import type { LearningService } from "./learning-service.js";
 import type { LibraryService } from "./library-service.js";
+import type { TurnBridgeHandle, TurnBridgeProvider } from "./mcp-server.js";
 import type { NodeHubService } from "./node-hub.js";
 import type { ProjectService } from "./project-service.js";
 import type { ProviderRegistry } from "./provider-registry.js";
@@ -166,6 +169,48 @@ export interface MessageRecord {
 /** Tools whose arguments are a turn's structured result rather than a reusable call pattern. */
 const RESULT_SUBMISSION_TOOLS: ReadonlySet<string> = new Set([SUBMIT_RESULT_TOOL_NAME, CLAUDE_CLI_STRUCTURED_OUTPUT_TOOL]);
 
+/**
+ * How a turn reaches Babel's tools: Babel executes them itself for the model ("native"), the model
+ * calls them over the MCP bridge of its turn ("mcp"), or it cannot reach them at all ("none").
+ */
+export type ToolSurface = { kind: "native" } | { kind: "mcp"; serverName: string } | { kind: "none" };
+
+/** The tools of one turn, as decided by the runtime the turn runs on. */
+interface TurnToolSetup {
+  /** Tools handed to the adapter, which executes them. Empty for the Claude CLI. */
+  adapterTools: AgentToolSpec[];
+  /** Names of the Babel tools the model can call, as Babel knows them. */
+  activeToolNames: string[];
+  surface: ToolSurface;
+  /** The bridge opened for the turn. Whoever receives it closes it when the turn ends. */
+  bridge: TurnBridgeHandle | null;
+}
+
+/** True for a model whose turns `runAgentTurn` hands to the Claude CLI. */
+function isClaudeCliRuntime(resolved: { runtime: RuntimeId; protocol: ProviderProtocol }): boolean {
+  // The other CLI runtimes are not run at all yet; their turns fail in the adapter with that reason.
+  if (resolved.runtime === "codex" || resolved.runtime === "opencode") return false;
+  return resolveGuardrailRuntimeKind(resolved.runtime, resolved.protocol) === "cli";
+}
+
+/** The setup of a turn on an HTTP runtime: Babel executes every tool for the model. */
+function nativeToolSetup(tools: AgentToolSpec[]): TurnToolSetup {
+  return {
+    adapterTools: tools,
+    activeToolNames: tools.map((tool) => tool.name),
+    surface: { kind: "native" },
+    bridge: null
+  };
+}
+
+function describeRemoteNodeOnCliError(nodeId: string): string {
+  return (
+    `Claude CLI models run on this machine and cannot work on the remote Babel Node "${nodeId}". ` +
+    "To work on that node directly, select a model served over an HTTP API. " +
+    "To keep a Claude CLI model, run the session on the local node and delegate commands to the remote node with the babel_remote_spawn tool."
+  );
+}
+
 function readStoredStructuredOutput(raw: unknown): { structuredOutput?: unknown } {
   if (typeof raw !== "string" || !raw) return {};
   try {
@@ -188,7 +233,9 @@ export class SessionService {
     private readonly terminalService: TerminalService,
     private readonly nodeHub: NodeHubService,
     private readonly projects?: ProjectService,
-    private readonly onSyncEvent?: (ev: SessionSyncEvent) => void
+    private readonly onSyncEvent?: (ev: SessionSyncEvent) => void,
+    /** Opens the MCP bridge of a Claude CLI turn. Without it such a turn has no Babel tools. */
+    private readonly turnBridges?: TurnBridgeProvider
   ) {}
 
   getActiveSessionIds(): string[] {
@@ -494,88 +541,12 @@ export class SessionService {
     return results.slice(0, limit * 3);
   }
 
-  buildAgentTools(options: {
-    workspaceDir: string;
-    nodeId?: string;
-    sessionId?: string;
-    modelId?: string;
-    effort?: EffortLevel;
-    permissionMode: PermissionMode;
-    subagentDepth?: number;
-    signal?: AbortSignal;
-    onEvent?: (ev: NormalizedAgentEvent) => void;
-    knowledgeSourceIds?: string[];
-  }): AgentToolSpec[] {
-    const allowWrite = options.permissionMode === "auto" || options.permissionMode === "full";
-    const allowExec = options.permissionMode === "auto" || options.permissionMode === "full";
-    const targetNodeId = options.nodeId && options.nodeId !== "local" ? options.nodeId : null;
-    const baseWorkspaceTools = createWorkspaceTools(options.workspaceDir, { allowWrite, allowExec });
-
-    // When targeting a remote Babel Node, transparently proxy all workspace file & shell tools
-    // directly to the remote Linux/Windows machine over its WebSocket/Relay link!
-    const workspaceTools: AgentToolSpec[] = targetNodeId
-      ? baseWorkspaceTools.map((spec) => ({
-          name: spec.name,
-          description: `${spec.description} (Executes remotely on Babel Node "${targetNodeId}")`,
-          inputSchema: spec.inputSchema,
-          readOnly: spec.readOnly,
-          execute: async (args) => {
-            const node = this.nodeHub.getNode(targetNodeId);
-            const taskId = `rt_${crypto.randomBytes(4).toString("hex")}`;
-            options.onEvent?.({
-              type: "subagent.progress",
-              taskId,
-              nodeId: targetNodeId,
-              nodeName: node?.name ?? targetNodeId,
-              status: "running",
-              detail: `${spec.name}`
-            });
-            try {
-              const res = await this.nodeHub.executeRemoteTool({
-                nodeId: targetNodeId,
-                toolName: spec.name,
-                args,
-                workspaceDir: node?.defaultWorkspace ?? options.workspaceDir,
-                allowWrite,
-                allowExec,
-                onProgress: (detail) => {
-                  options.onEvent?.({
-                    type: "subagent.progress",
-                    taskId,
-                    nodeId: targetNodeId,
-                    nodeName: node?.name ?? targetNodeId,
-                    status: "running",
-                    detail
-                  });
-                }
-              });
-              options.onEvent?.({
-                type: "subagent.progress",
-                taskId,
-                nodeId: targetNodeId,
-                nodeName: node?.name ?? targetNodeId,
-                status: res.ok ? "done" : "error",
-                detail: res.output.slice(0, 140)
-              });
-              return res;
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              options.onEvent?.({
-                type: "subagent.progress",
-                taskId,
-                nodeId: targetNodeId,
-                nodeName: node?.name ?? targetNodeId,
-                status: "error",
-                detail: msg
-              });
-              return { ok: false, output: msg };
-            }
-          }
-        }))
-      : baseWorkspaceTools;
-
-    const tools: AgentToolSpec[] = [
-      ...workspaceTools,
+  /**
+   * Tools that read what Babel knows and depend on no session: the Living Library and the enabled
+   * knowledge sources. `knowledgeSourceIds` narrows a research call that names no sources itself.
+   */
+  buildKnowledgeTools(options?: { knowledgeSourceIds?: string[] }): AgentToolSpec[] {
+    return [
       {
         name: "babel_library_search",
         description: "Search the user's Living Component & Pattern Library via SQLite FTS5.",
@@ -643,7 +614,7 @@ export class SessionService {
           const q = typeof args.query === "string" ? args.query : "";
           const srcFilter = Array.isArray(args.sources)
             ? args.sources.filter((x): x is string => typeof x === "string")
-            : options.knowledgeSourceIds;
+            : options?.knowledgeSourceIds;
           const hits = await this.researchAcrossSources(q, srcFilter, typeof args.limit === "number" ? args.limit : 6);
           if (hits.length === 0) return { ok: true, output: "No results found across enabled knowledge sources." };
           return {
@@ -653,7 +624,101 @@ export class SessionService {
               .join("\n\n")
           };
         }
-      },
+      }
+    ];
+  }
+
+  buildAgentTools(options: {
+    workspaceDir: string;
+    nodeId?: string;
+    sessionId?: string;
+    modelId?: string;
+    effort?: EffortLevel;
+    permissionMode: PermissionMode;
+    subagentDepth?: number;
+    signal?: AbortSignal;
+    onEvent?: (ev: NormalizedAgentEvent) => void;
+    knowledgeSourceIds?: string[];
+    /**
+     * Set to false for a runtime that works on the workspace with tools of its own (the Claude
+     * CLI): the file and shell tools are then left out and only Babel's other tools are returned.
+     */
+    includeWorkspaceTools?: boolean;
+  }): AgentToolSpec[] {
+    const allowWrite = options.permissionMode === "auto" || options.permissionMode === "full";
+    const allowExec = options.permissionMode === "auto" || options.permissionMode === "full";
+    const targetNodeId = options.nodeId && options.nodeId !== "local" ? options.nodeId : null;
+    const baseWorkspaceTools =
+      options.includeWorkspaceTools === false
+        ? []
+        : createWorkspaceTools(options.workspaceDir, { allowWrite, allowExec });
+
+    // When targeting a remote Babel Node, transparently proxy all workspace file & shell tools
+    // directly to the remote Linux/Windows machine over its WebSocket/Relay link!
+    const workspaceTools: AgentToolSpec[] = targetNodeId
+      ? baseWorkspaceTools.map((spec) => ({
+          name: spec.name,
+          description: `${spec.description} (Executes remotely on Babel Node "${targetNodeId}")`,
+          inputSchema: spec.inputSchema,
+          readOnly: spec.readOnly,
+          execute: async (args) => {
+            const node = this.nodeHub.getNode(targetNodeId);
+            const taskId = `rt_${crypto.randomBytes(4).toString("hex")}`;
+            options.onEvent?.({
+              type: "subagent.progress",
+              taskId,
+              nodeId: targetNodeId,
+              nodeName: node?.name ?? targetNodeId,
+              status: "running",
+              detail: `${spec.name}`
+            });
+            try {
+              const res = await this.nodeHub.executeRemoteTool({
+                nodeId: targetNodeId,
+                toolName: spec.name,
+                args,
+                workspaceDir: node?.defaultWorkspace ?? options.workspaceDir,
+                allowWrite,
+                allowExec,
+                onProgress: (detail) => {
+                  options.onEvent?.({
+                    type: "subagent.progress",
+                    taskId,
+                    nodeId: targetNodeId,
+                    nodeName: node?.name ?? targetNodeId,
+                    status: "running",
+                    detail
+                  });
+                }
+              });
+              options.onEvent?.({
+                type: "subagent.progress",
+                taskId,
+                nodeId: targetNodeId,
+                nodeName: node?.name ?? targetNodeId,
+                status: res.ok ? "done" : "error",
+                detail: res.output.slice(0, 140)
+              });
+              return res;
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              options.onEvent?.({
+                type: "subagent.progress",
+                taskId,
+                nodeId: targetNodeId,
+                nodeName: node?.name ?? targetNodeId,
+                status: "error",
+                detail: msg
+              });
+              return { ok: false, output: msg };
+            }
+          }
+        }))
+      : baseWorkspaceTools;
+
+    const tools: AgentToolSpec[] = [
+      ...workspaceTools,
+      ...this.buildKnowledgeTools({ knowledgeSourceIds: options.knowledgeSourceIds }),
       {
         name: "babel_browser_navigate",
         description: "Navigate Babel's built-in Embedded Browser pane to a URL (e.g. http://127.0.0.1:5173 or docs page).",
@@ -821,7 +886,7 @@ export class SessionService {
             },
             required: ["role", "prompt"]
           },
-          execute: async (args) => {
+          execute: async (args, ctx) => {
             const res = await this.spawnSubagent({
               parentSessionId: options.sessionId,
               role: String(args.role ?? "Specialist"),
@@ -837,7 +902,8 @@ export class SessionService {
               nodeId: typeof args.nodeId === "string" ? args.nodeId : options.nodeId ?? "local",
               worktree: args.worktree === true,
               depth: depth + 1,
-              signal: options.signal,
+              // The signal of the call also fires when this call alone is cancelled.
+              signal: ctx?.signal ?? options.signal,
               onEvent: options.onEvent
             });
             const meta = [
@@ -881,7 +947,8 @@ export class SessionService {
             },
             required: ["tasks"]
           },
-          execute: async (args) => {
+          execute: async (args, ctx) => {
+            const signal = ctx?.signal ?? options.signal;
             const rawTasks = Array.isArray(args.tasks) ? (args.tasks as Array<Record<string, unknown>>) : [];
             if (rawTasks.length === 0) return { ok: false, output: "No tasks provided to babel_spawn_parallel." };
             if (rawTasks.length > MAX_SUBAGENTS_PER_REQUEST) {
@@ -892,7 +959,7 @@ export class SessionService {
             }
             const settled = await runWithConcurrency(rawTasks, MAX_CONCURRENT_SUBAGENTS, async (t): Promise<SubagentResult> => {
               const role = String(t.role ?? "Worker");
-              if (options.signal?.aborted) {
+              if (signal?.aborted) {
                 return {
                   ok: false,
                   sessionId: "",
@@ -919,7 +986,7 @@ export class SessionService {
                 nodeId: typeof t.nodeId === "string" ? t.nodeId : options.nodeId ?? "local",
                 worktree: t.worktree === true,
                 depth: depth + 1,
-                signal: options.signal,
+                signal,
                 onEvent: options.onEvent
               });
             });
@@ -964,14 +1031,88 @@ export class SessionService {
     return tools;
   }
 
+  /**
+   * Gives a Claude CLI turn its Babel tools. The CLI works on the workspace with its built-in
+   * tools and reaches Babel's other tools over an MCP bridge, which is opened here and has to be
+   * closed by the caller when the turn ends. Without tools, or without an endpoint the CLI could
+   * reach, the turn runs with no Babel tool at all.
+   */
+  private prepareCliTurnTools(options: {
+    enableTools: boolean;
+    /** Identifies the turn to the bridge. */
+    turnSessionId: string;
+    /** Stored session the turn belongs to, when there is one: its subagents become children of it. */
+    sessionId?: string;
+    workspaceDir: string;
+    modelId: string;
+    effort: EffortLevel;
+    permissionMode: PermissionMode;
+    subagentDepth: number;
+    signal: AbortSignal;
+    onEvent: (ev: NormalizedAgentEvent) => void;
+    knowledgeSourceIds?: string[];
+  }): TurnToolSetup {
+    const withoutBabelTools: TurnToolSetup = {
+      adapterTools: [],
+      activeToolNames: [],
+      surface: { kind: "none" },
+      bridge: null
+    };
+    if (!options.enableTools || !this.turnBridges) return withoutBabelTools;
+
+    const bridgeTools = this.buildAgentTools({
+      workspaceDir: options.workspaceDir,
+      nodeId: "local",
+      sessionId: options.sessionId,
+      modelId: options.modelId,
+      effort: options.effort,
+      permissionMode: options.permissionMode,
+      subagentDepth: options.subagentDepth,
+      signal: options.signal,
+      onEvent: options.onEvent,
+      knowledgeSourceIds: options.knowledgeSourceIds,
+      includeWorkspaceTools: false
+    });
+    const bridge = this.turnBridges.open({
+      sessionId: options.turnSessionId,
+      workspaceDir: options.workspaceDir,
+      nodeId: "local",
+      modelId: options.modelId,
+      effort: options.effort,
+      permissionMode: options.permissionMode,
+      subagentDepth: options.subagentDepth,
+      tools: bridgeTools,
+      onEvent: options.onEvent,
+      signal: options.signal
+    });
+    // No endpoint the CLI could reach, for example while the daemon is not listening on loopback.
+    if (!bridge) return withoutBabelTools;
+
+    return {
+      adapterTools: [],
+      activeToolNames: bridgeTools.map((tool) => tool.name),
+      surface: { kind: "mcp", serverName: bridge.serverName },
+      bridge
+    };
+  }
+
   private buildSystemContext(options: {
     workspaceDir: string;
     projectId?: string | null;
     nodeId?: string;
     activeToolNames: string[];
     libraryPackIds?: string[];
-    isCliRuntime?: boolean;
+    /** How the model reaches the tools named in `activeToolNames`. Defaults to "native". */
+    toolSurface?: ToolSurface;
   }): string {
+    const surface: ToolSurface = options.toolSurface ?? { kind: "native" };
+    // A section that points the model at a Babel tool is written only when the model can reach the
+    // tool, and names it the way the model has to call it.
+    const toolsReachable = surface.kind !== "none";
+    const activeToolNames = toolsReachable ? options.activeToolNames : [];
+    const formatToolName = (name: string): string =>
+      surface.kind === "mcp" ? mcpToolName(surface.serverName, name) : name;
+
     const parts: string[] = [
       "You are Babel, a modular, local-first AI agent harness assisting the user directly inside their engineering workspace.",
       "Be direct, accurate, and practical. Prefer reusing the user's curated components and learned rules."
@@ -992,7 +1133,17 @@ export class SessionService {
           ? project.libraryPackIds
           : undefined;
 
-    if (options.nodeId && options.nodeId !== "local" && !options.isCliRuntime) {
+    if (surface.kind === "mcp" && activeToolNames.length > 0) {
+      parts.push(
+        `[Babel Tools]\n` +
+          `Babel's own tools are available to you as MCP tools of the server "${surface.serverName}". Call them by these exact names:\n` +
+          activeToolNames.map((name) => `- ${formatToolName(name)}`).join("\n") +
+          `\nKeep using your built-in tools for the files, searches and commands of the workspace.`
+      );
+    }
+
+    // Only a runtime whose workspace tools Babel executes can be pointed at a remote node.
+    if (surface.kind === "native" && options.nodeId && options.nodeId !== "local") {
       const target = this.nodeHub.getNode(options.nodeId);
       if (target) {
         parts.push(
@@ -1003,8 +1154,7 @@ export class SessionService {
       }
     }
 
-    // Do not advertise HTTP-only Babel tools (babel_library_search, babel_spawn_agent, etc.) to native CLI runtimes
-    if (!options.isCliRuntime) {
+    if (toolsReachable) {
       const nodes = this.nodeHub.listNodes().filter((n) => !n.isLocal);
       if (nodes.length > 0) {
         parts.push(
@@ -1013,18 +1163,20 @@ export class SessionService {
         );
       }
 
-      const libManifest = this.library.buildPromptManifest(effectiveLibraryPacks);
+      const libManifest = this.library.buildPromptManifest(effectiveLibraryPacks, formatToolName);
       if (libManifest) parts.push(libManifest);
+    }
 
-      const learned = this.learning.buildPromptContext(options.workspaceDir, options.activeToolNames);
-      if (learned) parts.push(learned);
+    // Playbooks are rules the user wrote and apply whatever the model can call; tool notes follow
+    // the tools that are reachable.
+    const learned = this.learning.buildPromptContext(options.workspaceDir, activeToolNames, formatToolName);
+    if (learned) parts.push(learned);
 
-      if (options.activeToolNames.includes("babel_spawn_agent")) {
-        parts.push(
-          "[Multi-Agent Delegation]\n" +
-            "You can delegate independent coding, research, or review sub-tasks via `babel_spawn_agent` or `babel_spawn_parallel`, choosing any available model (e.g. 'opus', 'fable', 'sonnet', 'gpt-6.2', 'kimi', 'grok') and optional `worktree: true` for isolated parallel edits."
-        );
-      }
+    if (activeToolNames.includes("babel_spawn_agent")) {
+      parts.push(
+        "[Multi-Agent Delegation]\n" +
+          `You can delegate independent coding, research, or review sub-tasks via \`${formatToolName("babel_spawn_agent")}\` or \`${formatToolName("babel_spawn_parallel")}\`, choosing any available model (e.g. 'opus', 'fable', 'sonnet', 'gpt-6.2', 'kimi', 'grok') and optional \`worktree: true\` for isolated parallel edits.`
+      );
     }
 
     return parts.join("\n\n");
@@ -1062,6 +1214,7 @@ export class SessionService {
     const permissionMode = input.permissionMode || session.permissionMode;
     const nodeId = input.nodeId || session.nodeId || "local";
     const resolved = this.providers.resolveModelSelection(modelId);
+    const isCliRuntime = isClaudeCliRuntime(resolved);
 
     const policy = evaluateSendPolicy(input.prompt, resolved.provider?.trustTier ?? "trusted");
     if (!policy.allowed || (policy.requiresConfirmation && !input.allowWithFindings)) {
@@ -1074,6 +1227,11 @@ export class SessionService {
       maxBudgetUsd: input.maxBudgetUsd,
       maxBudgetTokens: input.maxBudgetTokens
     });
+
+    // The CLI would work on this machine while the session claims to run elsewhere.
+    if (isCliRuntime && nodeId !== "local") {
+      throw new Error(describeRemoteNodeOnCliError(nodeId));
+    }
 
     const history = this.listMessages(session.id)
       .filter((m) => m.role === "user" || m.role === "assistant")
@@ -1112,6 +1270,13 @@ export class SessionService {
     let streamedText = "";
     let streamedThinking = "";
     let turnCompleted = false;
+    let bridge: TurnBridgeHandle | null = null;
+    // The CLI reports a bridge tool under its MCP name; call patterns are learned under the name
+    // Babel knows the tool by, whichever runtime made the call.
+    const learnedToolName = (name: string): string => {
+      const prefix = bridge ? mcpToolName(bridge.serverName, "") : "";
+      return prefix && name.startsWith(prefix) ? name.slice(prefix.length) : name;
+    };
     const wrappedEvent = (ev: NormalizedAgentEvent) => {
       if (ev.type === "text.delta") {
         streamedText += ev.text;
@@ -1127,33 +1292,47 @@ export class SessionService {
           found.outputSummary = ev.outputSummary;
         }
         if (ev.ok && found?.inputSummary && !RESULT_SUBMISSION_TOOLS.has(ev.name)) {
-          this.learning.recordSuccessfulToolExample(ev.name, found.inputSummary);
+          this.learning.recordSuccessfulToolExample(learnedToolName(ev.name), found.inputSummary);
         }
       }
       input.onEvent(ev);
     };
 
     try {
-      const isCliRuntime = resolved.protocol === "cli" || resolved.runtime === "claude-code";
-      const tools = isCliRuntime
-        ? []
-        : this.buildAgentTools({
-            workspaceDir: session.workspaceDir,
-            nodeId,
+      const toolSetup = isCliRuntime
+        ? this.prepareCliTurnTools({
+            enableTools: input.enableTools !== false,
+            turnSessionId: session.id,
             sessionId: session.id,
+            workspaceDir: session.workspaceDir,
             modelId,
             effort,
             permissionMode,
             subagentDepth: input.subagentDepth ?? 0,
             signal: ctrl.signal,
             onEvent: wrappedEvent
-          });
+          })
+        : nativeToolSetup(
+            this.buildAgentTools({
+              workspaceDir: session.workspaceDir,
+              nodeId,
+              sessionId: session.id,
+              modelId,
+              effort,
+              permissionMode,
+              subagentDepth: input.subagentDepth ?? 0,
+              signal: ctrl.signal,
+              onEvent: wrappedEvent
+            })
+          );
+      bridge = toolSetup.bridge;
+      const tools = toolSetup.adapterTools;
       const systemContext = this.buildSystemContext({
         workspaceDir: session.workspaceDir,
         projectId: session.projectId,
         nodeId,
-        activeToolNames: tools.map((t) => t.name),
-        isCliRuntime
+        activeToolNames: toolSetup.activeToolNames,
+        toolSurface: toolSetup.surface
       });
 
       if (!resolved.provider && resolved.protocol !== "cli") {
@@ -1186,6 +1365,7 @@ export class SessionService {
         outputSchema: input.outputSchema,
         maxBudgetUsd: input.maxBudgetUsd,
         maxBudgetTokens: input.maxBudgetTokens,
+        mcpBridge: bridge ? { url: bridge.url, token: bridge.token, serverName: bridge.serverName } : undefined,
         signal: ctrl.signal,
         onEvent: wrappedEvent
       });
@@ -1242,6 +1422,8 @@ export class SessionService {
       }
       throw err;
     } finally {
+      // The bridge token dies with the turn, however the turn ended.
+      bridge?.close();
       if (timeoutHandle) clearTimeout(timeoutHandle);
       if (input.signal) input.signal.removeEventListener("abort", onExternalAbort);
       // abortSession() frees the slot immediately, so a newer turn may already own it: release the
@@ -1836,42 +2018,73 @@ export class SessionService {
       };
     }
 
-    const tools = this.buildAgentTools({
-      workspaceDir: input.workspaceDir || process.cwd(),
-      nodeId: input.nodeId,
-      permissionMode: input.permissionMode,
-      knowledgeSourceIds: input.knowledgeSourceIds
-    });
-    const systemContext = this.buildSystemContext({
-      workspaceDir: input.workspaceDir || process.cwd(),
-      nodeId: input.nodeId,
-      activeToolNames: tools.map((t) => t.name),
-      libraryPackIds: input.libraryPackIds
-    });
+    const isCliRuntime = isClaudeCliRuntime(resolved);
+    if (isCliRuntime && input.nodeId !== "local") {
+      return { ok: false, outputText: "", errorText: describeRemoteNodeOnCliError(input.nodeId) };
+    }
 
-    const result = await runAgentTurn({
-      sessionId: `auto_${crypto.randomBytes(4).toString("hex")}`,
-      runtime: resolved.runtime,
-      protocol: resolved.protocol,
-      modelId: input.modelId,
-      upstreamModelId: resolved.upstreamModelId,
-      prompt: input.prompt,
-      systemContext,
-      workspaceDir: input.workspaceDir || process.cwd(),
-      effort: input.effort,
-      permissionMode: input.permissionMode,
-      enableTools: true,
-      tools,
-      contextTokens: resolved.contextTokens,
-      maxOutputTokens: resolved.maxOutputTokens,
-      baseUrl: resolved.provider?.baseUrl ?? "",
-      apiKey: resolved.provider?.apiKey ?? "",
-      customHeaders: resolved.provider?.customHeaders,
-      caCertPath: resolved.provider?.caCertPath ?? undefined,
-      allowInsecureTls: resolved.provider?.allowInsecureTls,
-      onEvent: () => {}
-    });
+    const workspaceDir = input.workspaceDir || process.cwd();
+    const runSessionId = `auto_${crypto.randomBytes(4).toString("hex")}`;
+    const toolSetup = isCliRuntime
+      ? this.prepareCliTurnTools({
+          enableTools: true,
+          turnSessionId: runSessionId,
+          workspaceDir,
+          modelId: input.modelId,
+          effort: input.effort,
+          permissionMode: input.permissionMode,
+          subagentDepth: 0,
+          // Nothing aborts an automation run; its bridge only needs a signal to follow.
+          signal: new AbortController().signal,
+          onEvent: () => {},
+          knowledgeSourceIds: input.knowledgeSourceIds
+        })
+      : nativeToolSetup(
+          this.buildAgentTools({
+            workspaceDir,
+            nodeId: input.nodeId,
+            permissionMode: input.permissionMode,
+            knowledgeSourceIds: input.knowledgeSourceIds
+          })
+        );
+    const bridge = toolSetup.bridge;
 
-    return { ok: true, outputText: result.text };
+    try {
+      const systemContext = this.buildSystemContext({
+        workspaceDir,
+        nodeId: input.nodeId,
+        activeToolNames: toolSetup.activeToolNames,
+        libraryPackIds: input.libraryPackIds,
+        toolSurface: toolSetup.surface
+      });
+
+      const result = await runAgentTurn({
+        sessionId: runSessionId,
+        runtime: resolved.runtime,
+        protocol: resolved.protocol,
+        modelId: input.modelId,
+        upstreamModelId: resolved.upstreamModelId,
+        prompt: input.prompt,
+        systemContext,
+        workspaceDir,
+        effort: input.effort,
+        permissionMode: input.permissionMode,
+        enableTools: true,
+        tools: toolSetup.adapterTools,
+        contextTokens: resolved.contextTokens,
+        maxOutputTokens: resolved.maxOutputTokens,
+        baseUrl: resolved.provider?.baseUrl ?? "",
+        apiKey: resolved.provider?.apiKey ?? "",
+        customHeaders: resolved.provider?.customHeaders,
+        caCertPath: resolved.provider?.caCertPath ?? undefined,
+        allowInsecureTls: resolved.provider?.allowInsecureTls,
+        mcpBridge: bridge ? { url: bridge.url, token: bridge.token, serverName: bridge.serverName } : undefined,
+        onEvent: () => {}
+      });
+
+      return { ok: true, outputText: result.text };
+    } finally {
+      bridge?.close();
+    }
   }
 }

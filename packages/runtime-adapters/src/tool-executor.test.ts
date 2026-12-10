@@ -604,6 +604,59 @@ test("executeToolCalls validates babel_submit_result and ends the batch on an ac
   assert.deepEqual(paired.ended, ["c1", "c2", "c3", "c4", "c5"]);
 });
 
+test("a call's own signal replaces the turn signal for its hooks and its tool, and cancels that call alone", async () => {
+  const turn = new AbortController();
+  const first = new AbortController();
+  const seenByTool: Array<AbortSignal | undefined> = [];
+  const seenByHook: Array<AbortSignal | undefined> = [];
+  const gate = createGate();
+  const waitTool: AgentToolSpec = {
+    name: "wait_tool",
+    description: "Waits until it is released or cancelled",
+    inputSchema: { type: "object", properties: {} },
+    async execute(_args, ctx) {
+      seenByTool.push(ctx?.signal);
+      const cancelled = new Promise<void>((resolve) => ctx?.signal?.addEventListener("abort", () => resolve(), { once: true }));
+      await Promise.race([gate.promise, cancelled]);
+      return ctx?.signal?.aborted ? { ok: false, output: "cancelled" } : { ok: true, output: "done" };
+    }
+  };
+  const { context } = createContext([waitTool], {
+    signal: turn.signal,
+    hooks: {
+      beforeToolExecute: (info: ToolHookInfo) => {
+        seenByHook.push(info.signal);
+      }
+    }
+  });
+
+  const pending = executeToolCalls([{ ...call("c1", "wait_tool"), signal: first.signal }], context);
+  await settle();
+  first.abort();
+  const cancelled = await pending;
+  assert.deepEqual(
+    cancelled.outcomes.map((outcome) => [outcome.ok, outcome.output]),
+    [[false, "cancelled"]],
+    "cancelling one call does not make the batch throw"
+  );
+  assert.equal(seenByTool[0], first.signal);
+  assert.equal(seenByHook[0], first.signal);
+  assert.equal(turn.signal.aborted, false);
+
+  // The turn is still alive: a later call on the same context runs, under the turn signal.
+  gate.open();
+  const next = await executeToolCalls([call("c2", "wait_tool")], context);
+  assert.deepEqual(next.outcomes.map((outcome) => [outcome.ok, outcome.output]), [[true, "done"]]);
+  assert.equal(seenByTool[1], turn.signal);
+
+  // A call whose own signal has already fired is reported as aborted and never reaches the tool.
+  const fired = new AbortController();
+  fired.abort();
+  const skipped = await executeToolCalls([{ ...call("c3", "wait_tool"), signal: fired.signal }], context);
+  assert.deepEqual(skipped.outcomes.map((outcome) => [outcome.ok, outcome.output]), [[false, "Execution aborted by user."]]);
+  assert.equal(seenByTool.length, 2);
+});
+
 test("babel_submit_result is an ordinary failing tool when the turn requested no output schema", async () => {
   const { context } = createContext([createSubmitResultTool({ type: "object" })]);
   const result = await executeToolCalls([call("c1", SUBMIT_RESULT_TOOL_NAME, { answer: "ok" })], context);

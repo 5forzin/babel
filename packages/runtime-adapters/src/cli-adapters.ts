@@ -7,10 +7,12 @@ import { BABEL_STOP_REASONS } from "@babel-harness/contracts";
 import { TurnGuardrailError, assertTurnGuardrails } from "./guardrails.js";
 import { compileJsonSchema, formatJsonSchemaIssues, type JsonSchemaValidator } from "./json-schema.js";
 import {
+  DEFAULT_MCP_BRIDGE_SERVER_NAME,
   emptyRequestUsage,
   readTokenCount,
   type AdapterRunInput,
   type AdapterRunResult,
+  type McpBridgeConfig,
   type RequestUsage
 } from "./types.js";
 
@@ -157,6 +159,94 @@ export function buildClaudeGuardrailArgs(
   return args;
 }
 
+const MCP_SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * Environment variable holding the Claude CLI's idle limit for MCP tool calls, in milliseconds.
+ * Claude CLI 2.1.341 aborts a call that sends neither a response nor a progress notification for
+ * that long; 0 turns the limit off.
+ */
+const MCP_TOOL_IDLE_TIMEOUT_ENV = "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT";
+
+function resolveBridgeServerName(bridge: McpBridgeConfig): string {
+  const serverName = bridge.serverName?.trim() || DEFAULT_MCP_BRIDGE_SERVER_NAME;
+  if (!MCP_SERVER_NAME_PATTERN.test(serverName)) {
+    throw new Error(
+      `Invalid MCP bridge server name "${serverName}": only letters, digits, "_" and "-" are allowed.`
+    );
+  }
+  return serverName;
+}
+
+/**
+ * The MCP configuration of a Babel-spawned Claude CLI turn: Babel's bridge when one is attached,
+ * and no server otherwise. The turn is always started with --strict-mcp-config, so MCP servers
+ * configured for the user or the project never take part in it.
+ */
+export function buildClaudeMcpConfig(bridge?: McpBridgeConfig): { mcpServers: Record<string, unknown> } {
+  if (!bridge) return { mcpServers: {} };
+  if (!bridge.url.trim() || !bridge.token.trim()) {
+    throw new Error("The MCP bridge needs both an endpoint URL and a token.");
+  }
+  return {
+    mcpServers: {
+      [resolveBridgeServerName(bridge)]: {
+        type: "http",
+        url: bridge.url,
+        headers: { Authorization: `Bearer ${bridge.token}` }
+      }
+    }
+  };
+}
+
+export interface ClaudeLaunchFiles {
+  /** Private directory that holds the files. */
+  dir: string;
+  /** Arguments that make the CLI read the files. */
+  args: string[];
+  /** Removes the directory. Never throws, and may be called more than once. */
+  dispose: () => void;
+}
+
+/**
+ * Writes what a Claude CLI turn is launched with (the appended system prompt and the MCP
+ * configuration) into a private temporary directory and returns the arguments that refer to the
+ * files. Handing both over as files keeps the bridge token off the command line and frees the
+ * system prompt from the length and quoting limits of a command line, including those cmd.exe
+ * applies to a batch shim.
+ */
+export function prepareClaudeLaunchFiles(options: {
+  systemContext?: string;
+  bridge?: McpBridgeConfig;
+}): ClaudeLaunchFiles {
+  const mcpConfig = buildClaudeMcpConfig(options.bridge);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "babel-claude-"));
+  const dispose = () => {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    } catch {
+      // Cleanup is best effort: a leftover directory must not replace the outcome of the turn.
+    }
+  };
+
+  try {
+    const args: string[] = [];
+    const systemContext = options.systemContext?.trim();
+    if (systemContext) {
+      const promptPath = path.join(dir, "system-prompt.md");
+      fs.writeFileSync(promptPath, systemContext, { encoding: "utf8", mode: 0o600 });
+      args.push("--append-system-prompt-file", promptPath);
+    }
+    const configPath = path.join(dir, "mcp-config.json");
+    fs.writeFileSync(configPath, JSON.stringify(mcpConfig), { encoding: "utf8", mode: 0o600 });
+    args.push("--mcp-config", configPath, "--strict-mcp-config");
+    return { dir, args, dispose };
+  } catch (err) {
+    dispose();
+    throw err;
+  }
+}
+
 /**
  * Name of the tool through which the Claude CLI takes the structured result of a turn started with
  * --json-schema, as observed in the stream of Claude CLI 2.1.341.
@@ -210,6 +300,34 @@ function readClaudeCliUsage(msg: Record<string, unknown>): RequestUsage {
   return usage;
 }
 
+/**
+ * The time to first token can never exceed the duration of the turn. The two figures come from
+ * different clocks (the CLI reports its own duration, while a missing time to first token is
+ * measured from process start), so the first is bounded by the second whenever a duration is known.
+ */
+function clampTtftToDuration(ttftMs: number | undefined, durationMs: number | undefined): number | undefined {
+  if (ttftMs === undefined || durationMs === undefined) return ttftMs;
+  return Math.min(ttftMs, durationMs);
+}
+
+/**
+ * Short text preview of a `tool_result` block. Built-in tools report a string; MCP tools report a
+ * list of content blocks, of which the text blocks are joined.
+ */
+function summarizeToolResultContent(content: unknown): string | undefined {
+  if (typeof content === "string") return content.slice(0, 240);
+  if (!Array.isArray(content)) return undefined;
+  const text = content
+    .map((block: unknown) => {
+      if (!block || typeof block !== "object") return "";
+      const entry = block as Record<string, unknown>;
+      return entry.type === "text" && typeof entry.text === "string" ? entry.text : "";
+    })
+    .filter(Boolean)
+    .join("\n");
+  return text ? text.slice(0, 240) : undefined;
+}
+
 function describeClaudeCliError(msg: Record<string, unknown>): string {
   if (typeof msg.result === "string" && msg.result.trim()) return msg.result;
   if (Array.isArray(msg.errors)) {
@@ -243,8 +361,10 @@ export function summarizeClaudeCliResult(
   };
   if (typeof msg.result === "string") summary.resultText = msg.result;
   if (typeof msg.total_cost_usd === "number") summary.costUsd = msg.total_cost_usd;
-  if (typeof msg.ttft_ms === "number") summary.ttftMs = msg.ttft_ms;
-  if (typeof msg.duration_ms === "number") summary.durationMs = msg.duration_ms;
+  const durationMs = typeof msg.duration_ms === "number" ? msg.duration_ms : undefined;
+  const ttftMs = clampTtftToDuration(typeof msg.ttft_ms === "number" ? msg.ttft_ms : undefined, durationMs);
+  if (ttftMs !== undefined) summary.ttftMs = ttftMs;
+  if (durationMs !== undefined) summary.durationMs = durationMs;
 
   if (summary.isError) {
     summary.errorMessage = describeClaudeCliError(msg);
@@ -376,6 +496,10 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
   }
   const binaryPath = detected.binaryPath;
 
+  // A turn that runs without tools gets no bridge either, whatever the caller attached.
+  const bridge = input.enableTools === false ? undefined : input.mcpBridge;
+  const bridgeServerName = bridge ? resolveBridgeServerName(bridge) : undefined;
+
   const normalizedCwd = path.resolve(input.workspaceDir);
   const modelToSend = input.upstreamModelId || input.modelId;
   const args: string[] = [
@@ -405,10 +529,6 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
           : "Could not determine whether the installed Claude CLI accepts --max-turns; the tool-round limit is not enforced for this turn.";
     }
   }
-  if (input.systemContext?.trim()) {
-    // Cap appended system prompt length safely for Windows CreateProcess limits
-    args.push("--append-system-prompt", input.systemContext.trim().slice(0, 8000));
-  }
   if (input.enableTools === false) {
     args.push(
       "--permission-mode",
@@ -423,8 +543,17 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
     const cliPerm = input.permissionMode === "full" ? "bypassPermissions" : "acceptEdits";
     args.push("--permission-mode", cliPerm);
   }
+  if (bridgeServerName) {
+    // A headless turn cannot answer a permission prompt, and without a rule every MCP call is
+    // denied. The bridge's tools are therefore allowed as a whole: which tools a turn may use is
+    // decided by what the bridge exposes to it.
+    args.push("--allowedTools", `mcp__${bridgeServerName}`);
+  }
 
   const childEnv = inheritedCliEnv();
+  // Subagent calls over the bridge can run for a long time; the bridge reports progress while
+  // they do, and the idle limit is switched off so a delayed report never aborts one.
+  if (bridge) childEnv[MCP_TOOL_IDLE_TIMEOUT_ENV] = "0";
   if (input.baseUrl) {
     // Claude Code CLI appends /v1/messages itself, so strip any OpenAI-style /v1 suffix
     const cleanBase = input.baseUrl
@@ -478,8 +607,12 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
     input.onEvent({ type: "status", status: "connecting", detail: turnLimitNotice });
   }
 
-  return new Promise<AdapterRunResult>((resolve, reject) => {
-    const target = resolveCliSpawn(binaryPath, args);
+  const resolveTtftMs = (turnDurationMs: number | undefined): number | undefined =>
+    clampTtftToDuration(ttftMs ?? (firstTokenAt ? firstTokenAt - startedAt : undefined), turnDurationMs);
+
+  const launchFiles = prepareClaudeLaunchFiles({ systemContext: input.systemContext, bridge });
+  const completion = new Promise<AdapterRunResult>((resolve, reject) => {
+    const target = resolveCliSpawn(binaryPath, [...args, ...launchFiles.args]);
 
     const child = spawn(target.command, target.args, {
       cwd: normalizedCwd,
@@ -597,7 +730,7 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
               name: meta?.name ?? "tool",
               ok: b.is_error !== true,
               durationMs: meta ? Date.now() - meta.startedAt : undefined,
-              outputSummary: typeof b.content === "string" ? b.content.slice(0, 240) : undefined
+              outputSummary: summarizeToolResultContent(b.content)
             });
             activeTools.delete(b.tool_use_id);
           }
@@ -634,7 +767,7 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
             cacheReadTokens,
             cacheWriteTokens,
             costUsd,
-            ttftMs: ttftMs ?? (firstTokenAt ? firstTokenAt - startedAt : undefined),
+            ttftMs: resolveTtftMs(durationMs),
             durationMs
           });
           input.onEvent({
@@ -665,6 +798,7 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
         return reject(new Error(stderrBuffer.trim().slice(0, 400) || `Claude CLI exited with code ${code ?? -1}`));
       }
       if (isError) return reject(new Error(errorMessage || "Claude CLI failed."));
+      const turnDurationMs = durationMs ?? Date.now() - startedAt;
       resolve({
         runtime: "claude-code",
         runtimeSessionId,
@@ -676,10 +810,17 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
         cacheReadTokens,
         cacheWriteTokens,
         costUsd,
-        ttftMs: ttftMs ?? (firstTokenAt ? firstTokenAt - startedAt : undefined),
-        durationMs: durationMs ?? Date.now() - startedAt,
+        ttftMs: resolveTtftMs(turnDurationMs),
+        durationMs: turnDurationMs,
         ...(structuredOutput !== undefined ? { structuredOutput } : {})
       });
     });
   });
+
+  try {
+    return await completion;
+  } finally {
+    // The files hold the turn's bridge token: they are removed however the turn ended.
+    launchFiles.dispose();
+  }
 }
