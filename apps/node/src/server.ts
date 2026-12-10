@@ -168,6 +168,7 @@ async function handleNodeSocketMessage(
       ? msg.params.args
       : {}) as Record<string, unknown>;
     const allowWrite = msg.params?.allowWrite === true;
+    const allowExec = msg.params?.allowExec === true;
 
     const wsRes = resolveRemoteWorkspace(msg.params?.workspaceDir, allowedWorkspaces);
     if (!wsRes.ok) {
@@ -175,7 +176,7 @@ async function handleNodeSocketMessage(
       return;
     }
 
-    const tools = createWorkspaceTools(wsRes.dir, { allowWrite });
+    const tools = createWorkspaceTools(wsRes.dir, { allowWrite, allowExec });
     const tool = tools.find((t) => t.name === toolName);
     if (!tool) {
       ws.send(JSON.stringify({ type: "rpc.response", requestId: msg.requestId, ok: false, error: `Unknown remote tool: ${toolName}` }));

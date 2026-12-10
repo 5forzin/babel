@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
@@ -37,6 +38,8 @@ import {
   pruneAgentWorktrees,
   removeAgentWorktree
 } from "./worktree-service.js";
+
+const LOOPBACK_ORIGIN = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -228,22 +231,29 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
     };
   };
 
+  // Clients outside a browser (CLI, SDK, Electron main process) send no Origin header. A browser
+  // request must come from a loopback page; opaque origins ("null": file://, data:, sandboxed
+  // frames) are rejected.
   const isAllowedOrigin = (origin: string | undefined): boolean => {
-    if (!origin || origin === "null") return true;
-    return /^(https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?|file:\/\/)$/i.test(origin);
+    if (origin === undefined) return true;
+    return LOOPBACK_ORIGIN.test(origin);
+  };
+
+  const expectedToken = Buffer.from(config.authToken, "utf8");
+  const tokenMatches = (candidate: string | undefined): boolean => {
+    if (!candidate || expectedToken.length === 0) return false;
+    const provided = Buffer.from(candidate, "utf8");
+    return provided.length === expectedToken.length && crypto.timingSafeEqual(provided, expectedToken);
   };
 
   const isAuthorized = (req: IncomingMessage, url: URL, allowQueryToken = false): boolean => {
     if (!isAllowedOrigin(req.headers.origin)) return false;
-    if (!config.authToken) return true;
-    const header = req.headers.authorization?.replace(/^Bearer\s+/i, "").trim();
-    if (header === config.authToken) return true;
-    if (allowQueryToken) {
-      const queryToken = url.searchParams.get("token")?.trim();
-      return queryToken === config.authToken;
-    }
-    return false;
+    if (tokenMatches(req.headers.authorization?.replace(/^Bearer\s+/i, "").trim())) return true;
+    return allowQueryToken && tokenMatches(url.searchParams.get("token")?.trim());
   };
+
+  const requiresAuth = (pathname: string): boolean =>
+    pathname.startsWith("/api/") || pathname === "/mcp" || pathname.startsWith("/mcp/");
 
   const attachSse = (res: ServerResponse) => {
     res.writeHead(200, {
@@ -272,10 +282,10 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
 
   const server = http.createServer(async (req, res) => {
     const origin = req.headers.origin;
-    if (origin && !isAllowedOrigin(origin)) {
+    if (!isAllowedOrigin(origin)) {
       return sendJson(res, 403, { error: "Forbidden cross-origin request." });
     }
-    if (origin && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(origin)) {
+    if (origin !== undefined) {
       res.setHeader("access-control-allow-origin", origin);
       res.setHeader("access-control-allow-methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS");
       res.setHeader("access-control-allow-headers", "content-type, authorization");
@@ -294,7 +304,7 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         return sendJson(res, 200, { ok: true, app: "babel-daemon", version: config.appVersion, pid: process.pid });
       }
 
-      if (pathname.startsWith("/api/") && !isAuthorized(req, url, false)) {
+      if (requiresAuth(pathname) && !isAuthorized(req, url, false)) {
         return sendJson(res, 401, { error: "Unauthorized daemon token." });
       }
 

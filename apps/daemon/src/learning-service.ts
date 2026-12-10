@@ -26,6 +26,32 @@ interface ToolNoteRow {
   updated_at: string;
 }
 
+const PROMPT_PLAYBOOK_LIMIT = 20;
+const PROMPT_TOOL_NOTE_LIMIT = 15;
+const PLAYBOOK_SCOPE_ORDER: Record<PlaybookScope, number> = { global: 0, workspace: 1, domain: 2 };
+
+function normalizeScopeDir(dir: string): string {
+  const unified = dir.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  // Windows paths (drive letter or UNC) compare case-insensitively; POSIX paths do not.
+  return /^[a-z]:\//i.test(unified) || unified.startsWith("//") ? unified.toLowerCase() : unified;
+}
+
+/**
+ * True when `workspaceDir` is the directory a workspace-scoped playbook targets, or lies inside it.
+ * Comparison is by whole path segments, so "/work/app" never matches "/work/app-client".
+ */
+export function isWorkspaceInScope(workspaceDir: string, scopeTarget: string): boolean {
+  if (!scopeTarget.trim()) return false;
+  const scope = normalizeScopeDir(scopeTarget);
+  const workspace = normalizeScopeDir(workspaceDir);
+  return workspace === scope || workspace.startsWith(`${scope}/`);
+}
+
+function byCreationOrder(a: { createdAt: string; id: string }, b: { createdAt: string; id: string }): number {
+  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
 export class LearningService {
   constructor(private readonly db: DatabaseSync) {}
 
@@ -124,8 +150,8 @@ export class LearningService {
 
     this.db
       .prepare(`
-        INSERT INTO tool_notes (id, tool_name, note, example_input, success_count, enabled, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO tool_notes (id, tool_name, note, example_input, success_count, enabled, origin, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'manual', ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           tool_name = excluded.tool_name,
           note = excluded.note,
@@ -166,8 +192,8 @@ export class LearningService {
       if ((countRow?.c ?? 0) < 3) {
         this.db
           .prepare(`
-            INSERT INTO tool_notes (id, tool_name, note, example_input, success_count, enabled, created_at, updated_at)
-            VALUES (?, ?, ?, ?, 1, 1, ?, ?)
+            INSERT INTO tool_notes (id, tool_name, note, example_input, success_count, enabled, origin, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 1, 1, 'auto', ?, ?)
           `)
           .run(`tn_${crypto.randomBytes(6).toString("hex")}`, toolName, `Verified call pattern for ${toolName}`, clean, now, now);
       }
@@ -178,35 +204,47 @@ export class LearningService {
     return this.db.prepare("DELETE FROM tool_notes WHERE id = ?").run(id).changes > 0;
   }
 
+  /**
+   * System-prompt context made only of rules a user wrote on purpose: enabled playbooks that apply
+   * to `workspaceDir` and manually authored tool notes. Call examples recorded automatically from
+   * tool runs are never included, because they hold raw arguments from unrelated projects. The
+   * output depends on rule content and creation order alone (not on usage counters or update
+   * times), so an unchanged rule set always renders byte-identical text for provider prompt caches.
+   */
   buildPromptContext(workspaceDir: string, activeToolNames: string[]): string {
     const sections: string[] = [];
-    const playbooks = this.listPlaybooks().filter((p) => {
-      if (!p.enabled) return false;
-      if (p.scope === "global") return true;
-      if (p.scope === "workspace" && p.scopeTarget) {
-        return workspaceDir.toLowerCase().includes(p.scopeTarget.toLowerCase());
-      }
-      return p.scope === "domain";
-    });
+    const playbooks = this.listPlaybooks()
+      .filter((p) => {
+        if (!p.enabled) return false;
+        if (p.scope === "workspace") return Boolean(p.scopeTarget) && isWorkspaceInScope(workspaceDir, p.scopeTarget!);
+        return p.scope === "global" || p.scope === "domain";
+      })
+      .sort((a, b) => PLAYBOOK_SCOPE_ORDER[a.scope] - PLAYBOOK_SCOPE_ORDER[b.scope] || byCreationOrder(a, b));
 
     if (playbooks.length > 0) {
-      sections.push(
-        "[Babel Learned Playbooks]\n" +
-          playbooks.slice(0, 20).map((p) => `- (${p.scope}${p.domain ? `/${p.domain}` : ""}) ${p.title}: ${p.rule}`).join("\n")
-      );
+      const lines = playbooks
+        .slice(0, PROMPT_PLAYBOOK_LIMIT)
+        .map((p) => `- (${p.scope}${p.domain ? `/${p.domain}` : ""}) ${p.title}: ${p.rule}`);
+      if (playbooks.length > PROMPT_PLAYBOOK_LIMIT) {
+        lines.push(`- (${playbooks.length - PROMPT_PLAYBOOK_LIMIT} more playbooks omitted: only the first ${PROMPT_PLAYBOOK_LIMIT} are included)`);
+      }
+      sections.push(`[Babel Learned Playbooks]\n${lines.join("\n")}`);
     }
 
     if (activeToolNames.length > 0) {
       const toolSet = new Set(activeToolNames);
-      const notes = this.listToolNotes().filter((n) => n.enabled && toolSet.has(n.toolName));
+      const rows = this.db
+        .prepare("SELECT * FROM tool_notes WHERE origin = 'manual' AND enabled = 1 ORDER BY tool_name ASC, created_at ASC, id ASC")
+        .all() as unknown as ToolNoteRow[];
+      const notes = rows.filter((r) => toolSet.has(r.tool_name));
       if (notes.length > 0) {
-        sections.push(
-          "[Babel Learned Tool Usage Notes]\n" +
-            notes
-              .slice(0, 15)
-              .map((n) => `- ${n.toolName}: ${n.note}${n.exampleInput ? ` (example: ${n.exampleInput})` : ""}`)
-              .join("\n")
-        );
+        const lines = notes
+          .slice(0, PROMPT_TOOL_NOTE_LIMIT)
+          .map((n) => `- ${n.tool_name}: ${n.note}${n.example_input ? ` (example: ${n.example_input})` : ""}`);
+        if (notes.length > PROMPT_TOOL_NOTE_LIMIT) {
+          lines.push(`- (${notes.length - PROMPT_TOOL_NOTE_LIMIT} more tool notes omitted: only the first ${PROMPT_TOOL_NOTE_LIMIT} are included)`);
+        }
+        sections.push(`[Babel Learned Tool Usage Notes]\n${lines.join("\n")}`);
       }
     }
 

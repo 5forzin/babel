@@ -164,6 +164,7 @@ export function openBabelDatabase(sqlitePath: string): DatabaseSync {
       example_input TEXT,
       success_count INTEGER NOT NULL DEFAULT 1,
       enabled INTEGER NOT NULL DEFAULT 1,
+      origin TEXT NOT NULL DEFAULT 'auto',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -252,6 +253,18 @@ export function openBabelDatabase(sqlitePath: string): DatabaseSync {
   if (!sessionCols.has("archived_at")) db.exec("ALTER TABLE sessions ADD COLUMN archived_at TEXT;");
   if (!sessionCols.has("parent_session_id")) db.exec("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT;");
   if (!sessionCols.has("session_kind")) db.exec("ALTER TABLE sessions ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'chat';");
+
+  // tool_notes.origin separates notes a user wrote ('manual') from call examples recorded
+  // automatically ('auto'). Only 'manual' notes may reach a system prompt, so the column defaults
+  // to 'auto'. Rows that predate the column count as manual unless they carry the fixed note text
+  // the recorder has always written.
+  const toolNoteCols = new Set(
+    (db.prepare("PRAGMA table_info(tool_notes)").all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!toolNoteCols.has("origin")) {
+    db.exec("ALTER TABLE tool_notes ADD COLUMN origin TEXT NOT NULL DEFAULT 'auto';");
+    db.exec("UPDATE tool_notes SET origin = 'manual' WHERE note <> 'Verified call pattern for ' || tool_name;");
+  }
 
   // Reset any automations left stuck in 'running' after an abrupt crash
   db.prepare("UPDATE automations SET last_run_status = 'idle' WHERE last_run_status = 'running'").run();

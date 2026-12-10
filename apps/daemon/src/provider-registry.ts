@@ -149,6 +149,22 @@ function isClaudeCodeGatewayModel(modelId: string): boolean {
   return /^claude\s*code\s*api\//i.test(modelId.trim());
 }
 
+/**
+ * Token limits the provider preset publishes for a model. Models the preset does not describe
+ * (custom or discovered ids) yield no limits: the catalog's display defaults for such models are
+ * placeholders and must not cap real requests.
+ */
+function lookupPresetModelLimits(
+  kind: ProviderKind,
+  upstreamModelId: string
+): { contextTokens?: number; maxOutputTokens?: number } {
+  const meta = PROVIDER_PRESETS[kind].models.find((m) => m.id === upstreamModelId);
+  const limits: { contextTokens?: number; maxOutputTokens?: number } = {};
+  if (meta?.contextTokens) limits.contextTokens = meta.contextTokens;
+  if (meta?.maxOutputTokens) limits.maxOutputTokens = meta.maxOutputTokens;
+  return limits;
+}
+
 export class ProviderRegistry {
   private readonly discoveredCache = new Map<string, { fetchedAt: number; models: CatalogModel[] }>();
 
@@ -432,16 +448,25 @@ export class ProviderRegistry {
     upstreamModelId: string;
     runtime: RuntimeId;
     protocol: ProviderProtocol;
+    contextTokens?: number;
+    maxOutputTokens?: number;
   } {
     const sep = compositeModelId.indexOf("::");
     if (sep > 0) {
       const providerId = compositeModelId.slice(0, sep);
       const upstreamModelId = compositeModelId.slice(sep + 2);
       if (providerId === "cli-claude") {
-        return { provider: null, upstreamModelId, runtime: "claude-code", protocol: "cli" };
+        return {
+          provider: null,
+          upstreamModelId,
+          runtime: "claude-code",
+          protocol: "cli",
+          ...lookupPresetModelLimits("claude-code", upstreamModelId)
+        };
       }
       const provider = this.getById(providerId);
       if (provider) {
+        const limits = lookupPresetModelLimits(provider.kind, upstreamModelId);
         // Route gateway models backed by Claude Code OAuth (e.g. "Claude Code API/*")
         // through the official local Claude Code CLI binary when installed.
         if (
@@ -453,14 +478,16 @@ export class ProviderRegistry {
             provider,
             upstreamModelId,
             runtime: "claude-code",
-            protocol: "cli"
+            protocol: "cli",
+            ...limits
           };
         }
         return {
           provider,
           upstreamModelId,
           runtime: PROVIDER_PRESETS[provider.kind].runtime,
-          protocol: provider.protocol
+          protocol: provider.protocol,
+          ...limits
         };
       }
     }
@@ -470,7 +497,8 @@ export class ProviderRegistry {
         provider: first,
         upstreamModelId: compositeModelId,
         runtime: PROVIDER_PRESETS[first.kind].runtime,
-        protocol: first.protocol
+        protocol: first.protocol,
+        ...lookupPresetModelLimits(first.kind, compositeModelId)
       };
     }
     return {

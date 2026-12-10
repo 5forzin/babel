@@ -70,3 +70,65 @@ test("babel-node rejects unauthorized tokens and runs scoped remote commands whe
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("node.tool_exec exposes babel_shell_exec only when the caller grants allowExec", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "babel-node-exec-"));
+  const node = createBabelNodeServer({
+    name: "test-node",
+    bindHost: "127.0.0.1",
+    port: 0,
+    authToken: "secret-node-token",
+    allowedWorkspaces: [tmp]
+  });
+  const port = await node.listen();
+
+  interface RpcResponse {
+    type: string;
+    requestId?: string;
+    ok?: boolean;
+    error?: string;
+    result?: { ok?: boolean; output?: string; workspaceDir?: string };
+  }
+
+  const ws = new WebSocket(`ws://127.0.0.1:${port}`, { headers: { authorization: "Bearer secret-node-token" } });
+  const waiters = new Map<string, (msg: RpcResponse) => void>();
+  ws.on("message", (raw) => {
+    const msg = JSON.parse(String(raw)) as RpcResponse;
+    if (msg.type === "rpc.response" && msg.requestId) waiters.get(msg.requestId)?.(msg);
+  });
+  const callTool = (requestId: string, params: Record<string, unknown>): Promise<RpcResponse> =>
+    new Promise<RpcResponse>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`RPC ${requestId} timed out`)), 60_000);
+      waiters.set(requestId, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      ws.send(JSON.stringify({ type: "rpc.request", requestId, method: "node.tool_exec", params }));
+    });
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      ws.on("open", () => resolve());
+      ws.on("error", reject);
+    });
+    const shellCall = { toolName: "babel_shell_exec", args: { command: "echo babel-remote-shell-ok" }, workspaceDir: tmp };
+
+    const granted = await callTool("exec-granted", { ...shellCall, allowWrite: true, allowExec: true });
+    assert.equal(granted.ok, true, granted.error);
+    assert.equal(granted.result?.ok, true, granted.result?.output);
+    assert.match(granted.result?.output ?? "", /babel-remote-shell-ok/);
+    assert.equal(granted.result?.workspaceDir, tmp);
+
+    const withheld = await callTool("exec-withheld", { ...shellCall, allowWrite: true });
+    assert.equal(withheld.ok, false);
+    assert.equal(withheld.error, "Unknown remote tool: babel_shell_exec");
+
+    const explicitlyDenied = await callTool("exec-denied", { ...shellCall, allowWrite: true, allowExec: false });
+    assert.equal(explicitlyDenied.ok, false);
+    assert.equal(explicitlyDenied.error, "Unknown remote tool: babel_shell_exec");
+  } finally {
+    ws.terminate();
+    await node.close();
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

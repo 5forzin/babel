@@ -112,11 +112,116 @@ export function killProcessTree(child: ChildProcess): void {
   }
 }
 
+function resolveCliSpawn(binaryPath: string, args: string[]): { command: string; args: string[] } {
+  const isWinBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath);
+  return isWinBatch
+    ? { command: process.env.ComSpec || "cmd.exe", args: ["/d", "/s", "/c", binaryPath, ...args] }
+    : { command: binaryPath, args };
+}
+
+function inheritedCliEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("ELECTRON_")) delete env[key];
+  }
+  return env;
+}
+
+export type CliFlagSupport = "supported" | "unsupported" | "inconclusive";
+
+const MAX_TURNS_PROBE_ARGUMENT = "babel-probe";
+const MAX_TURNS_PROBE_TIMEOUT_MS = 5_000;
+const INCONCLUSIVE_PROBE_TTL_MS = 60_000;
+
+/**
+ * Classifies the reply of the Claude CLI to `--print --max-turns <non-numeric>`. An option parser
+ * that knows the flag rejects the argument (or, where the argument is not validated, reports the
+ * missing prompt); a parser that does not know the flag reports an unknown option.
+ */
+export function classifyMaxTurnsProbeOutput(output: string): CliFlagSupport {
+  if (/unknown option[^\n]*--max-turns/i.test(output)) return "unsupported";
+  if (/--max-turns[^\n]*(invalid|must be a number)/i.test(output)) return "supported";
+  if (/input must be provided/i.test(output)) return "supported";
+  return "inconclusive";
+}
+
+const maxTurnsProbeCache = new Map<string, { expiresAt: number; probe: Promise<CliFlagSupport> }>();
+
+function runMaxTurnsProbe(binaryPath: string): Promise<CliFlagSupport> {
+  return new Promise<CliFlagSupport>((resolve) => {
+    const target = resolveCliSpawn(binaryPath, ["--print", "--max-turns", MAX_TURNS_PROBE_ARGUMENT]);
+    let output = "";
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    const finish = (support: CliFlagSupport) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(support);
+    };
+
+    let child: ChildProcess;
+    try {
+      child = spawn(target.command, target.args, {
+        cwd: os.tmpdir(),
+        env: inheritedCliEnv(),
+        shell: false,
+        detached: process.platform !== "win32",
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+    } catch {
+      finish("inconclusive");
+      return;
+    }
+
+    timer = setTimeout(() => {
+      killProcessTree(child);
+      finish("inconclusive");
+    }, MAX_TURNS_PROBE_TIMEOUT_MS);
+    const collect = (chunk: string) => {
+      output = (output + chunk).slice(-8192);
+    };
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", collect);
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", collect);
+    child.on("error", () => finish("inconclusive"));
+    child.on("close", () => finish(classifyMaxTurnsProbeOutput(output)));
+  });
+}
+
+/**
+ * Asks the Claude CLI at `binaryPath` whether its option parser accepts `--max-turns`. The probe
+ * passes a non-numeric value with stdin closed, so the CLI exits while validating its arguments
+ * and never starts a session or contacts a model. Conclusive answers are cached per binary build;
+ * inconclusive ones (timeout, spawn failure, unrecognized output) are retried after a short delay.
+ */
+export function probeClaudeMaxTurnsSupport(binaryPath: string): Promise<CliFlagSupport> {
+  let key = binaryPath;
+  try {
+    const stat = fs.statSync(binaryPath);
+    key = `${binaryPath}::${stat.mtimeMs}::${stat.size}`;
+  } catch {
+    // A missing or unreadable binary makes the probe itself report "inconclusive".
+  }
+  const cached = maxTurnsProbeCache.get(key);
+  if (cached && Date.now() < cached.expiresAt) return cached.probe;
+
+  const entry = { expiresAt: Number.POSITIVE_INFINITY, probe: runMaxTurnsProbe(binaryPath) };
+  maxTurnsProbeCache.set(key, entry);
+  void entry.probe.then((support) => {
+    if (support === "inconclusive") entry.expiresAt = Date.now() + INCONCLUSIVE_PROBE_TTL_MS;
+  });
+  return entry.probe;
+}
+
 export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
   const detected = detectCliBinary("claude", input.cliBinaryPath);
   if (!detected.binaryPath) {
     throw new Error("Claude Code CLI was not found on this machine.");
   }
+  const binaryPath = detected.binaryPath;
 
   const normalizedCwd = path.resolve(input.workspaceDir);
   const modelToSend = input.upstreamModelId || input.modelId;
@@ -132,6 +237,19 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
   }
   if (input.runtimeSessionId) {
     args.push("--resume", input.runtimeSessionId);
+  }
+  let turnLimitNotice: string | undefined;
+  if (typeof input.maxToolRounds === "number" && Number.isFinite(input.maxToolRounds) && input.maxToolRounds >= 1) {
+    const support = await probeClaudeMaxTurnsSupport(binaryPath);
+    if (input.signal?.aborted) throw new Error("Execution aborted by user.");
+    if (support === "supported") {
+      args.push("--max-turns", String(Math.floor(input.maxToolRounds)));
+    } else {
+      turnLimitNotice =
+        support === "unsupported"
+          ? "The installed Claude CLI does not accept --max-turns; the tool-round limit is not enforced for this turn."
+          : "Could not determine whether the installed Claude CLI accepts --max-turns; the tool-round limit is not enforced for this turn.";
+    }
   }
   if (input.systemContext?.trim()) {
     // Cap appended system prompt length safely for Windows CreateProcess limits
@@ -152,10 +270,7 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
     args.push("--permission-mode", cliPerm);
   }
 
-  const childEnv: NodeJS.ProcessEnv = { ...process.env };
-  for (const key of Object.keys(childEnv)) {
-    if (key.startsWith("ELECTRON_")) delete childEnv[key];
-  }
+  const childEnv = inheritedCliEnv();
   if (input.baseUrl) {
     // Claude Code CLI appends /v1/messages itself, so strip any OpenAI-style /v1 suffix
     const cleanBase = input.baseUrl
@@ -204,13 +319,14 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
   const activeTools = new Map<string, { name: string; startedAt: number }>();
 
   input.onEvent({ type: "status", status: "connecting", detail: `Starting Claude CLI (${modelToSend})` });
+  if (turnLimitNotice) {
+    input.onEvent({ type: "status", status: "connecting", detail: turnLimitNotice });
+  }
 
   return new Promise<AdapterRunResult>((resolve, reject) => {
-    const isWinBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(detected.binaryPath!);
-    const spawnCmd = isWinBatch ? (process.env.ComSpec || "cmd.exe") : detected.binaryPath!;
-    const spawnArgs = isWinBatch ? ["/d", "/s", "/c", detected.binaryPath!, ...args] : args;
+    const target = resolveCliSpawn(binaryPath, args);
 
-    const child = spawn(spawnCmd, spawnArgs, {
+    const child = spawn(target.command, target.args, {
       cwd: normalizedCwd,
       env: childEnv,
       shell: false,
@@ -336,8 +452,11 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
 
       if (msg.type === "result") {
         sawResult = true;
-        isError = msg.is_error === true || msg.subtype !== "success";
+        // Reaching --max-turns is a normal stop, reported like the round limit of the HTTP adapters.
+        const hitTurnLimit = msg.subtype === "error_max_turns";
+        isError = !hitTurnLimit && (msg.is_error === true || msg.subtype !== "success");
         if (typeof msg.stop_reason === "string") stopReason = msg.stop_reason;
+        if (hitTurnLimit) stopReason = "max_tool_rounds";
         if (typeof msg.total_cost_usd === "number") costUsd = msg.total_cost_usd;
         if (typeof msg.ttft_ms === "number") ttftMs = msg.ttft_ms;
         if (typeof msg.duration_ms === "number") durationMs = msg.duration_ms;

@@ -21,6 +21,10 @@ interface NodeRow {
   updated_at: string;
 }
 
+const REMOTE_TOOL_RPC_TIMEOUT_MS = 120_000;
+// babel_shell_exec may run for up to 180s on the node; the RPC has to outlive it to deliver the result.
+const REMOTE_SHELL_RPC_TIMEOUT_MS = 200_000;
+
 interface ActiveConnection {
   ws: WebSocket;
   sshTunnel?: ChildProcess;
@@ -371,6 +375,7 @@ export class NodeHubService {
     args: Record<string, unknown>;
     workspaceDir?: string;
     allowWrite: boolean;
+    allowExec: boolean;
     onProgress?: (detail: string) => void;
   }): Promise<{ ok: boolean; output: string }> {
     const res = await this.callNodeRpc(
@@ -380,9 +385,13 @@ export class NodeHubService {
         toolName: input.toolName,
         args: input.args,
         workspaceDir: input.workspaceDir,
-        allowWrite: input.allowWrite
+        allowWrite: input.allowWrite,
+        allowExec: input.allowExec
       },
-      { timeoutMs: 120_000, onProgress: input.onProgress }
+      {
+        timeoutMs: input.toolName === "babel_shell_exec" ? REMOTE_SHELL_RPC_TIMEOUT_MS : REMOTE_TOOL_RPC_TIMEOUT_MS,
+        onProgress: input.onProgress
+      }
     );
     return {
       ok: res.ok !== false,

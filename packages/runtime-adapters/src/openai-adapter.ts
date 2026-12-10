@@ -1,10 +1,15 @@
 import { fetchWithTls } from "./tls-fetch.js";
 import {
+  MAX_TOOL_RESULT_CHARS,
+  TurnUsageAccumulator,
+  clampHeadTail,
   extractLowerMaxTokensCeiling,
+  readTokenCount,
   resolveMaxOutputTokens,
   summarizeToolArgs,
   type AdapterRunInput,
   type AdapterRunResult,
+  type AgentToolDiffPreview,
   type AgentToolSpec
 } from "./types.js";
 
@@ -28,14 +33,18 @@ interface OpenAiPendingTool {
   arguments: string;
 }
 
+type OutputLimitParam = "max_tokens" | "max_completion_tokens";
+
+// One-time capability fallbacks (output-limit parameter name, stream_options) plus ceiling retries.
+const MAX_REQUEST_ATTEMPTS = 5;
+
 export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
   const startedAt = Date.now();
   let firstTokenAt: number | undefined;
   let totalText = "";
   let totalThinking = "";
   let stopReason = "stop";
-  let inputTokens = 0;
-  let outputTokens = 0;
+  const usage = new TurnUsageAccumulator();
 
   const activeTools = input.enableTools === false ? [] : (input.tools ?? []);
   const toolMap = new Map<string, AgentToolSpec>(activeTools.map((t) => [t.name, t]));
@@ -74,17 +83,18 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
       : `${trimmedBase}/v1/chat/completions`;
 
   let maxTokens = resolveMaxOutputTokens(input.effort, input.maxOutputTokens, input.contextTokens);
+  let outputLimitParam: OutputLimitParam = "max_tokens";
   let includeStreamUsage = true;
   let completedNormally = false;
 
   for (let round = 0; round < maxRounds; round += 1) {
     if (input.signal?.aborted) throw new Error("Execution aborted by user.");
     let res: Response | null = null;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < MAX_REQUEST_ATTEMPTS; attempt += 1) {
       const payload: Record<string, unknown> = {
         model: modelToSend,
         stream: true,
-        max_tokens: maxTokens,
+        [outputLimitParam]: maxTokens,
         messages
       };
       if (includeStreamUsage) {
@@ -132,7 +142,12 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
         /* raw text */
       }
 
-      if (candidate.status === 400 && attempt < 2) {
+      if (candidate.status === 400 && attempt < MAX_REQUEST_ATTEMPTS - 1) {
+        // Reasoning models reject `max_tokens` and name `max_completion_tokens` as its replacement.
+        if (outputLimitParam === "max_tokens" && /max_completion_tokens/i.test(detail)) {
+          outputLimitParam = "max_completion_tokens";
+          continue;
+        }
         if (includeStreamUsage && /stream_options|include_usage|unknown|unrecognized/i.test(detail)) {
           includeStreamUsage = false;
           continue;
@@ -156,6 +171,9 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
     }
 
     let roundText = "";
+    let requestPromptTokens = 0;
+    let requestCachedTokens = 0;
+    let requestCompletionTokens = 0;
     const pendingByIndex = new Map<number, OpenAiPendingTool>();
     let sawStreamingStatus = false;
 
@@ -174,9 +192,14 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
       }
 
       if (ev.usage && typeof ev.usage === "object") {
+        // Usage is cumulative for the request; some providers repeat it on every chunk.
         const u = ev.usage as Record<string, unknown>;
-        if (typeof u.prompt_tokens === "number") inputTokens = u.prompt_tokens;
-        if (typeof u.completion_tokens === "number") outputTokens = u.completion_tokens;
+        requestPromptTokens = Math.max(requestPromptTokens, readTokenCount(u.prompt_tokens) ?? 0);
+        requestCompletionTokens = Math.max(requestCompletionTokens, readTokenCount(u.completion_tokens) ?? 0);
+        if (u.prompt_tokens_details && typeof u.prompt_tokens_details === "object") {
+          const details = u.prompt_tokens_details as Record<string, unknown>;
+          requestCachedTokens = Math.max(requestCachedTokens, readTokenCount(details.cached_tokens) ?? 0);
+        }
       }
 
       const choices = Array.isArray(ev.choices) ? ev.choices : [];
@@ -251,6 +274,13 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
     } finally {
       await reader.cancel().catch(() => {});
     }
+    // `prompt_tokens` includes cache hits; report them separately so totals match the shared contract.
+    usage.commitRequest({
+      inputTokens: Math.max(0, requestPromptTokens - requestCachedTokens),
+      outputTokens: requestCompletionTokens,
+      cacheReadTokens: requestCachedTokens,
+      cacheWriteTokens: 0
+    });
 
     const toolCalls = Array.from(pendingByIndex.values()).filter((t) => t.name.length > 0);
     if (toolCalls.length === 0) {
@@ -291,17 +321,22 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
       const spec = toolMap.get(tc.name);
       let ok = false;
       let output = `Unknown tool: ${tc.name}`;
+      let diffPreview: AgentToolDiffPreview | undefined;
       if (spec) {
         try {
-          const resTool = await spec.execute(parsedArgs);
+          const resTool = await spec.execute(parsedArgs, { signal: input.signal });
           ok = resTool.ok;
           output = resTool.output;
+          diffPreview = resTool.diff;
         } catch (err) {
           ok = false;
           output = err instanceof Error ? err.message : String(err);
         }
       }
 
+      if (diffPreview) {
+        input.onEvent({ type: "diff.preview", ...diffPreview });
+      }
       input.onEvent({
         type: "tool.end",
         callId: tc.id,
@@ -314,7 +349,7 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
       messages.push({
         role: "tool",
         tool_call_id: tc.id,
-        content: output.slice(0, 24000)
+        content: clampHeadTail(output, MAX_TOOL_RESULT_CHARS)
       });
     }
   }
@@ -327,8 +362,10 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
 
   input.onEvent({
     type: "usage.update",
-    inputTokens,
-    outputTokens,
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    cacheReadTokens: usage.cacheReadTokens,
+    cacheWriteTokens: usage.cacheWriteTokens,
     ttftMs,
     durationMs
   });
@@ -343,10 +380,11 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
     text: totalText,
     thinking: totalThinking,
     stopReason,
-    inputTokens,
-    outputTokens,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    cacheReadTokens: usage.cacheReadTokens,
+    cacheWriteTokens: usage.cacheWriteTokens,
+    lastPromptTokens: usage.lastPromptTokens,
     ttftMs,
     durationMs
   };

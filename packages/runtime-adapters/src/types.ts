@@ -5,11 +5,30 @@ export interface ConversationMessage {
   content: string;
 }
 
+export interface AgentToolContext {
+  /** Fires when the owning turn is cancelled or times out; long-running tools must stop promptly. */
+  signal?: AbortSignal;
+}
+
+export interface AgentToolDiffPreview {
+  filePath: string;
+  additions: number;
+  deletions: number;
+  unifiedDiff: string;
+}
+
+export interface AgentToolResult {
+  ok: boolean;
+  output: string;
+  /** Structured preview of a file mutation; adapters forward it to clients as a `diff.preview` event. */
+  diff?: AgentToolDiffPreview;
+}
+
 export interface AgentToolSpec {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
-  execute: (args: Record<string, unknown>) => Promise<{ ok: boolean; output: string }>;
+  execute: (args: Record<string, unknown>, ctx?: AgentToolContext) => Promise<AgentToolResult>;
 }
 
 export interface AdapterRunInput {
@@ -40,6 +59,14 @@ export interface AdapterRunInput {
   onEvent: (event: NormalizedAgentEvent) => void;
 }
 
+/**
+ * Token accounting shared by every adapter. All counters are summed over every model request
+ * issued during the turn (one request per tool round):
+ * - `inputTokens`: prompt tokens billed at the regular input rate (cache hits and cache writes excluded).
+ * - `cacheReadTokens` / `cacheWriteTokens`: prompt tokens served from / written to the provider prompt cache.
+ * - `lastPromptTokens`: full prompt size (input + cache read + cache write) of the final request only,
+ *   i.e. how much of the context window the conversation occupied when the turn ended.
+ */
 export interface AdapterRunResult {
   runtime: RuntimeId;
   runtimeSessionId?: string;
@@ -50,10 +77,47 @@ export interface AdapterRunResult {
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  lastPromptTokens?: number;
   costUsd?: number;
   ttftMs?: number;
   durationMs: number;
   contextWindow?: number;
+}
+
+export interface RequestUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+}
+
+export function emptyRequestUsage(): RequestUsage {
+  return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+}
+
+/**
+ * Accumulates per-request usage snapshots into turn totals. Providers report usage cumulatively
+ * within a single streamed response, so each request is tracked as a snapshot and committed once.
+ */
+export class TurnUsageAccumulator {
+  inputTokens = 0;
+  outputTokens = 0;
+  cacheReadTokens = 0;
+  cacheWriteTokens = 0;
+  lastPromptTokens = 0;
+
+  commitRequest(usage: RequestUsage): void {
+    this.inputTokens += usage.inputTokens;
+    this.outputTokens += usage.outputTokens;
+    this.cacheReadTokens += usage.cacheReadTokens;
+    this.cacheWriteTokens += usage.cacheWriteTokens;
+    const promptTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
+    if (promptTokens > 0) this.lastPromptTokens = promptTokens;
+  }
+}
+
+export function readTokenCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
 }
 
 const EFFORT_TARGET_MAX_TOKENS: Record<EffortLevel, number> = {
@@ -106,4 +170,25 @@ export function summarizeToolArgs(args: Record<string, unknown>): string {
     }
   }
   return JSON.stringify(args).slice(0, 120);
+}
+
+/**
+ * Upper bound for a single tool result forwarded to the model. Sized above the largest
+ * self-limited workspace tool output (`babel_fs_read` at maxChars 64000 plus its truncation
+ * marker) so the per-tool markers are never cut off by this safety net.
+ */
+export const MAX_TOOL_RESULT_CHARS = 72_000;
+
+/**
+ * Bounds text to `maxChars` by keeping the head and the tail and stating exactly how much was
+ * removed in between. Never truncates silently.
+ */
+export function clampHeadTail(text: string, maxChars: number, tailShare = 0.5): string {
+  if (text.length <= maxChars) return text;
+  const budget = Math.max(0, maxChars);
+  const tailChars = Math.min(budget, Math.max(0, Math.floor(budget * tailShare)));
+  const headChars = budget - tailChars;
+  const omitted = text.length - headChars - tailChars;
+  const tail = tailChars > 0 ? text.slice(text.length - tailChars) : "";
+  return `${text.slice(0, headChars)}\n[... ${omitted} chars omitted ...]\n${tail}`;
 }

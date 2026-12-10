@@ -12,6 +12,7 @@ import { createWorkspaceTools, runAgentTurn, type AgentToolSpec } from "@babel-h
 import type { BabelModuleHost } from "@babel-harness/sdk";
 import { evaluateSendPolicy } from "@babel-harness/secret-guard";
 import type { BrowserBridge } from "./browser-bridge.js";
+import { runWithConcurrency } from "./concurrency.js";
 import { getWorkspaceDiff, inspectWorkspaceGit } from "./git-service.js";
 import type { LearningService } from "./learning-service.js";
 import type { LibraryService } from "./library-service.js";
@@ -45,6 +46,22 @@ export function clampPermissionMode(requested: PermissionMode | undefined, ceili
   if (!requested) return ceiling;
   return PERMISSION_RANK[requested] <= PERMISSION_RANK[ceiling] ? requested : ceiling;
 }
+
+/**
+ * Tool calls that never reported a result when their turn stopped are stored as failed, with the
+ * reason, so a persisted transcript never shows a call that is still running.
+ */
+export function sealInterruptedToolCalls(calls: StoredToolCall[], stopReason: "aborted" | "error"): StoredToolCall[] {
+  const cause = stopReason === "aborted" ? "the turn was aborted" : "the turn failed";
+  return calls.map((call) =>
+    call.ok === undefined ? { ...call, ok: false, outputSummary: `Interrupted before completion: ${cause}.` } : call
+  );
+}
+
+/** Subagents of one parallel request that may run at the same time; the rest wait in a queue. */
+export const MAX_CONCURRENT_SUBAGENTS = 6;
+/** Largest parallel fan-out accepted in one request. Larger requests are rejected, never trimmed. */
+export const MAX_SUBAGENTS_PER_REQUEST = 20;
 
 export interface SessionSyncEvent {
   type: "sessions.changed" | "turn.state";
@@ -122,10 +139,14 @@ export interface MessageRecord {
   runtime: RuntimeId | null;
   toolCalls: StoredToolCall[];
   usage: {
+    /** Prompt tokens billed at the regular input rate; cache reads and writes are reported separately. */
     inputTokens?: number;
     outputTokens?: number;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
     durationMs?: number;
     costUsd?: number;
+    /** Provider stop reason, or "aborted" / "error" for a partial reply saved from an interrupted turn. */
     stopReason?: string;
   } | null;
   handoff: HandoffPacket | null;
@@ -491,6 +512,7 @@ export class SessionService {
                 args,
                 workspaceDir: node?.defaultWorkspace ?? options.workspaceDir,
                 allowWrite,
+                allowExec,
                 onProgress: (detail) => {
                   options.onEvent?.({
                     type: "subagent.progress",
@@ -807,7 +829,7 @@ export class SessionService {
         {
           name: "babel_spawn_parallel",
           description:
-            "Spawn multiple specialized Babel subagents IN PARALLEL across different models and optional isolated git worktrees, then return all aggregated results.",
+            `Spawn multiple specialized Babel subagents IN PARALLEL across different models and optional isolated git worktrees, then return all aggregated results. Accepts up to ${MAX_SUBAGENTS_PER_REQUEST} tasks per call; at most ${MAX_CONCURRENT_SUBAGENTS} run at the same time and the rest are queued.`,
           inputSchema: {
             type: "object",
             properties: {
@@ -833,29 +855,45 @@ export class SessionService {
           execute: async (args) => {
             const rawTasks = Array.isArray(args.tasks) ? (args.tasks as Array<Record<string, unknown>>) : [];
             if (rawTasks.length === 0) return { ok: false, output: "No tasks provided to babel_spawn_parallel." };
-            const limited = rawTasks.slice(0, 6);
-            const settled = await Promise.all(
-              limited.map((t) =>
-                this.spawnSubagent({
-                  parentSessionId: options.sessionId,
-                  role: String(t.role ?? "Worker"),
-                  prompt: String(t.prompt ?? ""),
-                  modelHint: typeof t.model === "string" ? t.model : undefined,
-                  fallbackModelId: options.modelId,
-                  workspaceDir: options.workspaceDir,
-                  effort: (typeof t.effort === "string" ? t.effort : options.effort ?? "high") as EffortLevel,
-                  permissionMode: clampPermissionMode(
-                    typeof t.permissionMode === "string" ? (t.permissionMode as PermissionMode) : undefined,
-                    options.permissionMode
-                  ),
-                  nodeId: typeof t.nodeId === "string" ? t.nodeId : options.nodeId ?? "local",
-                  worktree: t.worktree === true,
-                  depth: depth + 1,
-                  signal: options.signal,
-                  onEvent: options.onEvent
-                })
-              )
-            );
+            if (rawTasks.length > MAX_SUBAGENTS_PER_REQUEST) {
+              return {
+                ok: false,
+                output: `babel_spawn_parallel accepts at most ${MAX_SUBAGENTS_PER_REQUEST} tasks per call (received ${rawTasks.length}). No subagent was started. Split the work into smaller batches.`
+              };
+            }
+            const settled = await runWithConcurrency(rawTasks, MAX_CONCURRENT_SUBAGENTS, async (t): Promise<SubagentResult> => {
+              const role = String(t.role ?? "Worker");
+              if (options.signal?.aborted) {
+                return {
+                  ok: false,
+                  sessionId: "",
+                  role,
+                  modelId: typeof t.model === "string" ? t.model : options.modelId ?? "",
+                  runtime: "custom-gateway",
+                  text: "",
+                  error: "Not started: the turn was aborted while this task was queued.",
+                  durationMs: 0
+                };
+              }
+              return this.spawnSubagent({
+                parentSessionId: options.sessionId,
+                role,
+                prompt: String(t.prompt ?? ""),
+                modelHint: typeof t.model === "string" ? t.model : undefined,
+                fallbackModelId: options.modelId,
+                workspaceDir: options.workspaceDir,
+                effort: (typeof t.effort === "string" ? t.effort : options.effort ?? "high") as EffortLevel,
+                permissionMode: clampPermissionMode(
+                  typeof t.permissionMode === "string" ? (t.permissionMode as PermissionMode) : undefined,
+                  options.permissionMode
+                ),
+                nodeId: typeof t.nodeId === "string" ? t.nodeId : options.nodeId ?? "local",
+                worktree: t.worktree === true,
+                depth: depth + 1,
+                signal: options.signal,
+                onEvent: options.onEvent
+              });
+            });
             const allOk = settled.every((r) => r.ok);
             const summary = settled
               .map(
@@ -1025,9 +1063,17 @@ export class SessionService {
     this.activeAborts.set(session.id, ctrl);
     this.emitSync({ type: "turn.state", sessionId: session.id, active: true, detail: modelId });
 
+    const turnStartedAt = Date.now();
     const recordedCalls: StoredToolCall[] = [];
+    let streamedText = "";
+    let streamedThinking = "";
+    let turnCompleted = false;
     const wrappedEvent = (ev: NormalizedAgentEvent) => {
-      if (ev.type === "tool.start") {
+      if (ev.type === "text.delta") {
+        streamedText += ev.text;
+      } else if (ev.type === "thinking.delta") {
+        streamedThinking += ev.text;
+      } else if (ev.type === "tool.start") {
         recordedCalls.push({ callId: ev.callId, name: ev.name, inputSummary: ev.inputSummary });
       } else if (ev.type === "tool.end") {
         const found = recordedCalls.find((c) => c.callId === ev.callId);
@@ -1086,6 +1132,8 @@ export class SessionService {
         enableTools: input.enableTools !== false,
         tools: input.enableTools === false ? [] : tools,
         maxToolRounds: input.maxToolRounds,
+        contextTokens: resolved.contextTokens,
+        maxOutputTokens: resolved.maxOutputTokens,
         baseUrl: resolved.provider?.baseUrl ?? "",
         apiKey: resolved.provider?.apiKey ?? "",
         customHeaders: resolved.provider?.customHeaders,
@@ -1094,6 +1142,7 @@ export class SessionService {
         signal: ctrl.signal,
         onEvent: wrappedEvent
       });
+      turnCompleted = true;
 
       if (result.runtimeSessionId) {
         this.db.prepare("UPDATE sessions SET runtime_session_id = ?, updated_at = ? WHERE id = ?").run(
@@ -1119,6 +1168,8 @@ export class SessionService {
         {
           inputTokens: result.inputTokens,
           outputTokens: result.outputTokens,
+          cacheReadTokens: result.cacheReadTokens,
+          cacheWriteTokens: result.cacheWriteTokens,
           durationMs: result.durationMs,
           costUsd: result.costUsd,
           stopReason: result.stopReason
@@ -1126,12 +1177,73 @@ export class SessionService {
       );
 
       return { message: assistantMsg };
+    } catch (err) {
+      if (!turnCompleted) {
+        this.persistInterruptedTurn({
+          sessionId: session.id,
+          userMessageCreatedAt: now,
+          text: streamedText,
+          thinking: streamedThinking,
+          toolCalls: recordedCalls,
+          modelId,
+          runtime: resolved.runtime,
+          stopReason: ctrl.signal.aborted ? "aborted" : "error",
+          durationMs: Date.now() - turnStartedAt
+        });
+      }
+      throw err;
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);
       if (input.signal) input.signal.removeEventListener("abort", onExternalAbort);
-      this.activeAborts.delete(session.id);
-      this.emitSync({ type: "turn.state", sessionId: session.id, active: false });
+      // abortSession() frees the slot immediately, so a newer turn may already own it: release the
+      // slot and report the session idle only while this turn's controller is still the registered one.
+      if (this.activeAborts.get(session.id) === ctrl) this.activeAborts.delete(session.id);
+      if (!this.activeAborts.has(session.id)) {
+        this.emitSync({ type: "turn.state", sessionId: session.id, active: false });
+      }
       this.emitSync({ type: "sessions.changed", sessionId: session.id });
+    }
+  }
+
+  /**
+   * Stores what an aborted or failed turn produced before it stopped (streamed text, reasoning and
+   * tool activity) as an assistant message whose usage carries stopReason "aborted" or "error".
+   * Persistence failures are swallowed so the caller still receives the original turn error.
+   */
+  private persistInterruptedTurn(input: {
+    sessionId: string;
+    userMessageCreatedAt: string;
+    text: string;
+    thinking: string;
+    toolCalls: StoredToolCall[];
+    modelId: string;
+    runtime: RuntimeId;
+    stopReason: "aborted" | "error";
+    durationMs: number;
+  }): MessageRecord | null {
+    if (!input.text.trim() && !input.thinking.trim() && input.toolCalls.length === 0) return null;
+
+    try {
+      // A newer turn may have started while this one was unwinding. Its messages are already
+      // stored, so the partial reply is dated right after its own prompt to keep the transcript ordered.
+      const row = this.db
+        .prepare("SELECT MAX(created_at) AS latest FROM messages WHERE session_id = ?")
+        .get(input.sessionId) as { latest: string | null } | undefined;
+      const superseded = typeof row?.latest === "string" && row.latest > input.userMessageCreatedAt;
+      const createdAt = superseded ? new Date(Date.parse(input.userMessageCreatedAt) + 1).toISOString() : undefined;
+
+      return this.saveAssistantMessage(
+        input.sessionId,
+        input.text,
+        input.thinking,
+        input.modelId,
+        input.runtime,
+        sealInterruptedToolCalls(input.toolCalls, input.stopReason),
+        { durationMs: input.durationMs, stopReason: input.stopReason },
+        createdAt
+      );
+    } catch {
+      return null;
     }
   }
 
@@ -1337,6 +1449,12 @@ export class SessionService {
     coordinatorSessionId: string | null;
     durationMs: number;
   }> {
+    if (!input.staged && input.workers.length > MAX_SUBAGENTS_PER_REQUEST) {
+      throw new Error(
+        `A parallel swarm accepts at most ${MAX_SUBAGENTS_PER_REQUEST} workers per request (received ${input.workers.length}). No worker was started. Split the goal into smaller swarms.`
+      );
+    }
+
     const startedAt = Date.now();
     const swarmCtrl = new AbortController();
     const onExt = () => swarmCtrl.abort();
@@ -1391,6 +1509,35 @@ export class SessionService {
       return res;
     };
 
+    // A worker still queued when the swarm is aborted is reported as failed instead of being started.
+    const skipQueued = async (w: SwarmWorkerSpec, idx: number): Promise<SubagentResult> => {
+      const res: SubagentResult = {
+        ok: false,
+        sessionId: "",
+        role: w.role,
+        modelId: w.model || input.coordinatorModel || "",
+        runtime: "custom-gateway",
+        text: "",
+        error: "Not started: the swarm was aborted while this worker was queued.",
+        durationMs: 0
+      };
+      input.onEvent({
+        type: "worker.done",
+        index: idx,
+        role: w.role,
+        ok: false,
+        modelId: res.modelId,
+        sessionId: res.sessionId,
+        branch: null,
+        worktreeDir: null,
+        worktreeDiff: null,
+        usage: null,
+        durationMs: 0,
+        preview: res.error
+      });
+      return res;
+    };
+
     try {
       let results: SubagentResult[] = [];
       if (input.staged) {
@@ -1405,9 +1552,10 @@ export class SessionService {
           }
         }
       } else {
-        // Bounded concurrency parallel fan-out (max 6 concurrent workers)
-        const capped = input.workers.slice(0, 6);
-        results = await Promise.all(capped.map((w, idx) => runOne(w, idx)));
+        // Parallel fan-out: every worker runs, at most MAX_CONCURRENT_SUBAGENTS at a time.
+        results = await runWithConcurrency(input.workers, MAX_CONCURRENT_SUBAGENTS, (w, idx) =>
+          swarmCtrl.signal.aborted ? skipQueued(w, idx) : runOne(w, idx)
+        );
       }
 
       let synthesis: string | null = null;
@@ -1483,17 +1631,28 @@ export class SessionService {
     modelId: string,
     runtime: RuntimeId,
     toolCalls: StoredToolCall[],
-    usage: MessageRecord["usage"]
+    usage: MessageRecord["usage"],
+    createdAtOverride?: string
   ): MessageRecord {
     const id = `msg_${crypto.randomBytes(6).toString("hex")}`;
-    const createdAt = new Date().toISOString();
+    const savedAt = new Date().toISOString();
     this.db
       .prepare(`
         INSERT INTO messages (id, session_id, role, content, thinking, model_id, runtime, tool_calls_json, usage_json, created_at)
         VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)
       `)
-      .run(id, sessionId, content, thinking, modelId, runtime, JSON.stringify(toolCalls), JSON.stringify(usage), createdAt);
-    this.db.prepare("UPDATE sessions SET updated_at = ? WHERE id = ?").run(createdAt, sessionId);
+      .run(
+        id,
+        sessionId,
+        content,
+        thinking,
+        modelId,
+        runtime,
+        JSON.stringify(toolCalls),
+        JSON.stringify(usage),
+        createdAtOverride ?? savedAt
+      );
+    this.db.prepare("UPDATE sessions SET updated_at = ? WHERE id = ?").run(savedAt, sessionId);
     return this.listMessages(sessionId).find((m) => m.id === id)!;
   }
 
@@ -1525,6 +1684,8 @@ export class SessionService {
       effort: "high",
       permissionMode: "review",
       enableTools: false,
+      contextTokens: resolved.contextTokens,
+      maxOutputTokens: resolved.maxOutputTokens,
       baseUrl: resolved.provider?.baseUrl ?? "",
       apiKey: resolved.provider?.apiKey ?? "",
       customHeaders: resolved.provider?.customHeaders,
@@ -1545,6 +1706,8 @@ export class SessionService {
         {
           inputTokens: res.inputTokens,
           outputTokens: res.outputTokens,
+          cacheReadTokens: res.cacheReadTokens,
+          cacheWriteTokens: res.cacheWriteTokens,
           durationMs: res.durationMs,
           costUsd: res.costUsd,
           stopReason: res.stopReason
@@ -1648,6 +1811,8 @@ export class SessionService {
       permissionMode: input.permissionMode,
       enableTools: true,
       tools,
+      contextTokens: resolved.contextTokens,
+      maxOutputTokens: resolved.maxOutputTokens,
       baseUrl: resolved.provider?.baseUrl ?? "",
       apiKey: resolved.provider?.apiKey ?? "",
       customHeaders: resolved.provider?.customHeaders,

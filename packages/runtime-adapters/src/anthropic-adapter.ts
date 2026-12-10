@@ -1,11 +1,18 @@
 import { fetchWithTls } from "./tls-fetch.js";
 import {
+  MAX_TOOL_RESULT_CHARS,
+  TurnUsageAccumulator,
+  clampHeadTail,
+  emptyRequestUsage,
   extractLowerMaxTokensCeiling,
+  readTokenCount,
   resolveMaxOutputTokens,
   summarizeToolArgs,
   type AdapterRunInput,
   type AdapterRunResult,
-  type AgentToolSpec
+  type AgentToolDiffPreview,
+  type AgentToolSpec,
+  type RequestUsage
 } from "./types.js";
 
 interface AnthropicMessage {
@@ -19,14 +26,24 @@ interface PendingToolCall {
   jsonBuffer: string;
 }
 
+/**
+ * Usage arrives in `message_start` and again, cumulatively, in `message_delta`. Taking the
+ * maximum per field keeps one request's snapshot correct whichever event carries each counter.
+ */
+function mergeAnthropicUsage(target: RequestUsage, usage: Record<string, unknown>): void {
+  target.inputTokens = Math.max(target.inputTokens, readTokenCount(usage.input_tokens) ?? 0);
+  target.outputTokens = Math.max(target.outputTokens, readTokenCount(usage.output_tokens) ?? 0);
+  target.cacheReadTokens = Math.max(target.cacheReadTokens, readTokenCount(usage.cache_read_input_tokens) ?? 0);
+  target.cacheWriteTokens = Math.max(target.cacheWriteTokens, readTokenCount(usage.cache_creation_input_tokens) ?? 0);
+}
+
 export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
   const startedAt = Date.now();
   let firstTokenAt: number | undefined;
   let totalText = "";
   let totalThinking = "";
   let stopReason = "end_turn";
-  let inputTokens = 0;
-  let outputTokens = 0;
+  const usage = new TurnUsageAccumulator();
 
   const activeTools = input.enableTools === false ? [] : (input.tools ?? []);
   const toolMap = new Map<string, AgentToolSpec>(activeTools.map((t) => [t.name, t]));
@@ -138,6 +155,7 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
     }
 
     let roundText = "";
+    const requestUsage = emptyRequestUsage();
     const pendingToolsByIndex = new Map<number, PendingToolCall>();
     const completedToolCalls: Array<{ id: string; name: string; input: Record<string, unknown> }> = [];
 
@@ -163,8 +181,7 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
       if (ev.type === "message_start" && ev.message && typeof ev.message === "object") {
         const m = ev.message as Record<string, unknown>;
         if (m.usage && typeof m.usage === "object") {
-          const u = m.usage as Record<string, unknown>;
-          if (typeof u.input_tokens === "number") inputTokens += u.input_tokens;
+          mergeAnthropicUsage(requestUsage, m.usage as Record<string, unknown>);
         }
         return;
       }
@@ -230,8 +247,7 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
           if (typeof d.stop_reason === "string") stopReason = d.stop_reason;
         }
         if (ev.usage && typeof ev.usage === "object") {
-          const u = ev.usage as Record<string, unknown>;
-          if (typeof u.output_tokens === "number") outputTokens += u.output_tokens;
+          mergeAnthropicUsage(requestUsage, ev.usage as Record<string, unknown>);
         }
       }
     };
@@ -253,6 +269,7 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
     } finally {
       await reader.cancel().catch(() => {});
     }
+    usage.commitRequest(requestUsage);
 
     if (completedToolCalls.length === 0) {
       completedNormally = true;
@@ -282,17 +299,22 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
       const spec = toolMap.get(tc.name);
       let ok = false;
       let output = `Unknown tool: ${tc.name}`;
+      let diffPreview: AgentToolDiffPreview | undefined;
       if (spec) {
         try {
-          const resTool = await spec.execute(tc.input);
+          const resTool = await spec.execute(tc.input, { signal: input.signal });
           ok = resTool.ok;
           output = resTool.output;
+          diffPreview = resTool.diff;
         } catch (err) {
           ok = false;
           output = err instanceof Error ? err.message : String(err);
         }
       }
 
+      if (diffPreview) {
+        input.onEvent({ type: "diff.preview", ...diffPreview });
+      }
       input.onEvent({
         type: "tool.end",
         callId: tc.id,
@@ -306,7 +328,7 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
         type: "tool_result",
         tool_use_id: tc.id,
         is_error: !ok,
-        content: output.slice(0, 24000)
+        content: clampHeadTail(output, MAX_TOOL_RESULT_CHARS)
       });
     }
 
@@ -321,8 +343,10 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
 
   input.onEvent({
     type: "usage.update",
-    inputTokens,
-    outputTokens,
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    cacheReadTokens: usage.cacheReadTokens,
+    cacheWriteTokens: usage.cacheWriteTokens,
     ttftMs,
     durationMs
   });
@@ -337,10 +361,11 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
     text: totalText,
     thinking: totalThinking,
     stopReason,
-    inputTokens,
-    outputTokens,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    cacheReadTokens: usage.cacheReadTokens,
+    cacheWriteTokens: usage.cacheWriteTokens,
+    lastPromptTokens: usage.lastPromptTokens,
     ttftMs,
     durationMs
   };

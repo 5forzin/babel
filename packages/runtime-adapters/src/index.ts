@@ -8,9 +8,15 @@ export * from "./anthropic-adapter.js";
 export * from "./openai-adapter.js";
 export * from "./cli-adapters.js";
 export * from "./workspace-tools.js";
+export * from "./text-edit.js";
 export * from "./tls-fetch.js";
 
 export async function runAgentTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+  if (input.runtime === "codex" || input.runtime === "opencode") {
+    throw new Error(
+      `Runtime "${input.runtime}" is not supported yet. Select a model served by the Claude Code CLI, the Anthropic API, or an OpenAI-compatible endpoint.`
+    );
+  }
   if (input.protocol === "cli" || input.runtime === "claude-code") {
     return runClaudeCliTurn(input);
   }

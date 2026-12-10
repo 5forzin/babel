@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -16,18 +18,59 @@ export interface DaemonConfig {
   trustWorkspaceModules?: boolean;
 }
 
+export const DAEMON_TOKEN_FILE = "daemon.token";
+
+function readTokenFile(tokenPath: string): string {
+  try {
+    return fs.readFileSync(tokenPath, "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Returns the stable daemon token stored in `<babelHomeDir>/daemon.token`, creating it with a
+ * random value on first use. The file is created with mode 0o600 and is never rewritten while it
+ * holds a token, so Desktop, the CLI and the Vite dev proxy can share one credential across restarts.
+ */
+export function loadOrCreateDaemonToken(babelHomeDir: string): string {
+  const tokenPath = path.join(babelHomeDir, DAEMON_TOKEN_FILE);
+  const existing = readTokenFile(tokenPath);
+  if (existing) return existing;
+
+  fs.mkdirSync(babelHomeDir, { recursive: true });
+  const token = crypto.randomBytes(32).toString("hex");
+  try {
+    fs.writeFileSync(tokenPath, `${token}\n`, { mode: 0o600, flag: "wx" });
+    return token;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+  }
+
+  // Another process created the file first, or an empty file was left behind.
+  const concurrent = readTokenFile(tokenPath);
+  if (concurrent) return concurrent;
+  fs.writeFileSync(tokenPath, `${token}\n`, { mode: 0o600 });
+  return token;
+}
+
 export function loadDaemonConfig(overrides?: Partial<DaemonConfig>): DaemonConfig {
   const home = process.env.BABEL_HOME?.trim() || path.join(os.homedir(), ".babel");
+  const babelHomeDir = overrides?.babelHomeDir ?? home;
+  // The daemon never runs without a token: an explicit override wins, then BABEL_TOKEN, then the
+  // persisted token (created on first use).
+  const authToken =
+    overrides?.authToken?.trim() || process.env.BABEL_TOKEN?.trim() || loadOrCreateDaemonToken(babelHomeDir);
   return {
     port: overrides?.port ?? Number(process.env.PORT || 8780),
     bindHost: overrides?.bindHost ?? (process.env.BIND_HOST?.trim() || "127.0.0.1"),
-    babelHomeDir: overrides?.babelHomeDir ?? home,
+    babelHomeDir,
     sqlitePath: overrides?.sqlitePath ?? (process.env.SQLITE_PATH?.trim() || path.join(home, "babel.sqlite")),
     vaultKeyPath: overrides?.vaultKeyPath ?? path.join(home, "vault.key"),
     userModulesDir: overrides?.userModulesDir ?? path.join(home, "modules"),
     defaultWorkspaceDir: overrides?.defaultWorkspaceDir ?? (process.env.BABEL_WORKSPACE?.trim() || process.cwd()),
     staticDir: overrides?.staticDir !== undefined ? overrides.staticDir : (process.env.STATIC_DIR?.trim() || null),
-    authToken: overrides?.authToken ?? (process.env.BABEL_TOKEN?.trim() || ""),
+    authToken,
     appVersion: overrides?.appVersion ?? "0.1.0",
     embedded: overrides?.embedded ?? false,
     trustWorkspaceModules: overrides?.trustWorkspaceModules ?? process.env.BABEL_TRUST_WORKSPACE === "1"
