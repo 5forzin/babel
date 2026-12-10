@@ -416,6 +416,51 @@ export const HandoffPacketSchema = z.object({
 });
 export type HandoffPacket = z.infer<typeof HandoffPacketSchema>;
 
+/**
+ * Answer to a permission request: allow this call once, allow it and remember the approval for the
+ * rest of the session, or refuse it.
+ */
+export const PermissionDecisionSchema = z.enum(["allow", "always", "deny"]);
+export type PermissionDecision = z.infer<typeof PermissionDecisionSchema>;
+
+/** Body of `POST /api/sessions/:id/permissions/:requestId`. */
+export const PermissionResolutionSchema = z.object({
+  decision: PermissionDecisionSchema,
+  /** Shown to the model when the call is refused. */
+  reason: z.string().max(2000).optional()
+});
+export type PermissionResolution = z.infer<typeof PermissionResolutionSchema>;
+
+/**
+ * A tool call that waits for a person to approve it. Announced by a `permission.request` event and
+ * listed by `GET /api/sessions/:id/permissions` until it is answered or its turn ends.
+ */
+export interface PendingPermissionRequest {
+  requestId: string;
+  sessionId: string;
+  /** Name of the tool as the runtime knows it, for example `babel_shell_exec` or `Bash`. */
+  toolName: string;
+  /** One line that identifies the call: the command, or the path of the file. */
+  inputSummary: string;
+  /** Longer preview of the call, when there is more to show than the summary. */
+  detail?: string;
+  /** False when the call must be approved every time, as for a compound shell command. */
+  canAlwaysAllow: boolean;
+  createdAt: string;
+}
+
+/**
+ * Options of a turn request (`POST /api/sessions/:id/turns`) that concern permission prompts.
+ */
+export interface TurnPermissionOptions {
+  /**
+   * True when the client shows permission requests to a person and answers them. Defaults to
+   * false: a call that needs approval is then refused at once, so a turn nobody watches (a headless
+   * run, an automation, an external MCP client) never waits for an answer.
+   */
+  interactivePermissions?: boolean;
+}
+
 export type NormalizedAgentEvent =
   | { type: "session.init"; sessionId: string; runtimeSessionId?: string; runtime: RuntimeId; model: string; nodeId?: string; tools?: string[] }
   | { type: "status"; status: "connecting" | "thinking" | "streaming" | "running_tool" | "idle"; detail?: string }
@@ -427,6 +472,8 @@ export type NormalizedAgentEvent =
   | { type: "diff.preview"; filePath: string; additions: number; deletions: number; unifiedDiff: string }
   | { type: "usage.update"; inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number; costUsd?: number; ttftMs?: number; durationMs?: number; contextWindow?: number }
   | { type: "turn.complete"; stopReason: string; resultText?: string; runtimeSessionId?: string; structuredOutput?: unknown }
+  | { type: "permission.request"; requestId: string; sessionId: string; toolName: string; inputSummary: string; detail?: string; canAlwaysAllow: boolean }
+  | { type: "permission.resolved"; requestId: string; sessionId: string; decision: PermissionDecision }
   | { type: "error"; code: string; message: string; recoverable: boolean };
 
 /**

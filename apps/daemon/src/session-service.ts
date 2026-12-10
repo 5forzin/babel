@@ -17,7 +17,8 @@ import {
   mcpToolName,
   resolveGuardrailRuntimeKind,
   runAgentTurn,
-  type AgentToolSpec
+  type AgentToolSpec,
+  type ToolExecutionHooks
 } from "@babel-harness/runtime-adapters";
 import type { BabelModuleHost } from "@babel-harness/sdk";
 import { evaluateSendPolicy } from "@babel-harness/secret-guard";
@@ -28,6 +29,14 @@ import type { LearningService } from "./learning-service.js";
 import type { LibraryService } from "./library-service.js";
 import type { TurnBridgeHandle, TurnBridgeProvider } from "./mcp-server.js";
 import type { NodeHubService } from "./node-hub.js";
+import {
+  GATED_BABEL_TOOLS,
+  PERMISSION_PROMPT_TOOL_NAME,
+  PermissionGateService,
+  REMOTE_SPAWN_TOOL_NAME,
+  createPermissionPromptTool,
+  type PermissionRoute
+} from "./permission-gate.js";
 import type { ProjectService } from "./project-service.js";
 import type { ProviderRegistry } from "./provider-registry.js";
 import type { TerminalService } from "./terminal-service.js";
@@ -184,6 +193,16 @@ interface TurnToolSetup {
   surface: ToolSurface;
   /** The bridge opened for the turn. Whoever receives it closes it when the turn ends. */
   bridge: TurnBridgeHandle | null;
+  /** Name of the bridge tool that answers the permission prompts of the turn, when one is registered. */
+  permissionPromptTool: string | null;
+}
+
+/**
+ * The route under which a subagent asks for approval: the session of the turn that started it,
+ * with the subagent named as the origin of the request.
+ */
+function subagentPermissionRoute(route: PermissionRoute | null | undefined, role: string): PermissionRoute | undefined {
+  return route ? { ...route, requestedBy: `subagent "${role}"` } : undefined;
 }
 
 /** True for a model whose turns `runAgentTurn` hands to the Claude CLI. */
@@ -199,7 +218,8 @@ function nativeToolSetup(tools: AgentToolSpec[]): TurnToolSetup {
     adapterTools: tools,
     activeToolNames: tools.map((tool) => tool.name),
     surface: { kind: "native" },
-    bridge: null
+    bridge: null,
+    permissionPromptTool: null
   };
 }
 
@@ -235,7 +255,12 @@ export class SessionService {
     private readonly projects?: ProjectService,
     private readonly onSyncEvent?: (ev: SessionSyncEvent) => void,
     /** Opens the MCP bridge of a Claude CLI turn. Without it such a turn has no Babel tools. */
-    private readonly turnBridges?: TurnBridgeProvider
+    private readonly turnBridges?: TurnBridgeProvider,
+    /**
+     * Decides which tool calls need approval and asks for it. A service that is given no gate
+     * keeps one of its own, so the permission modes are enforced however the service was built.
+     */
+    private readonly permissions: PermissionGateService = new PermissionGateService()
   ) {}
 
   getActiveSessionIds(): string[] {
@@ -506,6 +531,8 @@ export class SessionService {
 
   deleteSession(id: string): boolean {
     this.abortSession(id);
+    // Approvals given for the session end with it, and so does whatever it still waited for.
+    this.permissions.clearSession(id);
     const ok = this.db.prepare("DELETE FROM sessions WHERE id = ?").run(id).changes > 0;
     if (ok) this.emitSync({ type: "sessions.changed", sessionId: id });
     return ok;
@@ -644,9 +671,17 @@ export class SessionService {
      * CLI): the file and shell tools are then left out and only Babel's other tools are returned.
      */
     includeWorkspaceTools?: boolean;
+    /**
+     * Where the subagents started through these tools ask for approval. Without it nobody can be
+     * asked on their behalf, and what they would have asked about is refused.
+     */
+    permissionRoute?: PermissionRoute | null;
   }): AgentToolSpec[] {
-    const allowWrite = options.permissionMode === "auto" || options.permissionMode === "full";
-    const allowExec = options.permissionMode === "auto" || options.permissionMode === "full";
+    // Only a review turn is left without the tools that change files or run commands. Below full
+    // mode the permission gate decides call by call, through the `beforeToolExecute` hook of the
+    // turn: whoever executes these tools has to run them with the hooks of `createPermissionHooks`.
+    const allowWrite = options.permissionMode !== "review";
+    const allowExec = options.permissionMode !== "review";
     const targetNodeId = options.nodeId && options.nodeId !== "local" ? options.nodeId : null;
     const baseWorkspaceTools =
       options.includeWorkspaceTools === false
@@ -887,9 +922,10 @@ export class SessionService {
             required: ["role", "prompt"]
           },
           execute: async (args, ctx) => {
+            const role = String(args.role ?? "Specialist");
             const res = await this.spawnSubagent({
               parentSessionId: options.sessionId,
-              role: String(args.role ?? "Specialist"),
+              role,
               prompt: String(args.prompt ?? ""),
               modelHint: typeof args.model === "string" ? args.model : undefined,
               fallbackModelId: options.modelId,
@@ -904,7 +940,8 @@ export class SessionService {
               depth: depth + 1,
               // The signal of the call also fires when this call alone is cancelled.
               signal: ctx?.signal ?? options.signal,
-              onEvent: options.onEvent
+              onEvent: options.onEvent,
+              permissionRoute: subagentPermissionRoute(options.permissionRoute, role)
             });
             const meta = [
               `Subagent: ${res.role} (${res.modelId})`,
@@ -987,7 +1024,8 @@ export class SessionService {
                 worktree: t.worktree === true,
                 depth: depth + 1,
                 signal,
-                onEvent: options.onEvent
+                onEvent: options.onEvent,
+                permissionRoute: subagentPermissionRoute(options.permissionRoute, role)
               });
             });
             const allOk = settled.every((r) => r.ok);
@@ -1051,12 +1089,19 @@ export class SessionService {
     signal: AbortSignal;
     onEvent: (ev: NormalizedAgentEvent) => void;
     knowledgeSourceIds?: string[];
+    /** Hooks of the turn; they guard every Babel tool the CLI calls over the bridge. */
+    toolHooks: ToolExecutionHooks;
+    /** Where the turn asks for approval, or null when nobody can be asked. */
+    permissionRoute: PermissionRoute | null;
+    /** Fires when the turn has ended, however it ended. */
+    turnEnded: AbortSignal;
   }): TurnToolSetup {
     const withoutBabelTools: TurnToolSetup = {
       adapterTools: [],
       activeToolNames: [],
       surface: { kind: "none" },
-      bridge: null
+      bridge: null,
+      permissionPromptTool: null
     };
     if (!options.enableTools || !this.turnBridges) return withoutBabelTools;
 
@@ -1071,7 +1116,8 @@ export class SessionService {
       signal: options.signal,
       onEvent: options.onEvent,
       knowledgeSourceIds: options.knowledgeSourceIds,
-      includeWorkspaceTools: false
+      includeWorkspaceTools: false,
+      permissionRoute: options.permissionRoute
     });
     const bridge = this.turnBridges.open({
       sessionId: options.turnSessionId,
@@ -1083,16 +1129,72 @@ export class SessionService {
       subagentDepth: options.subagentDepth,
       tools: bridgeTools,
       onEvent: options.onEvent,
-      signal: options.signal
+      signal: options.signal,
+      toolHooks: options.toolHooks
     });
     // No endpoint the CLI could reach, for example while the daemon is not listening on loopback.
     if (!bridge) return withoutBabelTools;
+
+    // The CLI asks before it runs one of its built-in tools only in the modes that ask, and only
+    // when a client answers. The prompt tool belongs to the bridge alone: it is not among the
+    // tools the model is told about, and the CLI is started with it denied as a model tool.
+    const asksForApproval = options.permissionMode === "ask" || options.permissionMode === "auto";
+    let permissionPromptTool: string | null = null;
+    if (options.permissionRoute && asksForApproval) {
+      bridge.registerTool(
+        createPermissionPromptTool({
+          gate: this.permissions,
+          sessionId: options.permissionRoute.sessionId,
+          permissionMode: options.permissionMode,
+          requestedBy: options.permissionRoute.requestedBy,
+          signal: options.turnEnded,
+          emit: options.permissionRoute.emit
+        })
+      );
+      permissionPromptTool = PERMISSION_PROMPT_TOOL_NAME;
+    }
 
     return {
       adapterTools: [],
       activeToolNames: bridgeTools.map((tool) => tool.name),
       surface: { kind: "mcp", serverName: bridge.serverName },
-      bridge
+      bridge,
+      permissionPromptTool
+    };
+  }
+
+  /**
+   * The hooks under which the tools of one turn run. Every call to a tool that changes files or
+   * runs a command passes the permission gate first; the gate allows it, asks over `route`, or
+   * refuses it when `route` is null and nobody can be asked.
+   */
+  private createPermissionHooks(options: {
+    /** Session the turn runs in; the approvals remembered for it apply when nobody is asked. */
+    sessionId: string;
+    permissionMode: PermissionMode;
+    /** Node the workspace tools of the turn run on. */
+    nodeId: string;
+    route: PermissionRoute | null;
+    /** Fires when the turn has ended, however it ended; a request still open is then cancelled. */
+    turnEnded: AbortSignal;
+  }): ToolExecutionHooks {
+    const remoteNodeId = options.nodeId && options.nodeId !== "local" ? options.nodeId : undefined;
+    return {
+      beforeToolExecute: ({ call, signal }) => {
+        if (!GATED_BABEL_TOOLS.has(call.name)) return undefined;
+        return this.permissions.authorize({
+          sessionId: options.route?.sessionId ?? options.sessionId,
+          permissionMode: options.permissionMode,
+          interactive: options.route !== null,
+          toolName: call.name,
+          args: call.args,
+          // babel_remote_spawn names its own node; the other gated tools run where the turn does.
+          remoteNodeId: call.name === REMOTE_SPAWN_TOOL_NAME ? undefined : remoteNodeId,
+          requestedBy: options.route?.requestedBy,
+          signal: signal ? AbortSignal.any([signal, options.turnEnded]) : options.turnEnded,
+          emit: options.route?.emit
+        });
+      }
     };
   }
 
@@ -1200,6 +1302,16 @@ export class SessionService {
     maxBudgetUsd?: number;
     /** Cap on the turn's total tokens; enforced by the HTTP runtimes. */
     maxBudgetTokens?: number;
+    /**
+     * True when the client that started the turn shows permission requests to a person and answers
+     * them. Otherwise a call that needs approval is refused at once and the turn never waits.
+     */
+    interactivePermissions?: boolean;
+    /**
+     * Set for the turn of a subagent whose approvals are asked in another session: the one of the
+     * turn that started it. Takes precedence over `interactivePermissions`.
+     */
+    permissionRoute?: PermissionRoute;
     signal?: AbortSignal;
     onEvent: (event: NormalizedAgentEvent) => void;
   }): Promise<{ message: MessageRecord }> {
@@ -1298,6 +1410,20 @@ export class SessionService {
       input.onEvent(ev);
     };
 
+    // Requests for approval are shown in this session, or in the one a subagent was started from.
+    const permissionRoute: PermissionRoute | null =
+      input.permissionRoute ??
+      (input.interactivePermissions === true ? { sessionId: session.id, emit: wrappedEvent } : null);
+    // Aborted when the turn is over, so that no request for approval outlives it.
+    const turnEnded = new AbortController();
+    const toolHooks = this.createPermissionHooks({
+      sessionId: session.id,
+      permissionMode,
+      nodeId,
+      route: permissionRoute,
+      turnEnded: turnEnded.signal
+    });
+
     try {
       const toolSetup = isCliRuntime
         ? this.prepareCliTurnTools({
@@ -1310,7 +1436,10 @@ export class SessionService {
             permissionMode,
             subagentDepth: input.subagentDepth ?? 0,
             signal: ctrl.signal,
-            onEvent: wrappedEvent
+            onEvent: wrappedEvent,
+            toolHooks,
+            permissionRoute,
+            turnEnded: turnEnded.signal
           })
         : nativeToolSetup(
             this.buildAgentTools({
@@ -1322,7 +1451,8 @@ export class SessionService {
               permissionMode,
               subagentDepth: input.subagentDepth ?? 0,
               signal: ctrl.signal,
-              onEvent: wrappedEvent
+              onEvent: wrappedEvent,
+              permissionRoute
             })
           );
       bridge = toolSetup.bridge;
@@ -1365,7 +1495,15 @@ export class SessionService {
         outputSchema: input.outputSchema,
         maxBudgetUsd: input.maxBudgetUsd,
         maxBudgetTokens: input.maxBudgetTokens,
-        mcpBridge: bridge ? { url: bridge.url, token: bridge.token, serverName: bridge.serverName } : undefined,
+        toolHooks,
+        mcpBridge: bridge
+          ? {
+              url: bridge.url,
+              token: bridge.token,
+              serverName: bridge.serverName,
+              ...(toolSetup.permissionPromptTool ? { permissionPromptTool: toolSetup.permissionPromptTool } : {})
+            }
+          : undefined,
         signal: ctrl.signal,
         onEvent: wrappedEvent
       });
@@ -1424,6 +1562,7 @@ export class SessionService {
     } finally {
       // The bridge token dies with the turn, however the turn ended.
       bridge?.close();
+      turnEnded.abort();
       if (timeoutHandle) clearTimeout(timeoutHandle);
       if (input.signal) input.signal.removeEventListener("abort", onExternalAbort);
       // abortSession() frees the slot immediately, so a newer turn may already own it: release the
@@ -1496,6 +1635,11 @@ export class SessionService {
     depth?: number;
     signal?: AbortSignal;
     onEvent?: (ev: NormalizedAgentEvent) => void;
+    /**
+     * Where the subagent asks for approval: the session of the turn that started it. Without it the
+     * subagent runs unattended and what it would have asked about is refused.
+     */
+    permissionRoute?: PermissionRoute;
   }): Promise<SubagentResult> {
     const startedAt = Date.now();
     const taskId = `sa_${crypto.randomBytes(4).toString("hex")}`;
@@ -1569,6 +1713,7 @@ export class SessionService {
         maxToolRounds: input.maxToolRounds,
         timeoutMs: input.timeoutMs,
         subagentDepth: input.depth ?? 1,
+        permissionRoute: input.permissionRoute,
         signal: input.signal,
         onEvent: (ev) => {
           if (ev.type === "tool.start") {
@@ -2025,6 +2170,15 @@ export class SessionService {
 
     const workspaceDir = input.workspaceDir || process.cwd();
     const runSessionId = `auto_${crypto.randomBytes(4).toString("hex")}`;
+    // Nobody watches an automation: a call that needs approval in its mode is refused at once.
+    const turnEnded = new AbortController();
+    const toolHooks = this.createPermissionHooks({
+      sessionId: runSessionId,
+      permissionMode: input.permissionMode,
+      nodeId: input.nodeId,
+      route: null,
+      turnEnded: turnEnded.signal
+    });
     const toolSetup = isCliRuntime
       ? this.prepareCliTurnTools({
           enableTools: true,
@@ -2037,7 +2191,10 @@ export class SessionService {
           // Nothing aborts an automation run; its bridge only needs a signal to follow.
           signal: new AbortController().signal,
           onEvent: () => {},
-          knowledgeSourceIds: input.knowledgeSourceIds
+          knowledgeSourceIds: input.knowledgeSourceIds,
+          toolHooks,
+          permissionRoute: null,
+          turnEnded: turnEnded.signal
         })
       : nativeToolSetup(
           this.buildAgentTools({
@@ -2078,6 +2235,7 @@ export class SessionService {
         customHeaders: resolved.provider?.customHeaders,
         caCertPath: resolved.provider?.caCertPath ?? undefined,
         allowInsecureTls: resolved.provider?.allowInsecureTls,
+        toolHooks,
         mcpBridge: bridge ? { url: bridge.url, token: bridge.token, serverName: bridge.serverName } : undefined,
         onEvent: () => {}
       });
@@ -2085,6 +2243,7 @@ export class SessionService {
       return { ok: true, outputText: result.text };
     } finally {
       bridge?.close();
+      turnEnded.abort();
     }
   }
 }

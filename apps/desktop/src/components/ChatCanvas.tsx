@@ -1,4 +1,4 @@
-import type { CatalogModel } from "@babel-harness/contracts";
+import type { CatalogModel, PermissionDecision } from "@babel-harness/contracts";
 import {
   ArrowRightLeft,
   BookmarkCheck,
@@ -10,10 +10,12 @@ import {
   MoreHorizontal,
   Scale,
   Server,
+  ShieldAlert,
   X
 } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { formatDuration, formatModelShortName, formatTokens, type MessageRecord, type StoredToolCall } from "../lib/api";
+import { pendingPermissionsFor, type PendingPermission } from "../lib/permissions";
 import { useBabelStore } from "../store/useBabelStore";
 import { Composer } from "./Composer";
 import { MarkdownView } from "./MarkdownView";
@@ -143,6 +145,65 @@ function ToolCallLine({ call, running }: { call: StoredToolCall; running: boolea
           {call.outputSummary}
         </pre>
       )}
+    </div>
+  );
+}
+
+const PERMISSION_QUIET_BUTTON =
+  "flex h-8 items-center rounded-ctl px-3 text-[13px] text-ink-2 transition-colors hover:bg-hover hover:text-ink-1 disabled:cursor-default disabled:opacity-50";
+
+/** A tool call that waits for approval, with the answers the person can give. */
+function PermissionCard({ request }: { request: PendingPermission }) {
+  const resolvePermission = useBabelStore((s) => s.resolvePermission);
+  const [sending, setSending] = useState(false);
+
+  const answer = (decision: PermissionDecision) => {
+    if (sending) return;
+    setSending(true);
+    void resolvePermission(request.sessionId, request.requestId, decision).finally(() => setSending(false));
+  };
+
+  return (
+    <div
+      role="group"
+      aria-label={`Permission request for ${request.toolName || "a tool"}`}
+      className="anim-msg-in rounded-card border border-hairline bg-surface-2 p-3 shadow-capsule"
+    >
+      <div className="flex items-center gap-2 text-[13px] leading-[18px]">
+        <ShieldAlert className="h-4 w-4 shrink-0 text-warning" strokeWidth={1.6} />
+        <span className="shrink-0 font-medium text-ink-1">Permission required</span>
+        <span className="truncate text-[12px] text-ink-3">{request.toolName || "Unnamed tool"}</span>
+      </div>
+
+      <div className="mt-2 overflow-hidden rounded-ctl border border-hairline bg-canvas text-[12px] leading-[18px]">
+        <div className="max-h-24 overflow-auto px-3 py-2 text-ink-1 whitespace-pre-wrap break-words">
+          {request.inputSummary || "No preview available."}
+        </div>
+        {request.detail && (
+          <pre className="max-h-40 overflow-auto border-t border-hairline px-3 py-2 text-ink-2 whitespace-pre-wrap break-words">
+            {request.detail}
+          </pre>
+        )}
+      </div>
+
+      <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+        <button type="button" disabled={sending} onClick={() => answer("deny")} className={PERMISSION_QUIET_BUTTON}>
+          Deny
+        </button>
+        {request.canAlwaysAllow && (
+          <button type="button" disabled={sending} onClick={() => answer("always")} className={PERMISSION_QUIET_BUTTON}>
+            Always (Session)
+          </button>
+        )}
+        <button
+          type="button"
+          disabled={sending}
+          onClick={() => answer("allow")}
+          className="flex h-8 items-center rounded-ctl bg-cta-bg px-3 text-[13px] font-medium text-cta-fg transition-colors hover:bg-cta-hover disabled:cursor-default disabled:opacity-50"
+        >
+          Allow
+        </button>
+      </div>
     </div>
   );
 }
@@ -323,6 +384,7 @@ export function ChatCanvas() {
   const activeSessionId = useBabelStore((s) => s.activeSessionId);
   const messages = useBabelStore((s) => s.messages);
   const streaming = useBabelStore((s) => s.streaming);
+  const pendingPermissions = useBabelStore((s) => pendingPermissionsFor(s.permissions, s.activeSessionId));
   const showMetrics = useBabelStore((s) => s.showMetrics);
   const workspaceGit = useBabelStore((s) => s.workspaceGit);
   const errorBanner = useBabelStore((s) => s.errorBanner);
@@ -335,14 +397,14 @@ export function ChatCanvas() {
   const rememberRule = useBabelStore((s) => s.rememberRule);
 
   const scrollRef = useRef<HTMLDivElement>(null);
-  const isEmpty = messages.length === 0 && !streaming.active;
+  const isEmpty = messages.length === 0 && !streaming.active && pendingPermissions.length === 0;
   const changedCount = workspaceGit?.changedFiles.length ?? 0;
   const emptyHeading = useMemo(() => pickGreetingForNow(), [activeSessionId, isEmpty]);
 
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, streaming.text.length, streaming.toolCalls.length]);
+  }, [messages.length, streaming.text.length, streaming.toolCalls.length, pendingPermissions.length]);
 
   const handleSaveCode = (lang: string, code: string) => {
     const firstLine = code.split("\n").find((l) => /(?:function|const|class|export)\s+([A-Za-z0-9_]+)/.test(l));
@@ -450,6 +512,14 @@ export function ChatCanvas() {
                 </div>
               ))}
               {streaming.text && <MarkdownView content={streaming.text} onSaveToLibrary={handleSaveCode} />}
+            </div>
+          )}
+
+          {pendingPermissions.length > 0 && (
+            <div className="space-y-3" aria-live="polite">
+              {pendingPermissions.map((request) => (
+                <PermissionCard key={request.requestId} request={request} />
+              ))}
             </div>
           )}
         </div>

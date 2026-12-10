@@ -857,3 +857,489 @@ test("buildAgentTools marks exactly the observing tools as read-only, locally an
     await ctx.cleanup();
   }
 });
+
+interface PlannedCall {
+  name: string;
+  args: Record<string, unknown>;
+}
+
+/** Results of the tool calls a model has been given so far in one request, oldest first. */
+function toolResults(body: ChatRequest | undefined): string[] {
+  const messages = Array.isArray(body?.messages) ? (body.messages as Array<{ role?: string; content?: unknown }>) : [];
+  return messages.filter((m) => m.role === "tool").map((m) => String(m.content));
+}
+
+/**
+ * A provider whose model makes the tool calls planned for a prompt, one per request, and then
+ * answers in plain text. A plan is selected by the whole prompt, or by the task of a subagent.
+ */
+function startPlanProvider(plans: Record<string, PlannedCall[]>) {
+  return startMockProvider((body, res, ordinal) => {
+    const prompt = lastUserPrompt(body);
+    const key = Object.keys(plans).find((candidate) => prompt === candidate || prompt.endsWith(`Task:\n${candidate}`));
+    const planned = key ? plans[key][toolResults(body).length] : undefined;
+    const reply = startSse(res);
+    reply.send(planned ? toolCallChunk(`call_${ordinal}`, planned.name, planned.args) : textChunk("done"));
+    reply.end();
+  });
+}
+
+const turnAuth = { authorization: "Bearer turn-test-token" };
+
+interface LiveTurn {
+  events: Array<Record<string, unknown>>;
+  /** Resolves with the HTTP status once the stream has ended. */
+  done: Promise<number>;
+  /** Drops the connection, as a client that goes away does. */
+  disconnect: () => void;
+}
+
+/** Posts a turn and collects the events of its stream while the turn is still running. */
+function openTurn(port: number, sessionId: string, payload: Record<string, unknown>): LiveTurn {
+  const events: Array<Record<string, unknown>> = [];
+  const connection = new AbortController();
+  const done = (async () => {
+    const res = await fetch(`http://127.0.0.1:${port}/api/sessions/${sessionId}/turns`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...turnAuth },
+      body: JSON.stringify(payload),
+      signal: connection.signal
+    });
+    const decoder = new TextDecoder();
+    let buffered = "";
+    for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+      buffered += decoder.decode(chunk, { stream: true });
+      for (let end = buffered.indexOf("\n\n"); end !== -1; end = buffered.indexOf("\n\n")) {
+        const block = buffered.slice(0, end);
+        buffered = buffered.slice(end + 2);
+        for (const line of block.split("\n")) {
+          if (line.startsWith("data: ")) events.push(JSON.parse(line.slice("data: ".length)) as Record<string, unknown>);
+        }
+      }
+    }
+    return res.status;
+  })();
+  done.catch(() => {});
+  return { events, done, disconnect: () => connection.abort() };
+}
+
+/** Waits for the event of the given type at position `index` among the events of that type. */
+async function nextEvent(turn: LiveTurn, type: string, index = 0): Promise<Record<string, unknown>> {
+  const find = () => turn.events.filter((ev) => ev.type === type)[index];
+  assert.equal(await waitFor(() => find() !== undefined, 10_000), true, `expected "${type}" event #${index + 1}`);
+  return find();
+}
+
+async function answerPermission(port: number, sessionId: string, requestId: string, body: unknown) {
+  const res = await fetch(`http://127.0.0.1:${port}/api/sessions/${sessionId}/permissions/${requestId}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...turnAuth },
+    body: typeof body === "string" ? body : JSON.stringify(body)
+  });
+  return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+}
+
+async function pendingPermissions(port: number, sessionId: string): Promise<Array<Record<string, unknown>>> {
+  const res = await fetch(`http://127.0.0.1:${port}/api/sessions/${sessionId}/permissions`, { headers: turnAuth });
+  assert.equal(res.status, 200);
+  return ((await res.json()) as { pending: Array<Record<string, unknown>> }).pending;
+}
+
+/** Follows /ws/events and keeps what the daemon broadcasts about permission requests. */
+async function followPermissionBroadcast(port: number) {
+  const events: Array<Record<string, unknown>> = [];
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/ws/events?token=turn-test-token`);
+  socket.on("message", (raw) => {
+    const event = JSON.parse(String(raw)) as Record<string, unknown>;
+    if (String(event.type).startsWith("permission.")) events.push(event);
+  });
+  await new Promise<void>((resolve, reject) => {
+    socket.on("open", () => resolve());
+    socket.on("error", reject);
+  });
+  return { events, close: () => socket.terminate() };
+}
+
+test("ask mode asks before a change and runs it once a client allows it", async () => {
+  const provider = await startPlanProvider({
+    "write the note": [{ name: "babel_fs_write", args: { path: "note.txt", content: "hello" } }]
+  });
+  const ctx = await startDaemon(provider.baseUrl);
+  const port = await ctx.daemon.listen();
+  const broadcast = await followPermissionBroadcast(port);
+  const notePath = path.join(ctx.home, "note.txt");
+  try {
+    const boot = await fetch(`http://127.0.0.1:${port}/api/bootstrap`, { headers: turnAuth });
+    const { manifest } = (await boot.json()) as { manifest: { features: Record<string, boolean> } };
+    assert.equal(manifest.features.interactivePermissions, true, "clients detect the permission endpoints through the manifest");
+
+    const session = ctx.daemon.sessions.createSession({ workspaceDir: ctx.home, modelId: ctx.modelId, permissionMode: "ask" });
+    assert.deepEqual(await pendingPermissions(port, session.id), []);
+
+    const turn = openTurn(port, session.id, { prompt: "write the note", interactivePermissions: true });
+    const request = await nextEvent(turn, "permission.request");
+    const requestId = String(request.requestId);
+    assert.deepEqual(request, {
+      type: "permission.request",
+      requestId,
+      sessionId: session.id,
+      toolName: "babel_fs_write",
+      inputSummary: "note.txt",
+      detail: "content: hello",
+      canAlwaysAllow: true
+    });
+    assert.equal(fs.existsSync(notePath), false, "nothing is written while the request waits");
+
+    // The request is listed for a client that connects late, and broadcast to every client.
+    const [listed] = await pendingPermissions(port, session.id);
+    assert.equal(listed.requestId, requestId);
+    assert.equal(listed.toolName, "babel_fs_write");
+    assert.equal(listed.canAlwaysAllow, true);
+    assert.ok(!Number.isNaN(Date.parse(String(listed.createdAt))));
+    assert.equal(await waitFor(() => broadcast.events.length === 1, 5_000), true);
+    assert.deepEqual(broadcast.events[0], request);
+
+    // An answer that is not a decision, or that names another request, changes nothing.
+    for (const invalid of [{}, { decision: "maybe" }, { decision: "allow", reason: 5 }, { decision: "deny", reason: "x".repeat(2001) }]) {
+      const refused = await answerPermission(port, session.id, requestId, invalid);
+      assert.equal(refused.status, 400, JSON.stringify(invalid).slice(0, 80));
+      assert.match(String(refused.body.error), /^Invalid permission decision: /);
+    }
+    assert.equal((await answerPermission(port, session.id, requestId, "{not json")).status, 400);
+    assert.equal((await answerPermission(port, session.id, "perm_0000000000000000", { decision: "allow" })).status, 404);
+    assert.equal((await answerPermission(port, "sess_other", requestId, { decision: "allow" })).status, 404);
+    assert.equal((await pendingPermissions(port, session.id)).length, 1);
+    assert.equal(fs.existsSync(notePath), false);
+
+    assert.deepEqual(await answerPermission(port, session.id, requestId, { decision: "allow" }), { status: 200, body: { ok: true } });
+    assert.equal(await turn.done, 200);
+    assert.equal(fs.readFileSync(notePath, "utf8"), "hello");
+
+    const types = turn.events.map((ev) => ev.type);
+    const order = ["tool.start", "permission.request", "permission.resolved", "tool.end"].map((type) => types.indexOf(type));
+    assert.equal(order.includes(-1), false, types.join(", "));
+    assert.deepEqual(order, [...order].sort((a, b) => a - b), `the call waits for its answer: ${types.join(", ")}`);
+    const resolved = { type: "permission.resolved", requestId, sessionId: session.id, decision: "allow" };
+    assert.deepEqual(turn.events.find((ev) => ev.type === "permission.resolved"), resolved);
+    assert.equal(turn.events.find((ev) => ev.type === "tool.end")?.ok, true);
+    assert.equal(types[types.length - 1], "message.saved");
+    assert.equal(await waitFor(() => broadcast.events.length === 2, 5_000), true);
+    assert.deepEqual(broadcast.events[1], resolved);
+
+    // A request is answered once.
+    const again = await answerPermission(port, session.id, requestId, { decision: "deny" });
+    assert.equal(again.status, 404);
+    assert.match(String(again.body.error), /has no pending permission request/);
+    assert.deepEqual(await pendingPermissions(port, session.id), []);
+  } finally {
+    broadcast.close();
+    await ctx.cleanup();
+    await provider.close();
+  }
+});
+
+test("a refusal reaches the model, and an approval for the session lasts until the session is deleted", async () => {
+  const provider = await startPlanProvider({
+    "write the note": [{ name: "babel_fs_write", args: { path: "note.txt", content: "hello" } }],
+    "write another": [{ name: "babel_fs_write", args: { path: "other.txt", content: "again" } }]
+  });
+  const ctx = await startDaemon(provider.baseUrl);
+  const port = await ctx.daemon.listen();
+  const notePath = path.join(ctx.home, "note.txt");
+  try {
+    const session = ctx.daemon.sessions.createSession({ workspaceDir: ctx.home, modelId: ctx.modelId, permissionMode: "ask" });
+
+    const refusedTurn = openTurn(port, session.id, { prompt: "write the note", interactivePermissions: true });
+    const first = await nextEvent(refusedTurn, "permission.request");
+    await answerPermission(port, session.id, String(first.requestId), { decision: "deny", reason: "Keep notes out of the repository." });
+    assert.equal(await refusedTurn.done, 200);
+    assert.equal(fs.existsSync(notePath), false);
+    assert.equal(refusedTurn.events.find((ev) => ev.type === "tool.end")?.ok, false);
+    assert.match(
+      toolResults(provider.requests.at(-1))[0],
+      /^Permission denied by the user: "babel_fs_write" was not executed\. Reason: Keep notes out of the repository\. Do not retry/
+    );
+
+    // A refusal is not remembered: the next turn asks again, and this time the tool is approved for the session.
+    const approvedTurn = openTurn(port, session.id, { prompt: "write the note", interactivePermissions: true });
+    const second = await nextEvent(approvedTurn, "permission.request");
+    await answerPermission(port, session.id, String(second.requestId), { decision: "always" });
+    assert.equal(await approvedTurn.done, 200);
+    assert.equal(fs.readFileSync(notePath, "utf8"), "hello");
+    assert.equal(approvedTurn.events.find((ev) => ev.type === "permission.resolved")?.decision, "always");
+
+    const laterTurn = openTurn(port, session.id, { prompt: "write another", interactivePermissions: true });
+    assert.equal(await laterTurn.done, 200);
+    assert.equal(laterTurn.events.some((ev) => ev.type === "permission.request"), false, "the approval covers later turns of the session");
+    assert.equal(fs.readFileSync(path.join(ctx.home, "other.txt"), "utf8"), "again");
+
+    // The approval also holds for a turn of that session that nobody watches.
+    fs.rmSync(notePath);
+    const unattended = await postTurn(port, session.id, { prompt: "write the note" });
+    assert.equal(unattended.status, 200);
+    assert.equal(fs.readFileSync(notePath, "utf8"), "hello");
+
+    // Another session has no part in it.
+    const other = ctx.daemon.sessions.createSession({ workspaceDir: ctx.home, modelId: ctx.modelId, permissionMode: "ask" });
+    const otherTurn = openTurn(port, other.id, { prompt: "write another", interactivePermissions: true });
+    const asked = await nextEvent(otherTurn, "permission.request");
+    assert.equal(asked.sessionId, other.id);
+    await answerPermission(port, other.id, String(asked.requestId), { decision: "deny" });
+    assert.equal(await otherTurn.done, 200);
+
+    assert.equal(ctx.daemon.permissions.hasSessionApproval(session.id, "babel_fs_write"), true);
+    const removed = await fetch(`http://127.0.0.1:${port}/api/sessions/${session.id}`, { method: "DELETE", headers: turnAuth });
+    assert.deepEqual(await removed.json(), { ok: true });
+    assert.equal(ctx.daemon.permissions.hasSessionApproval(session.id, "babel_fs_write"), false, "the approval ends with its session");
+  } finally {
+    await ctx.cleanup();
+    await provider.close();
+  }
+});
+
+test("a turn nobody watches is refused what would have asked, at once and in every runtime path", async () => {
+  const provider = await startPlanProvider({
+    "change things": [
+      { name: "babel_fs_write", args: { path: "a.txt", content: "A" } },
+      { name: "babel_shell_exec", args: { command: "echo babel-gate-ok" } }
+    ]
+  });
+  const ctx = await startDaemon(provider.baseUrl);
+  const port = await ctx.daemon.listen();
+  const filePath = path.join(ctx.home, "a.txt");
+  try {
+    const session = ctx.daemon.sessions.createSession({ workspaceDir: ctx.home, modelId: ctx.modelId, permissionMode: "ask" });
+    const run = async (payload: Record<string, unknown>) => {
+      fs.rmSync(filePath, { force: true });
+      const reply = await postTurn(port, session.id, { prompt: "change things", ...payload });
+      assert.equal(reply.status, 200);
+      assert.equal(reply.events.some((ev) => String(ev.type).startsWith("permission.")), false, "nobody is asked");
+      assert.equal(ctx.daemon.permissions.pendingCount, 0);
+      return {
+        outcomes: reply.events.filter((ev) => ev.type === "tool.end").map((ev) => ev.ok),
+        results: toolResults(provider.requests.at(-1)),
+        written: fs.existsSync(filePath)
+      };
+    };
+    const unattended = (tool: string, mode: string) =>
+      new RegExp(`^Permission denied: "${tool}" needs approval in "${mode}" mode, and nobody can be asked in this turn[.]`);
+
+    // ask: neither the edit nor the command runs.
+    const ask = await run({ permissionMode: "ask" });
+    assert.deepEqual(ask.outcomes, [false, false]);
+    assert.match(ask.results[0], unattended("babel_fs_write", "ask"));
+    assert.match(ask.results[1], unattended("babel_shell_exec", "ask"));
+    assert.equal(ask.written, false);
+
+    // A client is asked only when it says, with the boolean true, that it answers.
+    for (const interactivePermissions of [false, "true", 1, null]) {
+      const explicit = await run({ permissionMode: "ask", interactivePermissions });
+      assert.deepEqual(explicit.outcomes, [false, false], `interactivePermissions: ${JSON.stringify(interactivePermissions)}`);
+    }
+
+    // auto: the edit runs, the command is refused.
+    const auto = await run({ permissionMode: "auto" });
+    assert.deepEqual(auto.outcomes, [true, false]);
+    assert.match(auto.results[1], unattended("babel_shell_exec", "auto"));
+    assert.match(auto.results[1], /The user can allow it by running the turn in "full" mode/);
+    assert.equal(auto.written, true);
+
+    // full: both run.
+    const full = await run({ permissionMode: "full" });
+    assert.deepEqual(full.outcomes, [true, true]);
+    assert.match(full.results[1], /babel-gate-ok/);
+    assert.equal(full.written, true);
+
+    // review: the tools are not offered at all.
+    const review = await run({ permissionMode: "review" });
+    assert.deepEqual(review.outcomes, [false, false]);
+    assert.deepEqual(review.results, ["Unknown tool: babel_fs_write", "Unknown tool: babel_shell_exec"]);
+
+    // An automation is such a turn as well.
+    fs.rmSync(filePath, { force: true });
+    const automation = await ctx.daemon.sessions.runAutomationHeadless({
+      prompt: "change things",
+      workspaceDir: ctx.home,
+      nodeId: "local",
+      modelId: ctx.modelId,
+      effort: "high",
+      permissionMode: "auto",
+      libraryPackIds: [],
+      knowledgeSourceIds: []
+    });
+    assert.equal(automation.ok, true);
+    assert.equal(fs.existsSync(filePath), true);
+    assert.match(toolResults(provider.requests.at(-1))[1], unattended("babel_shell_exec", "auto"));
+    assert.equal(ctx.daemon.permissions.pendingCount, 0);
+  } finally {
+    await ctx.cleanup();
+    await provider.close();
+  }
+});
+
+test("auto mode edits files without asking and asks before commands, remembering only plain ones", async () => {
+  const provider = await startPlanProvider({
+    build: [
+      { name: "babel_fs_write", args: { path: "b.txt", content: "B" } },
+      { name: "babel_shell_exec", args: { command: "echo one" } },
+      { name: "babel_shell_exec", args: { command: "echo one" } },
+      { name: "babel_shell_exec", args: { command: "echo one; echo two" } }
+    ]
+  });
+  const ctx = await startDaemon(provider.baseUrl);
+  const port = await ctx.daemon.listen();
+  try {
+    const session = ctx.daemon.sessions.createSession({ workspaceDir: ctx.home, modelId: ctx.modelId, permissionMode: "auto" });
+    const turn = openTurn(port, session.id, { prompt: "build", interactivePermissions: true });
+
+    const plain = await nextEvent(turn, "permission.request");
+    assert.equal(plain.toolName, "babel_shell_exec");
+    assert.equal(plain.inputSummary, "echo one");
+    assert.equal(plain.canAlwaysAllow, true);
+    assert.equal(fs.readFileSync(path.join(ctx.home, "b.txt"), "utf8"), "B", "the edit ran without a question");
+    await answerPermission(port, session.id, String(plain.requestId), { decision: "always" });
+
+    // The same command runs again unasked; the compound one asks and cannot be remembered.
+    const compound = await nextEvent(turn, "permission.request", 1);
+    assert.equal(compound.inputSummary, "echo one; echo two");
+    assert.equal(compound.canAlwaysAllow, false);
+    assert.equal(turn.events.filter((ev) => ev.type === "tool.end").length, 3, "the repeated command did not wait");
+    await answerPermission(port, session.id, String(compound.requestId), { decision: "always" });
+
+    assert.equal(await turn.done, 200);
+    assert.deepEqual(
+      turn.events.filter((ev) => ev.type === "tool.end").map((ev) => ev.ok),
+      [true, true, true, true]
+    );
+    assert.equal(turn.events.filter((ev) => ev.type === "permission.request").length, 2);
+    assert.deepEqual(
+      turn.events.filter((ev) => ev.type === "permission.resolved").map((ev) => ev.decision),
+      ["always", "allow"],
+      "an approval that cannot be remembered counts for this call only"
+    );
+  } finally {
+    await ctx.cleanup();
+    await provider.close();
+  }
+});
+
+test("a request for approval ends with its turn: on abort, when the client goes away and when the session is deleted", async () => {
+  const provider = await startPlanProvider({
+    "run it": [{ name: "babel_shell_exec", args: { command: "echo never-approved" } }]
+  });
+  const ctx = await startDaemon(provider.baseUrl);
+  const port = await ctx.daemon.listen();
+  const broadcast = await followPermissionBroadcast(port);
+  const { sessions, permissions } = ctx.daemon;
+  const waitingTurn = async () => {
+    const session = sessions.createSession({ workspaceDir: ctx.home, modelId: ctx.modelId, permissionMode: "ask" });
+    const turn = openTurn(port, session.id, { prompt: "run it", interactivePermissions: true });
+    const request = await nextEvent(turn, "permission.request");
+    return { session, turn, requestId: String(request.requestId) };
+  };
+  const settled = (sessionId: string) =>
+    waitFor(() => permissions.pendingCount === 0 && !sessions.getActiveSessionIds().includes(sessionId), 10_000);
+  try {
+    // Abort: the request is refused, the turn ends, and a late answer finds nothing.
+    const aborted = await waitingTurn();
+    const abort = await fetch(`http://127.0.0.1:${port}/api/sessions/${aborted.session.id}/abort`, { method: "POST", headers: turnAuth });
+    assert.deepEqual(await abort.json(), { aborted: true });
+    assert.equal(await aborted.turn.done, 200);
+    assert.equal(aborted.turn.events.some((ev) => ev.type === "error"), true);
+    assert.equal(await settled(aborted.session.id), true);
+    assert.deepEqual(await pendingPermissions(port, aborted.session.id), []);
+    assert.equal((await answerPermission(port, aborted.session.id, aborted.requestId, { decision: "allow" })).status, 404);
+    assert.equal(
+      await waitFor(
+        () => broadcast.events.some((ev) => ev.type === "permission.resolved" && ev.requestId === aborted.requestId && ev.decision === "deny"),
+        5_000
+      ),
+      true,
+      "every client learns that the request is over"
+    );
+
+    // The client that streamed the turn goes away.
+    const dropped = await waitingTurn();
+    dropped.turn.disconnect();
+    assert.equal(await settled(dropped.session.id), true, "the request does not outlive the connection");
+
+    // The session is deleted.
+    const deleted = await waitingTurn();
+    await fetch(`http://127.0.0.1:${port}/api/sessions/${deleted.session.id}`, { method: "DELETE", headers: turnAuth });
+    assert.equal(await settled(deleted.session.id), true);
+    await deleted.turn.done;
+
+    assert.equal(
+      provider.requests.some((request) => toolResults(request).some((result) => result.includes("never-approved"))),
+      false,
+      "the command never ran"
+    );
+  } finally {
+    broadcast.close();
+    await ctx.cleanup();
+    await provider.close();
+  }
+});
+
+test("a subagent asks in the session of the turn that started it, and is refused when that turn is unattended", async () => {
+  const provider = await startPlanProvider({
+    delegate: [{ name: "babel_spawn_agent", args: { role: "Writer", prompt: "write the sub note" } }],
+    "write the sub note": [{ name: "babel_fs_write", args: { path: "sub.txt", content: "from the subagent" } }]
+  });
+  const ctx = await startDaemon(provider.baseUrl);
+  const port = await ctx.daemon.listen();
+  const subPath = path.join(ctx.home, "sub.txt");
+  try {
+    const { sessions } = ctx.daemon;
+    const parent = sessions.createSession({ workspaceDir: ctx.home, modelId: ctx.modelId, permissionMode: "ask" });
+
+    const turn = openTurn(port, parent.id, { prompt: "delegate", interactivePermissions: true });
+    const request = await nextEvent(turn, "permission.request");
+    assert.equal(request.sessionId, parent.id, "the request belongs to the session a person is looking at");
+    assert.equal(request.toolName, "babel_fs_write");
+    assert.equal(request.inputSummary, "sub.txt");
+    assert.equal(request.detail, 'Requested by subagent "Writer".\ncontent: from the subagent');
+
+    const child = sessions.listSessions({ includeChildren: true, limit: 50 }).find((s) => s.parentSessionId === parent.id);
+    assert.ok(child);
+    assert.equal((await pendingPermissions(port, parent.id)).length, 1);
+    assert.deepEqual(await pendingPermissions(port, child.id), []);
+
+    await answerPermission(port, parent.id, String(request.requestId), { decision: "allow" });
+    assert.equal(await turn.done, 200);
+    assert.equal(fs.readFileSync(subPath, "utf8"), "from the subagent");
+
+    // Without a client that answers for the parent, nobody answers for the subagent either.
+    fs.rmSync(subPath);
+    const unattended = await postTurn(port, parent.id, { prompt: "delegate" });
+    assert.equal(unattended.status, 200);
+    assert.equal(unattended.events.some((ev) => String(ev.type).startsWith("permission.")), false);
+    assert.equal(fs.existsSync(subPath), false);
+    const refusals = provider.requests.flatMap((body) => toolResults(body)).filter((result) => result.startsWith("Permission denied"));
+    assert.match(refusals.at(-1) ?? "", /^Permission denied: "babel_fs_write" needs approval in "ask" mode, and nobody can be asked/);
+  } finally {
+    await ctx.cleanup();
+    await provider.close();
+  }
+});
+
+test("the tools that need approval are exactly the ones a review turn is not offered", async () => {
+  const ctx = await startDaemon("http://127.0.0.1:9/v1");
+  try {
+    const names = (permissionMode: "review" | "ask" | "auto" | "full", nodeId?: string) =>
+      ctx.daemon.sessions.buildAgentTools({ workspaceDir: ctx.home, permissionMode, nodeId }).map((tool) => tool.name);
+    const gated = ["babel_fs_edit", "babel_fs_write", "babel_remote_spawn", "babel_shell_exec"];
+
+    for (const nodeId of [undefined, "remote-lab-node"]) {
+      const review = names("review", nodeId);
+      const full = names("full", nodeId);
+      assert.deepEqual(full.filter((name) => !review.includes(name)).sort(), gated, `node ${nodeId ?? "local"}`);
+      assert.deepEqual(review.filter((name) => !full.includes(name)), []);
+      // Below full mode the same tools are offered and the permission gate decides call by call.
+      assert.deepEqual(names("ask", nodeId), full);
+      assert.deepEqual(names("auto", nodeId), full);
+    }
+  } finally {
+    await ctx.cleanup();
+  }
+});

@@ -7,6 +7,7 @@ import {
   TurnGuardrailError,
   buildClaudeGuardrailArgs,
   buildClaudeMcpConfig,
+  buildClaudePermissionArgs,
   classifyMaxTurnsProbeOutput,
   compileJsonSchema,
   isWindowsBatchShim,
@@ -796,6 +797,121 @@ test("buildClaudeMcpConfig describes the bridge as the only HTTP server, or no s
   assert.throws(() => buildClaudeMcpConfig({ ...bridge, token: "  " }), /needs both an endpoint URL and a token/);
   assert.throws(() => buildClaudeMcpConfig({ ...bridge, url: "" }), /needs both an endpoint URL and a token/);
 });
+
+test("buildClaudePermissionArgs maps each permission mode to the flags of the Claude CLI", () => {
+  const mutating = "Edit,Write,NotebookEdit,Bash,PowerShell";
+  const prompting = { ...bridge, permissionPromptTool: "babel_approve" };
+  const askPrompt = "mcp__babel__babel_approve";
+
+  // Nobody answers a prompt: whatever a mode would ask about is denied without waiting.
+  const headless: Array<[string | undefined, string[]]> = [
+    ["review", ["--permission-mode", "dontAsk", "--permission-prompts", "none", "--disallowedTools", mutating]],
+    ["ask", ["--permission-mode", "manual", "--permission-prompts", "none"]],
+    ["auto", ["--permission-mode", "acceptEdits", "--permission-prompts", "none"]],
+    [undefined, ["--permission-mode", "acceptEdits", "--permission-prompts", "none"]],
+    ["full", ["--permission-mode", "bypassPermissions", "--permission-prompts", "none"]]
+  ];
+  for (const [permissionMode, expected] of headless) {
+    const mode = permissionMode as "review" | "ask" | "auto" | "full" | undefined;
+    assert.deepEqual(buildClaudePermissionArgs({ permissionMode: mode }), expected, `no bridge, mode ${permissionMode}`);
+    assert.deepEqual(buildClaudePermissionArgs({ permissionMode: mode, bridge }), expected, `bridge without a prompt tool, mode ${permissionMode}`);
+  }
+
+  // A bridge that names a prompt tool makes the modes that ask send their questions to it.
+  const withPrompt = (cliMode: string) => [
+    "--permission-mode",
+    cliMode,
+    "--permission-prompts",
+    "host",
+    "--permission-prompt-tool",
+    askPrompt,
+    "--disallowedTools",
+    askPrompt
+  ];
+  assert.deepEqual(buildClaudePermissionArgs({ permissionMode: "ask", bridge: prompting }), withPrompt("manual"));
+  assert.deepEqual(buildClaudePermissionArgs({ permissionMode: "auto", bridge: prompting }), withPrompt("acceptEdits"));
+  assert.deepEqual(buildClaudePermissionArgs({ bridge: prompting }), withPrompt("acceptEdits"));
+  assert.equal(
+    flagValue(buildClaudePermissionArgs({ permissionMode: "ask", bridge: { ...prompting, serverName: "babel_dev" } }), "--permission-prompt-tool"),
+    "mcp__babel_dev__babel_approve",
+    "the prompt tool is named under the server the bridge is registered as"
+  );
+
+  // The modes that never ask ignore a prompt tool.
+  assert.deepEqual(buildClaudePermissionArgs({ permissionMode: "review", bridge: prompting }), headless[0][1]);
+  assert.deepEqual(buildClaudePermissionArgs({ permissionMode: "full", bridge: prompting }), headless[4][1]);
+
+  const withoutTools = buildClaudePermissionArgs({ enableTools: false, permissionMode: "full", bridge: prompting });
+  assert.deepEqual(withoutTools.slice(0, 5), ["--permission-mode", "dontAsk", "--permission-prompts", "none", "--disallowedTools"]);
+  for (const tool of ["Bash", "PowerShell", "Edit", "Write", "NotebookEdit", "Read", "Glob", "Grep", "WebFetch", "WebSearch"]) {
+    assert.ok(withoutTools[5].split(",").includes(tool), `${tool} is withheld from a turn without tools`);
+  }
+  assert.equal(withoutTools.length, 6);
+
+  for (const permissionPromptTool of ["babel approve", "babel;approve", "a,b", "babel\napprove", 'babel"approve']) {
+    assert.throws(
+      () => buildClaudePermissionArgs({ permissionMode: "ask", bridge: { ...bridge, permissionPromptTool } }),
+      /Invalid permission prompt tool name/,
+      `${JSON.stringify(permissionPromptTool)} must never reach the command line`
+    );
+  }
+  // A name is only ever passed behind the MCP prefix, so one that looks like a flag is not read as one.
+  const dashed = buildClaudePermissionArgs({ permissionMode: "ask", bridge: { ...bridge, permissionPromptTool: "--model" } });
+  assert.equal(flagValue(dashed, "--permission-prompt-tool"), "mcp__babel__--model");
+  assert.equal(dashed.includes("--model"), false);
+});
+
+test(
+  "runClaudeCliTurn asks the bridge's prompt tool in the modes that ask and nobody otherwise",
+  { skip: shimUnsupported },
+  async () => {
+    const dir = createTempDir();
+    try {
+      const cli = createStandInCli(dir, "current");
+      const prompting = { ...bridge, permissionPromptTool: "babel_approve" };
+      const runs: Array<Partial<Parameters<typeof runClaudeCliTurn>[0]>> = [
+        { permissionMode: "ask", mcpBridge: prompting },
+        { permissionMode: "auto", mcpBridge: prompting },
+        { permissionMode: "ask", mcpBridge: bridge },
+        { permissionMode: "auto", mcpBridge: bridge },
+        { permissionMode: "full", mcpBridge: prompting },
+        { permissionMode: "review", mcpBridge: prompting },
+        { permissionMode: "ask", mcpBridge: prompting, enableTools: false }
+      ];
+      for (const overrides of runs) {
+        await runClaudeCliTurn({ ...turnInput(dir, cli.binaryPath, []), ...overrides });
+      }
+
+      const [askPrompting, autoPrompting, askHeadless, autoHeadless, full, review, withoutTools] = cli.invocations();
+      for (const [run, cliMode] of [
+        [askPrompting, "manual"],
+        [autoPrompting, "acceptEdits"]
+      ] as const) {
+        assert.equal(flagValue(run, "--permission-mode"), cliMode);
+        assert.equal(flagValue(run, "--permission-prompts"), "host");
+        assert.equal(flagValue(run, "--permission-prompt-tool"), "mcp__babel__babel_approve");
+        assert.equal(flagValue(run, "--disallowedTools"), "mcp__babel__babel_approve", "the model cannot call the prompt tool itself");
+        assert.equal(flagValue(run, "--allowedTools"), "mcp__babel");
+      }
+      for (const [run, cliMode] of [
+        [askHeadless, "manual"],
+        [autoHeadless, "acceptEdits"],
+        [full, "bypassPermissions"],
+        [review, "dontAsk"],
+        [withoutTools, "dontAsk"]
+      ] as const) {
+        assert.equal(flagValue(run, "--permission-mode"), cliMode);
+        assert.equal(flagValue(run, "--permission-prompts"), "none");
+        assert.equal(run.includes("--permission-prompt-tool"), false);
+      }
+      assert.equal(askHeadless.includes("--disallowedTools"), false);
+      assert.equal(flagValue(review, "--disallowedTools"), "Edit,Write,NotebookEdit,Bash,PowerShell");
+      assert.equal(withoutTools.includes("--allowedTools"), false, "a turn without tools has no bridge to ask");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }
+);
 
 test("prepareClaudeLaunchFiles writes the prompt and the MCP configuration into a private directory", () => {
   const launch = prepareClaudeLaunchFiles({ systemContext: "  Follow the playbooks.\nLine two.  ", bridge });

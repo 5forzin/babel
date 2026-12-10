@@ -12,6 +12,8 @@ import type {
   LibraryItem,
   ModuleSummary,
   NormalizedAgentEvent,
+  PendingPermissionRequest,
+  PermissionDecision,
   PermissionMode,
   PlaybookRule,
   ProviderConfig,
@@ -317,6 +319,33 @@ export const babelApi = {
     apiJson<{ session: SessionRecord; sessions: SessionRecord[] }>(`/api/sessions/${encodeURIComponent(id)}/fork`, { method: "POST", body: "{}" }),
   deleteSession: (id: string) => apiJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   abortSession: (id: string) => apiJson<{ aborted: boolean }>(`/api/sessions/${encodeURIComponent(id)}/abort`, { method: "POST" }),
+
+  /** The tool calls of a session that wait for approval. A daemon without the route has none. */
+  async listPendingPermissions(sessionId: string): Promise<PendingPermissionRequest[]> {
+    const data = await apiJson<{ pending?: PendingPermissionRequest[] }>(`/api/sessions/${encodeURIComponent(sessionId)}/permissions`);
+    return Array.isArray(data.pending) ? data.pending : [];
+  },
+  /**
+   * Answers a permission request. Resolves to false when the daemon no longer has the request:
+   * it was answered by another client, or its turn has ended.
+   */
+  async resolvePermission(sessionId: string, requestId: string, decision: PermissionDecision, reason?: string): Promise<boolean> {
+    const res = await fetch(
+      `${getApiBase()}/api/sessions/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(requestId)}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify(reason ? { decision, reason } : { decision })
+      }
+    );
+    if (res.status === 404) return false;
+    if (!res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return true;
+  },
+
   handoffSession: (id: string, targetModelId: string) =>
     apiJson<{ session: SessionRecord; packet: HandoffPacket }>(`/api/sessions/${encodeURIComponent(id)}/handoff`, {
       method: "POST",

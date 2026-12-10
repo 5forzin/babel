@@ -5,6 +5,7 @@ import type {
   EffortLevel,
   LibraryItem,
   ModuleSummary,
+  PermissionDecision,
   PermissionMode,
   PlaybookRule,
   RemoteNodeRecord,
@@ -24,6 +25,18 @@ import {
   type StoredToolCall,
   type UserProfile
 } from "../lib/api";
+import {
+  applyPermissionEvent,
+  createPermissionState,
+  pendingPermissionsFor,
+  permissionSettled,
+  permissionsLimitedTo,
+  permissionsReconciled,
+  readPermissionEvent,
+  sessionPermissionsCleared,
+  type PermissionEvent,
+  type PermissionState
+} from "../lib/permissions";
 
 export type PrimaryView = "chat" | "library" | "automations" | "nodes" | "modules";
 export type SettingsTab = "general" | "appearance" | "providers" | "models" | "environment" | "modules" | "account" | "project";
@@ -188,6 +201,8 @@ interface BabelStore {
 
   streaming: StreamingState;
   dualReview: DualReviewState;
+  /** Tool calls that wait for approval, per session, whichever client started their turn. */
+  permissions: PermissionState;
 
   libraryItems: LibraryItem[];
   playbooks: PlaybookRule[];
@@ -260,6 +275,9 @@ interface BabelStore {
 
   sendPrompt: (overrideText?: string, opts?: { allowWithFindings?: boolean }) => Promise<void>;
   cancelActiveTurn: () => Promise<void>;
+  receivePermissionEvent: (event: PermissionEvent) => void;
+  syncPendingPermissions: (sessionId: string) => Promise<void>;
+  resolvePermission: (sessionId: string, requestId: string, decision: PermissionDecision) => Promise<void>;
   runDualReview: () => Promise<void>;
   setReviewerModelId: (id: string) => void;
   handoffToModel: (targetModelId: string) => Promise<void>;
@@ -340,6 +358,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
 
   streaming: initialStreaming,
   dualReview: { active: false, reviewerModelId: "", text: "", error: null },
+  permissions: createPermissionState(),
 
   libraryItems: [],
   playbooks: [],
@@ -429,14 +448,31 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
                 sessionId?: string;
                 active?: boolean;
               };
-              if (msg.type === "sync.init" && Array.isArray(msg.activeSessionIds)) {
-                set({ remoteRunningSessionIds: msg.activeSessionIds });
+              const permissionEvent = readPermissionEvent(msg);
+              if (permissionEvent) {
+                get().receivePermissionEvent(permissionEvent);
+              } else if (msg.type === "sync.init" && Array.isArray(msg.activeSessionIds)) {
+                const running = msg.activeSessionIds;
+                // Sent on every (re)connect. A request of a turn that ended while the socket was
+                // down is over. The session of the Desktop's own turn is kept in any case: the
+                // stream of that turn reports on it.
+                set((s) => ({
+                  remoteRunningSessionIds: running,
+                  permissions: permissionsLimitedTo(
+                    s.permissions,
+                    s.streaming.active && s.streaming.sessionId ? [...running, s.streaming.sessionId] : running
+                  )
+                }));
+                const viewed = get().activeSessionId;
+                if (viewed) void get().syncPendingPermissions(viewed);
               } else if (msg.type === "turn.state" && msg.sessionId) {
                 const sid = msg.sessionId;
                 set((s) => ({
                   remoteRunningSessionIds: msg.active
                     ? Array.from(new Set([...s.remoteRunningSessionIds, sid]))
-                    : s.remoteRunningSessionIds.filter((id) => id !== sid)
+                    : s.remoteRunningSessionIds.filter((id) => id !== sid),
+                  // A turn that ended waits for nothing any more.
+                  ...(msg.active ? {} : { permissions: sessionPermissionsCleared(s.permissions, sid) })
                 }));
                 if (!msg.active) {
                   void babelApi.listSessions().then(({ sessions: latest }) => set({ sessions: latest })).catch(() => {});
@@ -726,6 +762,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
       errorBanner: null
     }));
     void get().refreshWorkspace();
+    void get().syncPendingPermissions(resolvedSession.id);
   },
 
   renameSession: async (id, title) => {
@@ -795,7 +832,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
     await babelApi.deleteSession(id);
     const remaining = get().sessions.filter((s) => s.id !== id);
     const activeWasDeleted = get().activeSessionId === id;
-    set({ sessions: remaining });
+    set((s) => ({ sessions: remaining, permissions: sessionPermissionsCleared(s.permissions, id) }));
     get().showToast("Conversation deleted");
     if (activeWasDeleted) {
       const nextActive = remaining.find((s) => (get().showArchivedSessions ? Boolean(s.archivedAt) : !s.archivedAt));
@@ -928,7 +965,9 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
           effort: get().effort,
           permissionMode: get().permissionMode,
           nodeId: get().selectedNodeId,
-          allowWithFindings: opts?.allowWithFindings === true
+          allowWithFindings: opts?.allowWithFindings === true,
+          // The Desktop shows permission requests and answers them, so the turn may ask.
+          interactivePermissions: true
         },
         (ev) => {
           if (ev.type === "status") {
@@ -963,6 +1002,8 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
                 : [...s.streaming.subagents, ev];
               return { streaming: { ...s.streaming, subagents } };
             });
+          } else if (ev.type === "permission.request" || ev.type === "permission.resolved") {
+            get().receivePermissionEvent(ev);
           } else if (ev.type === "error") {
             set({ errorBanner: ev.message });
           } else if (ev.type === "message.saved") {
@@ -970,6 +1011,9 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
           }
         }
       );
+
+      // The stream ended with the turn, and a turn that ended waits for nothing any more.
+      set({ permissions: sessionPermissionsCleared(get().permissions, sid) });
 
       const [{ sessions }, { messages }] = await Promise.all([
         babelApi.listSessions(),
@@ -983,6 +1027,8 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
         streaming: initialStreaming,
         errorBanner: err instanceof Error ? err.message : String(err)
       });
+      // A stream that broke says nothing about the turn: the daemon's list does.
+      void get().syncPendingPermissions(sid);
     }
   },
 
@@ -990,6 +1036,43 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
     const sid = get().streaming.sessionId;
     if (sid) await babelApi.abortSession(sid).catch(() => {});
     set({ streaming: initialStreaming });
+    // The abort refuses what the turn still waited for; the daemon's list says what is left.
+    if (sid) void get().syncPendingPermissions(sid);
+  },
+
+  receivePermissionEvent: (event) => {
+    const before = get().permissions;
+    const permissions = applyPermissionEvent(before, event);
+    if (permissions === before) return;
+    set({ permissions });
+    if (event.type !== "permission.request") return;
+    // A request of the Desktop's own turn shows in the conversation of that turn. When another
+    // conversation is open, say where the answer is needed.
+    const state = get();
+    if (state.streaming.active && state.streaming.sessionId === event.sessionId && state.activeSessionId !== event.sessionId) {
+      const title = state.sessions.find((s) => s.id === event.sessionId)?.title;
+      state.showToast(title ? `"${title}" is waiting for your approval` : "A conversation is waiting for your approval");
+    }
+  },
+
+  syncPendingPermissions: async (sessionId) => {
+    const knownBefore = pendingPermissionsFor(get().permissions, sessionId).map((request) => request.requestId);
+    try {
+      const pending = await babelApi.listPendingPermissions(sessionId);
+      set((s) => ({ permissions: permissionsReconciled(s.permissions, sessionId, pending, knownBefore) }));
+    } catch {
+      /* The list is fetched again when the session is opened or the event socket reconnects. */
+    }
+  },
+
+  resolvePermission: async (sessionId, requestId, decision) => {
+    try {
+      const answered = await babelApi.resolvePermission(sessionId, requestId, decision);
+      set((s) => ({ permissions: permissionSettled(s.permissions, sessionId, requestId) }));
+      if (!answered) get().showToast("That request was already answered, or its turn has ended");
+    } catch (err) {
+      set({ errorBanner: err instanceof Error ? err.message : String(err) });
+    }
   },
 
   setReviewerModelId: (id) => set((s) => ({ dualReview: { ...s.dualReview, reviewerModelId: id } })),

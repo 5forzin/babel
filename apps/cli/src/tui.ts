@@ -3,12 +3,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import type { EffortLevel, NormalizedAgentEvent, PermissionMode } from "@babel-harness/contracts";
+import type { EffortLevel, NormalizedAgentEvent, PermissionDecision, PermissionMode } from "@babel-harness/contracts";
 import { evaluateSendPolicy, redactSecrets } from "@babel-harness/secret-guard";
 import { c, ce, colorizeDiff, createSpinner, formatDuration, formatRelativeTime, prettifyModel } from "./ansi.js";
 import type { ParsedCliArgs } from "./args.js";
 import type { BabelClient } from "./client.js";
 import { createMarkdownStream } from "./markdown.js";
+import {
+  PERMISSION_MODE_SUMMARY,
+  PermissionPromptQueue,
+  describePermissionOutcome,
+  describePermissionPrompt,
+  parsePermissionAnswer,
+  type PermissionPromptRequest
+} from "./permission-prompt.js";
 import {
   expandAtFileMentions,
   resolveDefaultPermissionMode,
@@ -123,7 +131,8 @@ function printTuiHelp() {
     `\n${c.bold("Slash Commands")}\n` +
       `  ${c.accent("/model [hint]")}      List models or fuzzy-switch (e.g. /model fable, /model opus, /model gpt-6.2)\n` +
       `  ${c.accent("/effort <level>")}    Set reasoning effort: low | medium | high | xhigh | max\n` +
-      `  ${c.accent("/mode <mode>")}       Set permissions: review | ask | auto | full (full asks confirmation)\n` +
+      `  ${c.accent("/mode <mode>")}       Set permissions: review (read-only) | ask (asks before edits and commands)\n` +
+      `                     | auto (edits freely, asks before commands) | full (never asks; confirm to enable)\n` +
       `  ${c.accent("/node [name]")}       Switch execution node: local or paired remote node (e.g. /node contabo)\n` +
       `  ${c.accent("/spawn <role> ...")}  Spawn a worker: /spawn Reviewer --model opus [--worktree] <task>\n` +
       `  ${c.accent("/swarm <goal>")}      Multi-agent swarm (staged build or parallel --models opus,fable,sonnet)\n` +
@@ -139,6 +148,196 @@ function printTuiHelp() {
       `  ${c.accent("/status")}            Show pairing, active models, projects, and remote nodes\n` +
       `  ${c.accent("/exit")}              Exit Babel CLI\n\n`
   );
+}
+
+/** What a turn does for the permission prompt while requests of it wait for an answer. */
+interface PermissionTurnHooks {
+  /** Stops the turn's own output, so that the prompt has the terminal to itself. */
+  pause: () => void;
+  /** Lets the turn write again once no request is left. `turnEnded` is true when the turn is over. */
+  resume: (turnEnded: boolean) => void;
+}
+
+const PERMISSION_INPUT_CLOSED_REASON = "The terminal that could answer this request was closed.";
+
+/**
+ * Shows the permission requests of the running turn one at a time and sends the typed answers to
+ * the daemon. Answers are read through the line editor of the TUI, which stays active while a turn
+ * runs: a line entered while a request is on screen is its answer and never a queued prompt.
+ */
+function createPermissionPrompter(options: {
+  rl: readline.Interface;
+  isTty: boolean;
+  client: BabelClient;
+  /** Prompt label of the line editor outside a permission prompt. */
+  idlePrompt: () => string;
+}) {
+  const { rl, isTty, client } = options;
+  const queue = new PermissionPromptQueue();
+  let turn: PermissionTurnHooks | null = null;
+  /** Answer sent for the request on screen that the daemon has not confirmed yet. */
+  let sent: PermissionDecision | null = null;
+  /** Text that was being typed when a request appeared; it is handed back once the prompt is gone. */
+  let stashedInput = "";
+  let inputClosed = false;
+
+  const write = (text: string): void => {
+    process.stdout.write(text);
+  };
+
+  const emptyLineEditor = (): void => {
+    rl.setPrompt("");
+    rl.write(null, { ctrl: true, name: "e" });
+    rl.write(null, { ctrl: true, name: "u" });
+  };
+
+  /** Takes text typed ahead of the prompt out of the line editor, so that it is not read as the answer. */
+  const stashTypeAhead = (): void => {
+    if (!isTty || rl.line.length === 0) return;
+    stashedInput += rl.line;
+    // The line editor redraws from the row on which it believes the input began. Without these
+    // line feeds, typed-ahead text that had wrapped would take the rows above the cursor with it.
+    write("\n".repeat(rl.getCursorPos().rows));
+    emptyLineEditor();
+  };
+
+  /** Removes the answer line from the screen when its request ended without an answer entered here. */
+  const eraseAnswerLine = (): void => {
+    if (!isTty) {
+      write("\n");
+      return;
+    }
+    if (rl.line.length > 0) emptyLineEditor();
+    write("\r\x1b[2K");
+  };
+
+  const show = (): void => {
+    const request = queue.current;
+    if (!request) return;
+    const view = describePermissionPrompt(request, { columns: process.stdout.columns || 100 });
+    const waiting = queue.waiting > 0 ? c.muted(`  (${queue.waiting} more waiting)`) : "";
+    const choices = view.choices.replace(/\[(\w)\]/g, (_match, key: string) => c.accent(`[${key}]`));
+    const hints = isTty ? "· d <reason> tells the model why · Esc aborts the turn" : "· d <reason> tells the model why";
+    write(
+      `${c.warn("?")} ${c.bold("Permission required")} ${c.subtle("·")} ${c.accent(view.toolName)}${waiting}\n` +
+        `    ${c.ink(view.summary)}\n` +
+        view.detail.map((line) => `    ${c.muted(line)}\n`).join("") +
+        `  ${choices}  ${c.subtle(hints)}\n`
+    );
+    sent = null;
+    rl.setPrompt(`  ${c.warn("›")} `);
+    rl.prompt();
+  };
+
+  /** Puts typed-ahead text back into the line editor. After a turn it returns with the next prompt. */
+  const restoreInput = (): void => {
+    if (!stashedInput || inputClosed) return;
+    const typed = stashedInput;
+    stashedInput = "";
+    rl.write(typed);
+  };
+
+  /** Shows the next request, or hands the terminal back to the turn when none is left. */
+  const advance = (turnEnded: boolean): void => {
+    if (!turnEnded && queue.current) {
+      show();
+      return;
+    }
+    rl.setPrompt(options.idlePrompt());
+    turn?.resume(turnEnded);
+    if (!turnEnded) restoreInput();
+  };
+
+  /** A request ended: by the answer entered here, by another client, or because it was cancelled. */
+  const settled = (requestId: string, decision: PermissionDecision): void => {
+    if (queue.remove(requestId) !== "current") return;
+    const answeredHere = sent === decision;
+    if (sent === null) eraseAnswerLine();
+    sent = null;
+    const mark = decision === "deny" ? c.danger("✗") : c.success("✓");
+    write(`  ${mark} ${c.muted(describePermissionOutcome(decision, answeredHere))}\n`);
+    advance(false);
+  };
+
+  const refuse = (request: PermissionPromptRequest): void => {
+    void client.resolvePermission(request.sessionId, request.requestId, "deny", PERMISSION_INPUT_CLOSED_REASON).catch(() => {});
+  };
+
+  return {
+    isOpen: (): boolean => queue.current !== null,
+    restoreInput,
+    settled,
+
+    /** A request arrived in the turn stream. */
+    offer(request: PermissionPromptRequest, hooks: PermissionTurnHooks): void {
+      if (inputClosed) {
+        refuse(request);
+        return;
+      }
+      turn = hooks;
+      const idle = queue.current === null;
+      if (!queue.add(request) || !idle) return;
+      hooks.pause();
+      stashTypeAhead();
+      show();
+    },
+
+    /** A line was entered while a request is on screen. */
+    answer(line: string): void {
+      const request = queue.current;
+      if (!request || sent !== null) return;
+      if (!isTty) write("\n");
+      const parsed = parsePermissionAnswer(line, request.canAlwaysAllow);
+      if (parsed.kind === "unclear") {
+        write(`  ${c.muted(parsed.hint)}\n`);
+        rl.prompt();
+        return;
+      }
+      sent = parsed.decision;
+      const stillOnScreen = (): boolean => queue.current?.requestId === request.requestId;
+      client.resolvePermission(request.sessionId, request.requestId, parsed.decision, parsed.reason).then(
+        (accepted) => {
+          // The turn stream usually reports the outcome first; nothing is left to do here then.
+          if (!stillOnScreen()) return;
+          if (accepted) {
+            settled(request.requestId, parsed.decision);
+            return;
+          }
+          queue.remove(request.requestId);
+          sent = null;
+          write(`  ${c.muted("This request was answered already, or its turn has ended.")}\n`);
+          advance(false);
+        },
+        (err: unknown) => {
+          if (!stillOnScreen()) return;
+          write(`  ${c.danger("The answer could not be sent:")} ${err instanceof Error ? err.message : String(err)}\n`);
+          show();
+        }
+      );
+    },
+
+    /** The turn is over: the daemon has cancelled whatever request was still shown or queued. */
+    endTurn(): void {
+      if (queue.clear().length > 0) {
+        if (sent === null) eraseAnswerLine();
+        sent = null;
+        advance(true);
+      }
+      turn = null;
+    },
+
+    /** The terminal input ended: nobody can answer here any more, so open and later requests are refused. */
+    closeInput(): void {
+      inputClosed = true;
+      stashedInput = "";
+      const open = queue.clear();
+      for (const request of open) refuse(request);
+      if (open.length > 0) {
+        sent = null;
+        turn?.resume(false);
+      }
+    }
+  };
 }
 
 export async function startInteractiveTui(client: BabelClient, args: ParsedCliArgs): Promise<number> {
@@ -304,10 +503,13 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
     return `${c.spark("babel")}${c.subtle(`[${shortModel}]`)}${c.white(" › ")}`;
   };
 
+  const permissionPrompter = createPermissionPrompter({ rl, isTty, client, idlePrompt: promptLabel });
+
   const safePrompt = () => {
     if (closed || busy || confirmResolver) return;
     rl.setPrompt(promptLabel());
     rl.prompt();
+    permissionPrompter.restoreInput();
   };
 
   const askConfirm = (question: string): Promise<string> =>
@@ -401,65 +603,97 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
     let turnOutTok = 0;
     let turnInTok = 0;
 
+    const renderEvent = (e: NormalizedAgentEvent): void => {
+      if (e.type === "session.init") {
+        spinner.update(`${prettifyModel(modelId)} (${e.runtime}) · thinking...`);
+      } else if (e.type === "status") {
+        if (e.status === "thinking") spinner.update(`${prettifyModel(modelId)} · reasoning...`);
+        else if (e.status === "running_tool") spinner.update(`running ${e.detail || "tool"}...`);
+      } else if (e.type === "thinking.delta") {
+        if (args.showThinking) {
+          spinner.stop();
+          process.stderr.write(ce.dim(ce.italic(e.text)));
+        }
+      } else if (e.type === "tool.start") {
+        mdStream.flush();
+        spinner.stop();
+        if (wroteText) {
+          process.stdout.write("\n");
+          wroteText = false;
+        }
+        process.stderr.write(`${ce.accent("▸")} ${ce.bold(e.name)} ${ce.muted(e.inputSummary.slice(0, 96))}\n`);
+        spinner.start(`running ${e.name}...`);
+      } else if (e.type === "tool.end") {
+        spinner.stop();
+        const mark = e.ok ? ce.success("✓") : ce.danger("✗");
+        const dur = e.durationMs !== undefined ? ce.muted(` ${formatDuration(e.durationMs)}`) : "";
+        process.stderr.write(`  ${mark} ${ce.muted(e.name)}${dur}\n`);
+        spinner.start(`${prettifyModel(modelId)} · thinking...`);
+      } else if (e.type === "subagent.progress") {
+        spinner.stop();
+        const glyph = e.status === "done" ? ce.success("◈") : e.status === "error" ? ce.danger("◈") : ce.spark("◈");
+        process.stderr.write(`${glyph} ${ce.spark(`[${e.nodeName}]`)} ${ce.muted(e.detail.slice(0, 110))}\n`);
+      } else if (e.type === "text.delta") {
+        spinner.stop();
+        mdStream.push(e.text);
+        wroteText = true;
+      } else if (e.type === "usage.update") {
+        turnInTok = e.inputTokens ?? 0;
+        turnOutTok = e.outputTokens ?? 0;
+        turnCost = typeof e.costUsd === "number" ? e.costUsd : 0;
+      } else if (e.type === "error") {
+        mdStream.flush();
+        spinner.stop();
+        process.stderr.write(`\n${ce.danger("Error:")} ${e.message}\n`);
+      }
+    };
+
+    // Whatever the turn reports while a permission request is on screen is shown once it is answered.
+    const heldEvents: NormalizedAgentEvent[] = [];
+    let spinnerWasActive = false;
+    const permissionHooks: PermissionTurnHooks = {
+      pause() {
+        mdStream.flush();
+        spinnerWasActive = spinner.isActive();
+        spinner.stop();
+        if (wroteText) {
+          process.stdout.write("\n");
+          wroteText = false;
+        }
+      },
+      resume(turnEnded) {
+        const held = heldEvents.splice(0);
+        for (const event of held) renderEvent(event);
+        if (!turnEnded && held.length === 0 && spinnerWasActive) spinner.start();
+      }
+    };
+
     try {
-      await client.streamTurn(
-        sessionId,
-        {
-          prompt: promptToSend,
-          modelId,
-          effort,
-          permissionMode,
-          nodeId,
-          allowWithFindings
-        },
-        (ev) => {
-          if (ev.type === "message.saved") return;
-          const e = ev as NormalizedAgentEvent;
-          if (e.type === "session.init") {
-            spinner.update(`${prettifyModel(modelId)} (${e.runtime}) · thinking...`);
-          } else if (e.type === "status") {
-            if (e.status === "thinking") spinner.update(`${prettifyModel(modelId)} · reasoning...`);
-            else if (e.status === "running_tool") spinner.update(`running ${e.detail || "tool"}...`);
-          } else if (e.type === "thinking.delta") {
-            if (args.showThinking) {
-              spinner.stop();
-              process.stderr.write(ce.dim(ce.italic(e.text)));
-            }
-          } else if (e.type === "tool.start") {
-            mdStream.flush();
-            spinner.stop();
-            if (wroteText) {
-              process.stdout.write("\n");
-              wroteText = false;
-            }
-            process.stderr.write(`${ce.accent("▸")} ${ce.bold(e.name)} ${ce.muted(e.inputSummary.slice(0, 96))}\n`);
-            spinner.start(`running ${e.name}...`);
-          } else if (e.type === "tool.end") {
-            spinner.stop();
-            const mark = e.ok ? ce.success("✓") : ce.danger("✗");
-            const dur = e.durationMs !== undefined ? ce.muted(` ${formatDuration(e.durationMs)}`) : "";
-            process.stderr.write(`  ${mark} ${ce.muted(e.name)}${dur}\n`);
-            spinner.start(`${prettifyModel(modelId)} · thinking...`);
-          } else if (e.type === "subagent.progress") {
-            spinner.stop();
-            const glyph = e.status === "done" ? ce.success("◈") : e.status === "error" ? ce.danger("◈") : ce.spark("◈");
-            process.stderr.write(`${glyph} ${ce.spark(`[${e.nodeName}]`)} ${ce.muted(e.detail.slice(0, 110))}\n`);
-          } else if (e.type === "text.delta") {
-            spinner.stop();
-            mdStream.push(e.text);
-            wroteText = true;
-          } else if (e.type === "usage.update") {
-            turnInTok = e.inputTokens ?? 0;
-            turnOutTok = e.outputTokens ?? 0;
-            turnCost = typeof e.costUsd === "number" ? e.costUsd : 0;
-          } else if (e.type === "error") {
-            mdStream.flush();
-            spinner.stop();
-            process.stderr.write(`\n${ce.danger("Error:")} ${e.message}\n`);
-          }
-        },
-        ctrl.signal
-      );
+      try {
+        await client.streamTurn(
+          sessionId,
+          {
+            prompt: promptToSend,
+            modelId,
+            effort,
+            permissionMode,
+            nodeId,
+            allowWithFindings,
+            interactivePermissions: true
+          },
+          (ev) => {
+            if (ev.type === "message.saved") return;
+            const e = ev as NormalizedAgentEvent;
+            if (e.type === "permission.request") permissionPrompter.offer(e, permissionHooks);
+            else if (e.type === "permission.resolved") permissionPrompter.settled(e.requestId, e.decision);
+            else if (permissionPrompter.isOpen()) heldEvents.push(e);
+            else renderEvent(e);
+          },
+          ctrl.signal
+        );
+      } finally {
+        permissionPrompter.endTurn();
+      }
 
       mdStream.flush();
       spinner.stop();
@@ -553,7 +787,9 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
       }
       permissionMode = next;
       await client.updateSession(sessionId, { permissionMode });
-      process.stdout.write(`${c.success("✓")} Permission mode set to ${c.ink(permissionMode)}\n\n`);
+      process.stdout.write(
+        `${c.success("✓")} Permission mode set to ${c.ink(permissionMode)} ${c.muted(`(${PERMISSION_MODE_SUMMARY[permissionMode]})`)}\n\n`
+      );
       return false;
     }
     if (cmd === "node") {
@@ -880,6 +1116,12 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
         return;
       }
 
+      // A line entered while a permission request is on screen answers it. Pasted text never does.
+      if (permissionPrompter.isOpen() && !inBracketedPaste && !rawLine.includes("\x1b[200~")) {
+        permissionPrompter.answer(rawLine);
+        return;
+      }
+
       // Handle bracketed paste markers (\x1b[200~ ... \x1b[201~)
       let line = rawLine;
       if (line.includes("\x1b[200~")) {
@@ -936,6 +1178,7 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
 
     rl.on("close", () => {
       closed = true;
+      permissionPrompter.closeInput();
       if (isTty) {
         process.stdin.removeListener("keypress", onKeypress);
         process.stdout.write("\x1b[?2004l");

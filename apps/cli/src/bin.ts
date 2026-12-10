@@ -44,7 +44,9 @@ ${c.bold("Usage")}
 ${c.bold("Key Options")}
   -m, --model <hint>            Fuzzy model name or ID (fable, opus, sonnet, gpt-6.2, kimi, grok)
   -e, --effort <level>          low | medium | high | xhigh | max
-  --mode <mode>                 review | ask | auto | full
+  --mode <mode>                 review (read-only) | ask (asks before edits and commands) | auto (edits freely,
+                                asks before commands) | full (never asks). babel run and babel swarm have nobody
+                                to ask: there, whatever would ask is refused, and only full runs commands
   -C, --cwd <dir>               Workspace directory (default: current directory)
   -f, --prompt-file <path>      Read prompt from UTF-8/UTF-16 file (Windows multiline safe)
   -s, --resume <id>             Continue an existing Desktop or CLI session (preserves its settings)

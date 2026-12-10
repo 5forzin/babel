@@ -534,7 +534,7 @@ type Context = Awaited<ReturnType<typeof startContext>>;
 /** Runs one turn of a Claude CLI session and returns the report of the stand-in CLI. */
 async function runCliTurn(
   ctx: Context,
-  input: { sessionId: string; prompt: string; enableTools?: boolean; nodeId?: string }
+  input: { sessionId: string; prompt: string; enableTools?: boolean; nodeId?: string; interactivePermissions?: boolean }
 ) {
   const events: Json[] = [];
   const { message } = await ctx.daemon.sessions.runSessionTurn({
@@ -542,6 +542,23 @@ async function runCliTurn(
     onEvent: (event) => events.push(event as unknown as Json)
   });
   return { report: JSON.parse(message.content) as StandInReport, message, events };
+}
+
+/** Starts a turn of a Claude CLI session and exposes its events while the stand-in CLI still runs. */
+function startCliTurn(ctx: Context, input: { sessionId: string; prompt: string; interactivePermissions?: boolean }) {
+  const events: Json[] = [];
+  const done = ctx.daemon.sessions
+    .runSessionTurn({ ...input, onEvent: (event) => events.push(event as unknown as Json) })
+    .then(({ message }) => ({ report: JSON.parse(message.content) as StandInReport, message }));
+  done.catch(() => {});
+  return { events, done };
+}
+
+/** Waits for the permission request at position `index` among those a turn has announced. */
+async function nextPermissionRequest(events: Json[], index: number): Promise<Json> {
+  const find = () => events.filter((event) => event.type === "permission.request")[index];
+  assert.equal(await waitFor(() => find() !== undefined), true, `expected permission request #${index + 1}`);
+  return find();
 }
 
 /** Text of the tools offered to the model in the most recent request the provider received. */
@@ -1481,6 +1498,226 @@ test("an external client can hand a task to a Claude CLI session, which gets a b
       [["mcp__babel__babel_library_search", true]]
     );
     assert.equal(daemon.turnBridges.size, 0);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("a Claude CLI turn gets the permission prompt tool only when a client answers and its mode asks", { skip: shimUnsupported }, async () => {
+  const ctx = await startContext();
+  const { daemon } = ctx;
+  try {
+    const run = async (permissionMode: "review" | "ask" | "auto" | "full", interactivePermissions: boolean | undefined, prompt: string) => {
+      const session = daemon.sessions.createSession({ workspaceDir: ctx.home, modelId: CLI_MODEL_ID, permissionMode });
+      return (await runCliTurn(ctx, { sessionId: session.id, prompt, interactivePermissions })).report;
+    };
+
+    // Attended, in the modes that ask: the CLI is pointed at the prompt tool of its bridge.
+    for (const [mode, cliMode] of [
+      ["ask", "manual"],
+      ["auto", "acceptEdits"]
+    ] as const) {
+      const report = await run(mode, true, "report how you were started");
+      assert.equal(flagValue(report.args, "--permission-mode"), cliMode);
+      assert.equal(flagValue(report.args, "--permission-prompts"), "host");
+      assert.equal(flagValue(report.args, "--permission-prompt-tool"), "mcp__babel__babel_approve");
+      assert.equal(flagValue(report.args, "--disallowedTools"), "mcp__babel__babel_approve", "the model cannot call the prompt tool");
+      assert.equal(flagValue(report.args, "--allowedTools"), "mcp__babel");
+      const tools = report.servers[0].tools;
+      assert.equal(tools[tools.length - 1], "babel_approve", "the bridge of the turn serves the prompt tool");
+      assert.equal(tools.filter((name) => name === "babel_approve").length, 1);
+      assert.equal((report.systemPrompt ?? "").includes("babel_approve"), false, "the model is not told about the prompt tool");
+    }
+
+    // Unattended, or in a mode that never asks: nobody is asked and the bridge has no such tool.
+    const probe = cliPlan([{ tool: "babel_approve", arguments: { tool_name: "Bash", input: { command: "git status" } } }]);
+    const silent: Array<["review" | "ask" | "auto" | "full", boolean | undefined, string]> = [
+      ["ask", false, "manual"],
+      ["ask", undefined, "manual"],
+      ["auto", false, "acceptEdits"],
+      ["full", true, "bypassPermissions"],
+      ["review", true, "dontAsk"]
+    ];
+    for (const [mode, interactivePermissions, cliMode] of silent) {
+      const label = `${mode}, interactivePermissions: ${interactivePermissions}`;
+      const report = await run(mode, interactivePermissions, probe);
+      assert.equal(flagValue(report.args, "--permission-mode"), cliMode, label);
+      assert.equal(flagValue(report.args, "--permission-prompts"), "none", label);
+      assert.equal(report.args.includes("--permission-prompt-tool"), false, label);
+      assert.equal(
+        flagValue(report.args, "--disallowedTools"),
+        mode === "review" ? "Edit,Write,NotebookEdit,Bash,PowerShell" : undefined,
+        label
+      );
+      assert.equal(report.servers[0].tools.includes("babel_approve"), false, label);
+      assert.deepEqual([report.calls[0].errorCode, report.calls[0].text], [-32602, "Unknown tool: babel_approve"], label);
+    }
+
+    // Every mode but review now offers the tool that runs commands on a paired node; the gate decides per call.
+    for (const mode of ["ask", "auto", "full"] as const) {
+      assert.ok((await run(mode, false, "list your tools")).servers[0].tools.includes("babel_remote_spawn"), mode);
+    }
+    assert.equal(daemon.permissions.pendingCount, 0);
+    assert.equal(daemon.turnBridges.size, 0);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("babel_approve hands the permission prompts of the Claude CLI to the client of the turn", { skip: shimUnsupported }, async () => {
+  const ctx = await startContext();
+  const { daemon, port } = ctx;
+  const answer = async (sessionId: string, requestId: string, body: Json): Promise<number> => {
+    const res = await fetch(`http://127.0.0.1:${port}/api/sessions/${sessionId}/permissions/${requestId}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${DAEMON_TOKEN}` },
+      body: JSON.stringify(body)
+    });
+    return res.status;
+  };
+  const approvals = (prompts: Json[]) => cliPlan(prompts.map((args) => ({ tool: "babel_approve", arguments: args })));
+  try {
+    const session = daemon.sessions.createSession({ workspaceDir: ctx.home, modelId: CLI_MODEL_ID, permissionMode: "ask" });
+    // What the CLI sends before it runs one of its built-in tools: the tool, its input and the id of the tool use.
+    const prompts = [
+      { tool_name: "Bash", input: { command: "git status", description: "Show the working tree" }, tool_use_id: "toolu_a" },
+      { tool_name: "Bash", input: { command: "git status --short" }, tool_use_id: "toolu_b" },
+      { tool_name: "Bash", input: { command: "git status && git push --force" }, tool_use_id: "toolu_c" },
+      { tool_name: "Write", input: { file_path: "notes.md", content: "first line\nsecond line" }, tool_use_id: "toolu_d" }
+    ];
+    const turn = startCliTurn(ctx, { sessionId: session.id, prompt: approvals(prompts), interactivePermissions: true });
+
+    const first = await nextPermissionRequest(turn.events, 0);
+    assert.deepEqual(first, {
+      type: "permission.request",
+      requestId: first.requestId,
+      sessionId: session.id,
+      toolName: "Bash",
+      inputSummary: "git status",
+      canAlwaysAllow: true
+    });
+    const listed = await fetch(`http://127.0.0.1:${port}/api/sessions/${session.id}/permissions`, {
+      headers: { authorization: `Bearer ${DAEMON_TOKEN}` }
+    });
+    assert.deepEqual(
+      ((await listed.json()) as { pending: Json[] }).pending.map((request) => request.requestId),
+      [first.requestId]
+    );
+    assert.equal(await answer(session.id, first.requestId, { decision: "always" }), 200);
+
+    // The second prompt is covered by that approval; the third chains commands and has to be asked.
+    const compound = await nextPermissionRequest(turn.events, 1);
+    assert.equal(compound.inputSummary, "git status && git push --force");
+    assert.equal(compound.canAlwaysAllow, false);
+    assert.equal(await answer(session.id, compound.requestId, { decision: "deny", reason: "No force pushes." }), 200);
+
+    const write = await nextPermissionRequest(turn.events, 2);
+    assert.equal(write.toolName, "Write");
+    assert.equal(write.inputSummary, "notes.md");
+    assert.equal(write.detail, "content:\nfirst line\nsecond line");
+    assert.equal(write.canAlwaysAllow, true);
+    assert.equal(await answer(session.id, write.requestId, { decision: "allow" }), 200);
+
+    const { report } = await turn.done;
+    for (const call of report.calls) {
+      assert.deepEqual([call.status, call.isError, call.streamed], [200, false, true], "an answer is a result the CLI can read, never a failed call");
+    }
+    const answers = report.calls.map((call) => JSON.parse(call.text) as Json);
+    assert.deepEqual(answers[0], { behavior: "allow", updatedInput: prompts[0].input });
+    assert.deepEqual(answers[1], { behavior: "allow", updatedInput: prompts[1].input });
+    assert.deepEqual(Object.keys(answers[2]).sort(), ["behavior", "message"]);
+    assert.equal(answers[2].behavior, "deny");
+    assert.match(answers[2].message, /^Permission denied by the user: "Bash" was not executed\. Reason: No force pushes\./);
+    assert.deepEqual(answers[3], { behavior: "allow", updatedInput: prompts[3].input });
+    assert.equal(turn.events.filter((event) => event.type === "permission.request").length, 3);
+    assert.deepEqual(
+      turn.events.filter((event) => event.type === "permission.resolved").map((event) => event.decision),
+      ["always", "deny", "allow"]
+    );
+    assert.equal(daemon.permissions.pendingCount, 0);
+
+    // The approval lasts for the session: a later turn is not asked about that family of commands.
+    const later = startCliTurn(ctx, {
+      sessionId: session.id,
+      prompt: approvals([{ tool_name: "Bash", input: { command: "git status -b" } }]),
+      interactivePermissions: true
+    });
+    assert.deepEqual(JSON.parse((await later.done).report.calls[0].text), {
+      behavior: "allow",
+      updatedInput: { command: "git status -b" }
+    });
+    assert.equal(later.events.some((event) => event.type === "permission.request"), false);
+
+    // A prompt that is still open when its turn is aborted is refused, and nothing is left behind.
+    const abortable = daemon.sessions.createSession({ workspaceDir: ctx.home, modelId: CLI_MODEL_ID, permissionMode: "auto" });
+    const waiting = startCliTurn(ctx, {
+      sessionId: abortable.id,
+      prompt: approvals([{ tool_name: "Bash", input: { command: "pnpm publish" } }]),
+      interactivePermissions: true
+    });
+    const open = await nextPermissionRequest(waiting.events, 0);
+    assert.equal(open.sessionId, abortable.id);
+    assert.equal(daemon.permissions.pendingCount, 1);
+    assert.equal(daemon.sessions.abortSession(abortable.id), true);
+    await assert.rejects(waiting.done, /Execution aborted by user\./);
+    assert.equal(await waitFor(() => daemon.permissions.pendingCount === 0 && daemon.turnBridges.size === 0), true);
+    assert.equal(await answer(abortable.id, open.requestId, { decision: "allow" }), 404);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("a Babel tool that runs commands passes the permission gate when a Claude CLI turn calls it over the bridge", { skip: shimUnsupported }, async () => {
+  const ctx = await startContext();
+  const { daemon } = ctx;
+  try {
+    const plan = cliPlan([
+      { tool: "babel_library_search", arguments: { query: "spotlight" } },
+      { tool: "babel_remote_spawn", arguments: { nodeId: "node-not-paired", command: "uptime" } }
+    ]);
+
+    // Attended: the search is never gated, the remote command waits for an answer.
+    const attended = daemon.sessions.createSession({ workspaceDir: ctx.home, modelId: CLI_MODEL_ID, permissionMode: "auto" });
+    const refusedTurn = startCliTurn(ctx, { sessionId: attended.id, prompt: plan, interactivePermissions: true });
+    const request = await nextPermissionRequest(refusedTurn.events, 0);
+    assert.deepEqual(request, {
+      type: "permission.request",
+      requestId: request.requestId,
+      sessionId: attended.id,
+      toolName: "babel_remote_spawn",
+      inputSummary: "uptime",
+      detail: "Babel Node: node-not-paired\nuptime",
+      canAlwaysAllow: true
+    });
+    assert.equal(daemon.permissions.resolve(attended.id, request.requestId, "deny"), true);
+    const refused = (await refusedTurn.done).report.calls;
+    assert.equal(refused[0].isError, false);
+    assert.equal(refused[1].isError, true);
+    assert.match(refused[1].text, /^Permission denied by the user: "babel_remote_spawn" was not executed\./);
+    assert.equal(refusedTurn.events.filter((event) => event.type === "permission.request").length, 1);
+
+    // Once allowed, the call reaches the tool, which fails for a reason of its own.
+    const allowedTurn = startCliTurn(ctx, { sessionId: attended.id, prompt: plan, interactivePermissions: true });
+    const again = await nextPermissionRequest(allowedTurn.events, 0);
+    assert.equal(daemon.permissions.resolve(attended.id, again.requestId, "allow"), true);
+    assert.match((await allowedTurn.done).report.calls[1].text, /^Node not found: node-not-paired$/);
+
+    // Unattended: refused at once, and nobody hears of it.
+    const unattended = daemon.sessions.createSession({ workspaceDir: ctx.home, modelId: CLI_MODEL_ID, permissionMode: "auto" });
+    const silent = await runCliTurn(ctx, { sessionId: unattended.id, prompt: plan });
+    assert.equal(silent.report.calls[0].isError, false);
+    assert.match(
+      silent.report.calls[1].text,
+      /^Permission denied: "babel_remote_spawn" needs approval in "auto" mode, and nobody can be asked in this turn\./
+    );
+    assert.equal(silent.events.some((event) => String(event.type).startsWith("permission.")), false);
+
+    // Full mode asks nobody.
+    const full = daemon.sessions.createSession({ workspaceDir: ctx.home, modelId: CLI_MODEL_ID, permissionMode: "full" });
+    const free = await runCliTurn(ctx, { sessionId: full.id, prompt: plan, interactivePermissions: true });
+    assert.match(free.report.calls[1].text, /^Node not found: node-not-paired$/);
+    assert.equal(free.events.some((event) => String(event.type).startsWith("permission.")), false);
+    assert.equal(daemon.permissions.pendingCount, 0);
   } finally {
     await ctx.cleanup();
   }

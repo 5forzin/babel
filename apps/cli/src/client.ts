@@ -8,6 +8,8 @@ import type {
   BootstrapManifest,
   EffortLevel,
   NormalizedAgentEvent,
+  PendingPermissionRequest,
+  PermissionDecision,
   PermissionMode,
   ProviderConfig,
   ProviderUpsertInput,
@@ -107,10 +109,22 @@ export interface BabelClient {
       outputSchema?: Record<string, unknown>;
       maxBudgetUsd?: number;
       maxBudgetTokens?: number;
+      /**
+       * True when this client answers the permission requests of the turn with `resolvePermission`.
+       * Without it the daemon refuses at once whatever would have asked.
+       */
+      interactivePermissions?: boolean;
     },
     onEvent: (ev: NormalizedAgentEvent | { type: "message.saved"; message: MessageRecord }) => void,
     signal?: AbortSignal
   ) => Promise<void>;
+  /**
+   * Answers a permission request of a running turn. Resolves to false when the session has no such
+   * pending request: it was answered already, or its turn has ended.
+   */
+  resolvePermission: (sessionId: string, requestId: string, decision: PermissionDecision, reason?: string) => Promise<boolean>;
+  /** Permission requests of a session that still wait for an answer. */
+  listPendingPermissions: (sessionId: string) => Promise<PendingPermissionRequest[]>;
   streamSwarm: (
     payload: {
       goal: string;
@@ -406,6 +420,25 @@ export async function connectBabelClient(options?: {
         signal
       );
     },
+    async resolvePermission(sessionId, requestId, decision, reason) {
+      const res = await fetch(
+        `${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(requestId)}`,
+        {
+          method: "POST",
+          headers: headers(),
+          body: JSON.stringify(reason ? { decision, reason } : { decision }),
+          signal: AbortSignal.timeout(15_000)
+        }
+      );
+      if (res.status === 404) return false;
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(data.error || `Request failed (${res.status})`);
+      }
+      return true;
+    },
+    listPendingPermissions: async (sessionId) =>
+      (await apiJson<{ pending: PendingPermissionRequest[] }>(`/api/sessions/${encodeURIComponent(sessionId)}/permissions`)).pending,
     async streamSwarm(payload, onEvent, signal) {
       await postSseStream(
         `${baseUrl}/api/agents/swarm`,

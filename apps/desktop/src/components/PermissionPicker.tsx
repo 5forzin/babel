@@ -13,10 +13,10 @@ export interface PermissionOption {
 }
 
 export const PERMISSION_OPTIONS: PermissionOption[] = [
-  { id: "review", label: "Review", triggerLabel: "Review", description: "Read-only · asks before any edit", icon: Eye },
-  { id: "ask", label: "Standard", triggerLabel: "Standard", description: "Asks before writes or shell runs", icon: Lock },
-  { id: "auto", label: "Auto", triggerLabel: "Auto", description: "Edits files & runs safe tools", icon: Shield },
-  { id: "full", label: "Turbo", triggerLabel: "Turbo", description: "Full autonomy across workspace", icon: ShieldAlert }
+  { id: "review", label: "Review", triggerLabel: "Review", description: "Read-only · no edits or commands", icon: Eye },
+  { id: "ask", label: "Standard", triggerLabel: "Standard", description: "Asks before edits and commands", icon: Lock },
+  { id: "auto", label: "Auto", triggerLabel: "Auto", description: "Edits freely · asks for commands", icon: Shield },
+  { id: "full", label: "Turbo", triggerLabel: "Turbo", description: "Edits and runs without asking", icon: ShieldAlert }
 ];
 
 export function PermissionPicker({ onSelectDone }: { onSelectDone?: () => void }) {

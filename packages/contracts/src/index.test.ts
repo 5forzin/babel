@@ -5,6 +5,8 @@ import {
   BABEL_STOP_REASONS,
   BootstrapManifestSchema,
   LibraryItemSchema,
+  PermissionDecisionSchema,
+  PermissionResolutionSchema,
   PlaybookRuleSchema,
   ProviderUpsertSchema,
   RemoteNodeSchema
@@ -84,6 +86,23 @@ test("BootstrapManifestSchema validates schemaVersion 2 Babel manifest", () => {
     features: { browserPane: true, terminalPane: true, remoteNodes: true }
   });
   assert.equal(parsed.appName, "Babel");
+});
+
+test("PermissionResolutionSchema accepts the three decisions and bounds the reason", () => {
+  assert.deepEqual(PermissionDecisionSchema.options, ["allow", "always", "deny"]);
+  for (const decision of PermissionDecisionSchema.options) {
+    assert.deepEqual(PermissionResolutionSchema.parse({ decision }), { decision });
+  }
+  assert.deepEqual(PermissionResolutionSchema.parse({ decision: "deny", reason: "Not in this repository." }), {
+    decision: "deny",
+    reason: "Not in this repository."
+  });
+  assert.equal(PermissionResolutionSchema.safeParse({ decision: "deny", reason: "x".repeat(2000) }).success, true);
+
+  const invalid = [{}, { decision: "maybe" }, { decision: "allow", reason: 5 }, { decision: "deny", reason: "x".repeat(2001) }, null, "allow"];
+  for (const body of invalid) {
+    assert.equal(PermissionResolutionSchema.safeParse(body).success, false, JSON.stringify(body)?.slice(0, 60));
+  }
 });
 
 test("BABEL_STOP_REASONS names the stop reasons that clients branch on", () => {

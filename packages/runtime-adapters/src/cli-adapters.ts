@@ -3,12 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { BABEL_STOP_REASONS } from "@babel-harness/contracts";
+import { BABEL_STOP_REASONS, type PermissionMode } from "@babel-harness/contracts";
 import { TurnGuardrailError, assertTurnGuardrails } from "./guardrails.js";
 import { compileJsonSchema, formatJsonSchemaIssues, type JsonSchemaValidator } from "./json-schema.js";
 import {
   DEFAULT_MCP_BRIDGE_SERVER_NAME,
   emptyRequestUsage,
+  mcpToolName,
   readTokenCount,
   type AdapterRunInput,
   type AdapterRunResult,
@@ -176,6 +177,66 @@ function resolveBridgeServerName(bridge: McpBridgeConfig): string {
     );
   }
   return serverName;
+}
+
+/** Built-in tools of the Claude CLI that change files or run commands. */
+const CLAUDE_MUTATING_TOOLS = "Edit,Write,NotebookEdit,Bash,PowerShell";
+
+/** Every built-in tool a turn without tools is started without. */
+const CLAUDE_BUILTIN_TOOLS =
+  "Bash,PowerShell,Edit,Write,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch,Task,Agent,Skill,ToolSearch";
+
+/**
+ * Builds the Claude CLI arguments that decide what a turn may do without asking, and who answers
+ * when it has to ask. The flags and their effect were verified against Claude CLI 2.1.341:
+ *
+ * - `--permission-mode manual` asks before every edit and every command, `acceptEdits` asks before
+ *   commands only, `dontAsk` denies both and `bypassPermissions` runs both.
+ * - `--permission-prompts none` denies whatever would have asked, without waiting for anybody.
+ * - `--permission-prompts host --permission-prompt-tool <tool>` sends each question to an MCP tool.
+ *   The CLI keeps that tool away from the model; it is denied as a model tool here as well, so
+ *   that this does not depend on the build of the CLI.
+ *
+ * A turn can only ask when its bridge names a permission prompt tool. Review turns and turns
+ * without tools never ask, and a turn in full mode has nothing to ask about.
+ */
+export function buildClaudePermissionArgs(options: {
+  enableTools?: boolean;
+  permissionMode?: PermissionMode;
+  bridge?: McpBridgeConfig;
+}): string[] {
+  if (options.enableTools === false) {
+    return ["--permission-mode", "dontAsk", "--permission-prompts", "none", "--disallowedTools", CLAUDE_BUILTIN_TOOLS];
+  }
+  if (options.permissionMode === "review") {
+    // dontAsk rather than plan mode: a plan turn would wait for its plan to be accepted.
+    return ["--permission-mode", "dontAsk", "--permission-prompts", "none", "--disallowedTools", CLAUDE_MUTATING_TOOLS];
+  }
+  if (options.permissionMode === "full") {
+    return ["--permission-mode", "bypassPermissions", "--permission-prompts", "none"];
+  }
+
+  const cliMode = options.permissionMode === "ask" ? "manual" : "acceptEdits";
+  const promptTool = options.bridge?.permissionPromptTool?.trim();
+  if (!options.bridge || !promptTool) {
+    return ["--permission-mode", cliMode, "--permission-prompts", "none"];
+  }
+  if (!MCP_SERVER_NAME_PATTERN.test(promptTool)) {
+    throw new Error(
+      `Invalid permission prompt tool name "${promptTool}": only letters, digits, "_" and "-" are allowed.`
+    );
+  }
+  const promptToolName = mcpToolName(resolveBridgeServerName(options.bridge), promptTool);
+  return [
+    "--permission-mode",
+    cliMode,
+    "--permission-prompts",
+    "host",
+    "--permission-prompt-tool",
+    promptToolName,
+    "--disallowedTools",
+    promptToolName
+  ];
 }
 
 /**
@@ -529,24 +590,11 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
           : "Could not determine whether the installed Claude CLI accepts --max-turns; the tool-round limit is not enforced for this turn.";
     }
   }
-  if (input.enableTools === false) {
-    args.push(
-      "--permission-mode",
-      "dontAsk",
-      "--disallowedTools",
-      "Bash,PowerShell,Edit,Write,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch,Task,Agent,Skill,ToolSearch"
-    );
-  } else if (input.permissionMode === "review") {
-    // True read-only review mode (never enters interactive plan mode requiring ExitPlanMode)
-    args.push("--permission-mode", "dontAsk", "--disallowedTools", "Edit,Write,NotebookEdit,Bash,PowerShell");
-  } else {
-    const cliPerm = input.permissionMode === "full" ? "bypassPermissions" : "acceptEdits";
-    args.push("--permission-mode", cliPerm);
-  }
+  args.push(...buildClaudePermissionArgs({ enableTools: input.enableTools, permissionMode: input.permissionMode, bridge }));
   if (bridgeServerName) {
-    // A headless turn cannot answer a permission prompt, and without a rule every MCP call is
-    // denied. The bridge's tools are therefore allowed as a whole: which tools a turn may use is
-    // decided by what the bridge exposes to it.
+    // Without a rule the CLI would ask before every MCP call. The bridge's tools are therefore
+    // allowed as a whole: which tools a turn may use is decided by what the bridge exposes to it,
+    // and which of their calls need approval by the hooks of the bridge.
     args.push("--allowedTools", `mcp__${bridgeServerName}`);
   }
 

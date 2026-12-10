@@ -97,6 +97,13 @@ export interface McpBridgeConfig {
    * Letters, digits, `_` and `-` only. Defaults to `DEFAULT_MCP_BRIDGE_SERVER_NAME`.
    */
   serverName?: string;
+  /**
+   * Name of the bridge tool that answers the turn's permission prompts, as registered on the
+   * bridge (without the MCP prefix). When set, the Claude CLI asks this tool before it runs a call
+   * that needs approval in the turn's permission mode. When absent, nobody can be asked and such a
+   * call is denied at once.
+   */
+  permissionPromptTool?: string;
 }
 
 /** Name under which the Claude CLI exposes the tool `toolName` of the MCP server `serverName`. */

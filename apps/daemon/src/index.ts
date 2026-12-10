@@ -4,6 +4,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  PermissionResolutionSchema,
   ProviderUpsertSchema,
   type BootstrapManifest,
   type BrowserActionRequest,
@@ -28,6 +29,7 @@ import { LibraryService } from "./library-service.js";
 import { McpServer, TurnBridgeRegistry, resolveLoopbackMcpUrl } from "./mcp-server.js";
 import { createExternalMcpTools } from "./mcp-tools.js";
 import { NodeHubService } from "./node-hub.js";
+import { PermissionGateService, type PermissionEvent } from "./permission-gate.js";
 import { ProjectService } from "./project-service.js";
 import { ProviderRegistry } from "./provider-registry.js";
 import { SessionBusyError, SessionService, type MessageRecord, type SessionRecord, type SessionSyncEvent, type SwarmWorkerSpec } from "./session-service.js";
@@ -144,7 +146,7 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
   library.seedPacks(moduleHost.getLibraryPacks());
 
   const eventClients = new Set<WebSocket>();
-  const broadcastSyncEvent = (ev: SessionSyncEvent) => {
+  const broadcastSyncEvent = (ev: SessionSyncEvent | PermissionEvent) => {
     if (eventClients.size === 0) return;
     const payload = JSON.stringify(ev);
     for (const client of eventClients) {
@@ -164,6 +166,10 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
     resolveEndpointUrl: () => resolveLoopbackMcpUrl(server.address())
   });
 
+  // Permission requests reach the client that streams the turn and, over /ws/events, every other
+  // client of the daemon, so any of them can show a request and answer it.
+  const permissions = new PermissionGateService({ broadcast: broadcastSyncEvent });
+
   const sessions = new SessionService(
     db,
     providers,
@@ -175,7 +181,8 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
     nodeHub,
     projects,
     broadcastSyncEvent,
-    turnBridges
+    turnBridges,
+    permissions
   );
 
   const automations = new AutomationService(db, moduleHost, (spec) =>
@@ -239,7 +246,10 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         moduleSdk: true,
         // Turns accept outputSchema, maxBudgetUsd and maxBudgetTokens. Clients check this flag so a
         // guardrail is never sent to a daemon that would ignore it.
-        turnGuardrails: true
+        turnGuardrails: true,
+        // Turns accept interactivePermissions, and permission requests are answered over
+        // /api/sessions/:id/permissions.
+        interactivePermissions: true
       }
     };
   };
@@ -1022,6 +1032,8 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
             outputSchema: guardrails.outputSchema as Record<string, unknown> | undefined,
             maxBudgetUsd: guardrails.maxBudgetUsd as number | undefined,
             maxBudgetTokens: guardrails.maxBudgetTokens as number | undefined,
+            // Only a client that says it answers permission requests is ever asked.
+            interactivePermissions: body.interactivePermissions === true,
             signal: sse.signal,
             onEvent: sse.emit
           });
@@ -1041,6 +1053,34 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
       const sessAbortMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/abort$/);
       if (sessAbortMatch && req.method === "POST") {
         return sendJson(res, 200, { aborted: sessions.abortSession(decodeURIComponent(sessAbortMatch[1])) });
+      }
+      const sessPermissionsMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/permissions$/);
+      if (sessPermissionsMatch && req.method === "GET") {
+        return sendJson(res, 200, { pending: permissions.listPending(decodeURIComponent(sessPermissionsMatch[1])) });
+      }
+      const sessPermissionMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/permissions\/([^/]+)$/);
+      if (sessPermissionMatch && req.method === "POST") {
+        const sid = decodeURIComponent(sessPermissionMatch[1]);
+        const requestId = decodeURIComponent(sessPermissionMatch[2]);
+        let body: Record<string, unknown>;
+        try {
+          body = await readJsonBody(req);
+        } catch (err) {
+          return sendJson(res, 400, { error: `Invalid request body: ${err instanceof Error ? err.message : String(err)}` });
+        }
+        const resolution = PermissionResolutionSchema.safeParse(body);
+        if (!resolution.success) {
+          return sendJson(res, 400, {
+            error: 'Invalid permission decision: "decision" must be "allow", "always" or "deny", and "reason" a string of at most 2000 characters.'
+          });
+        }
+        const answered = permissions.resolve(sid, requestId, resolution.data.decision, resolution.data.reason);
+        if (!answered) {
+          return sendJson(res, 404, {
+            error: `Session "${sid}" has no pending permission request "${requestId}": it was already answered, or its turn has ended.`
+          });
+        }
+        return sendJson(res, 200, { ok: true });
       }
       const sessReviewMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/review$/);
       if (sessReviewMatch && req.method === "POST") {
@@ -1183,6 +1223,7 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
     terminalService,
     browserBridge,
     turnBridges,
+    permissions,
     async listen(): Promise<number> {
       return new Promise<number>((resolve) => {
         server.listen(config.port, config.bindHost, () => {
@@ -1218,6 +1259,8 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         }
       }
       sessions.abortAll();
+      // Whatever still waits for an answer is refused, and no approval survives the daemon.
+      permissions.close();
       mcpServer.close();
       automations.stop();
       terminalService.closeAll();

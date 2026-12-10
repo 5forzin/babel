@@ -255,7 +255,11 @@ export function createExternalMcpTools(deps: ExternalMcpToolDeps): AgentToolSpec
     throw new ToolInputError("No model is configured in Babel. Add a provider before starting a run.");
   };
 
-  const permissionModeNote = `Requests above the ceiling of this endpoint ("${deps.maxPermissionMode}") are lowered to it.`;
+  // Nobody answers a permission request for a run started here, so a mode grants only what it
+  // allows without asking.
+  const permissionModeNote =
+    'A run started here is unattended and nothing that needs approval is executed: "review" and "ask" neither edit files nor run commands, "auto" edits files but runs no commands, "full" does both. ' +
+    `Requests above the ceiling of this endpoint ("${deps.maxPermissionMode}") are lowered to it.`;
 
   const babelRun = defineTool(
     {
