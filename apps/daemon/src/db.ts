@@ -244,6 +244,16 @@ export function openBabelDatabase(sqlitePath: string): DatabaseSync {
       created_at TEXT NOT NULL,
       UNIQUE (session_id, seq)
     );
+
+    CREATE TABLE IF NOT EXISTS voice_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      gemini_api_key_enc TEXT NOT NULL DEFAULT '',
+      dictation_model TEXT NOT NULL DEFAULT 'gemini-flash-lite-latest',
+      live_model TEXT NOT NULL DEFAULT 'gemini-4-live',
+      live_voice TEXT NOT NULL DEFAULT 'Aoede',
+      dictation_clean INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   const now = new Date().toISOString();
@@ -256,6 +266,11 @@ export function openBabelDatabase(sqlitePath: string): DatabaseSync {
     INSERT OR IGNORE INTO cloud_session (id, hub_url, token_enc, account_json, last_synced_at, updated_at)
     VALUES (1, ?, '', NULL, NULL, ?)
   `).run(process.env.BABEL_CLOUD_URL?.trim() || "https://babel.sforzin.dev", now);
+
+  db.prepare(`
+    INSERT OR IGNORE INTO voice_settings (id, gemini_api_key_enc, dictation_model, live_model, live_voice, dictation_clean, updated_at)
+    VALUES (1, '', 'gemini-flash-lite-latest', 'gemini-4-live', 'Aoede', 1, ?)
+  `).run(now);
 
   // Backwards-compatible column migrations for existing sessions tables
   const sessionCols = new Set(

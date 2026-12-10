@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BrowserActionRequest } from "@babel-harness/contracts";
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, session, shell } from "electron";
 import { EmbeddedBrowserManager } from "./browser-manager.js";
 import { loadOrCreateDaemonToken, readDiscoveryToken, resolveBabelHome } from "./daemon-auth.js";
 
@@ -357,6 +357,41 @@ ipcMain.handle("browser:devtools", () => {
 });
 
 app.whenReady().then(() => {
+  // Allow microphone capture for the local Babel renderer origin (dictation and Live Voice)
+  const trustedAudioOrigins = new Set<string>([new URL(DAEMON_URL).origin]);
+  if (DEV_RENDERER_URL) {
+    try {
+      trustedAudioOrigins.add(new URL(DEV_RENDERER_URL).origin);
+    } catch {
+      /* ignore invalid dev URL */
+    }
+  }
+  const isTrustedAppOrigin = (originUrl: string | undefined): boolean => {
+    if (!originUrl) return false;
+    try {
+      return trustedAudioOrigins.has(new URL(originUrl).origin);
+    } catch {
+      return false;
+    }
+  };
+  const trustedPermissions = new Set<string>(["media", "clipboard-read", "clipboard-sanitized-write", "fullscreen"]);
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    const reqUrl = details?.requestingUrl || webContents.getURL();
+    if (!trustedPermissions.has(permission) || !isTrustedAppOrigin(reqUrl)) {
+      callback(false);
+      return;
+    }
+    if (permission === "media" && details && "mediaTypes" in details && Array.isArray(details.mediaTypes)) {
+      callback(details.mediaTypes.every((t) => t === "audio"));
+      return;
+    }
+    callback(true);
+  });
+  session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+    const origin = requestingOrigin || webContents?.getURL();
+    return trustedPermissions.has(permission) && isTrustedAppOrigin(origin);
+  });
+
   void createWindow();
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) void createWindow();

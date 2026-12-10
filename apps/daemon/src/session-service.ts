@@ -1,13 +1,14 @@
 import crypto from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type {
-  EffortLevel,
-  HandoffPacket,
-  KnowledgeSearchResult,
-  NormalizedAgentEvent,
-  PermissionMode,
-  ProviderProtocol,
-  RuntimeId
+import {
+  LibraryItemKindSchema,
+  type EffortLevel,
+  type HandoffPacket,
+  type KnowledgeSearchResult,
+  type NormalizedAgentEvent,
+  type PermissionMode,
+  type ProviderProtocol,
+  type RuntimeId
 } from "@babel-harness/contracts";
 import {
   CLAUDE_CLI_STRUCTURED_OUTPUT_TOOL,
@@ -652,14 +653,21 @@ export class SessionService {
           properties: {
             query: { type: "string", description: "Keywords, component type, or tags (e.g. 'pricing tailwind' or 'spotlight card')" },
             packId: { type: "string", description: "Optional library pack ID filter" },
+            kind: {
+              type: "string",
+              enum: ["component", "snippet", "template", "prompt", "reference"],
+              description: "Optional item kind filter"
+            },
             limit: { type: "number", description: "Max results (default 6)" }
           },
           required: ["query"]
         },
         execute: async (args) => {
           const q = typeof args.query === "string" ? args.query : "";
+          const parsedKind = typeof args.kind === "string" ? LibraryItemKindSchema.safeParse(args.kind) : null;
           const hits = this.library.search(q, {
             packId: typeof args.packId === "string" ? args.packId : undefined,
+            kind: parsedKind?.success ? parsedKind.data : undefined,
             limit: typeof args.limit === "number" ? args.limit : 6
           });
           const output =
@@ -668,7 +676,7 @@ export class SessionService {
               : hits
                   .map(
                     (h) =>
-                      `- [${h.id}] ${h.title} (${h.framework}/${h.language}) tags=[${h.tags.join(", ")}] — ${h.description}`
+                      `- [${h.id}] ${h.title} (${h.kind}, ${h.framework}/${h.language}) tags=[${h.tags.join(", ")}]${h.dependencies.length > 0 ? ` deps=[${h.dependencies.join(", ")}]` : ""} — ${h.description}`
                   )
                   .join("\n");
           return { ok: true, output };
@@ -688,7 +696,7 @@ export class SessionService {
           if (!item) return { ok: false, output: `Library item not found: ${String(args.id)}` };
           return {
             ok: true,
-            output: `Title: ${item.title}\nFramework: ${item.framework}\nDependencies: ${item.dependencies.join(", ") || "none"}\nNotes: ${item.usageNotes}\n\n\`\`\`${item.language}\n${item.code}\n\`\`\``
+            output: `Title: ${item.title}\nKind: ${item.kind}\nFramework: ${item.framework}\nDependencies: ${item.dependencies.join(", ") || "none"}\nNotes: ${item.usageNotes}\n\n\`\`\`${item.language}\n${item.code}\n\`\`\``
           };
         }
       },
@@ -2477,5 +2485,42 @@ export class SessionService {
       bridge?.close();
       turnEnded.abort();
     }
+  }
+
+  appendVoiceTurn(
+    sessionId: string,
+    input: { userText: string; assistantText: string; modelId?: string }
+  ): MessageRecord[] | null {
+    const session = this.getSession(sessionId);
+    if (!session) return null;
+
+    const userText = input.userText.trim();
+    const assistantText = input.assistantText.trim();
+    if (!userText && !assistantText) return this.listMessages(sessionId);
+
+    const baseTime = Date.now();
+    if (userText) {
+      const userId = `msg_${crypto.randomBytes(6).toString("hex")}`;
+      this.db
+        .prepare("INSERT INTO messages (id, session_id, role, content, created_at) VALUES (?, ?, 'user', ?, ?)")
+        .run(userId, sessionId, userText, new Date(baseTime).toISOString());
+      if (session.title === "New conversation" || session.title === "Nova conversa") {
+        const title = userText.replace(/\s+/g, " ").trim().slice(0, 56);
+        if (title) this.updateSession(sessionId, { title });
+      }
+    }
+    if (assistantText) {
+      const assistantId = `msg_${crypto.randomBytes(6).toString("hex")}`;
+      const ts = new Date(baseTime + 1).toISOString();
+      this.db
+        .prepare(
+          "INSERT INTO messages (id, session_id, role, content, model_id, runtime, created_at) VALUES (?, ?, 'assistant', ?, ?, ?, ?)"
+        )
+        .run(assistantId, sessionId, assistantText, input.modelId || "gemini-4-live", "custom-gateway", ts);
+      this.db.prepare("UPDATE sessions SET updated_at = ? WHERE id = ?").run(ts, sessionId);
+    }
+
+    this.emitSync({ type: "sessions.changed", sessionId });
+    return this.listMessages(sessionId);
   }
 }

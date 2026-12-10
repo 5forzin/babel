@@ -65,6 +65,7 @@ const SEARCH_INDEX: Array<{ tab: SettingsTab; label: string; keywords: string }>
   { tab: "appearance", label: "Theme & Dark Presets", keywords: "appearance theme dark light system pitch obsidian slate background" },
   { tab: "appearance", label: "Contrast & Font Size", keywords: "contrast strong font size geist 13px 14px 15px" },
   { tab: "appearance", label: "Conversation Steps & Metrics", keywords: "chat verbose steps execution metrics tokens latency" },
+  { tab: "voice", label: "Voice Dictation & Gemini Live", keywords: "voice dictation mic microphone audio transcribe gemini live conversation speech key" },
   { tab: "providers", label: "Providers & API Keys (CCR / BYOK)", keywords: "providers ccr anthropic openai openrouter ollama gateway api key tls ca" },
   { tab: "models", label: "Models Catalog & Visibility", keywords: "models claude gpt kimi grok default hide show" },
   { tab: "environment", label: "Browser & Remote Nodes", keywords: "environment browser url nodes relay contabo ssh" },
@@ -260,11 +261,16 @@ export function SettingsModal() {
   const selectedModelId = useBabelStore((s) => s.selectedModelId);
   const setSelectedModelId = useBabelStore((s) => s.setSelectedModelId);
   const refreshBootstrap = useBabelStore((s) => s.refreshBootstrap);
+  const voiceConfig = useBabelStore((s) => s.voiceConfig);
+  const refreshVoiceConfig = useBabelStore((s) => s.refreshVoiceConfig);
+  const updateVoiceConfig = useBabelStore((s) => s.updateVoiceConfig);
   const showToast = useBabelStore((s) => s.showToast);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [modelSearch, setModelSearch] = useState("");
   const [browserUrlDraft, setBrowserUrlDraft] = useState(browserUrl);
+  const [voiceKeyDraft, setVoiceKeyDraft] = useState("");
+  const [voiceBusy, setVoiceBusy] = useState(false);
 
   // Project editor & add-project state
   const [addingRailProject, setAddingRailProject] = useState(false);
@@ -302,6 +308,12 @@ export function SettingsModal() {
   useEffect(() => {
     setBrowserUrlDraft(browserUrl);
   }, [browserUrl]);
+
+  useEffect(() => {
+    if (activeModal === "settings" && settingsTab === "voice" && !voiceConfig) {
+      void refreshVoiceConfig();
+    }
+  }, [activeModal, settingsTab, voiceConfig, refreshVoiceConfig]);
 
   const activeProject = useMemo(
     () =>
@@ -515,6 +527,7 @@ export function SettingsModal() {
   const primaryTabs: Array<{ id: SettingsTab; label: string }> = [
     { id: "general", label: "General" },
     { id: "appearance", label: "Appearance" },
+    { id: "voice", label: "Voice" },
     { id: "models", label: "Models" },
     { id: "providers", label: "Providers" },
     { id: "environment", label: "Environment" },
@@ -524,6 +537,7 @@ export function SettingsModal() {
   const pageMeta: Record<SettingsTab, { title: string; subtitle: string }> = {
     general: { title: "General", subtitle: "Configure agent execution, permissions, and input behavior." },
     appearance: { title: "Appearance", subtitle: "Configure Babel's visual theme, contrast, and display preferences." },
+    voice: { title: "Voice & Live Audio", subtitle: "Configure Gemini API key, microphone dictation, and real-time voice conversations." },
     models: { title: "Models", subtitle: "Manage discovered models, defaults, and composer visibility." },
     providers: { title: "Providers", subtitle: "Manage locally encrypted BYOK API keys, gateways, and custom CA certs." },
     environment: { title: "Environment", subtitle: "Configure Embedded Browser defaults and paired Babel Nodes." },
@@ -1026,6 +1040,209 @@ export function SettingsModal() {
                           <span className="text-ink-3">#</span>
                           <span>{DARK_PRESET_META[uiPrefs.darkPreset].bgHex.replace("#", "")}</span>
                         </div>
+                      }
+                    />
+                  </SettingGroup>
+                </>
+              )}
+
+              {/* ===================== VOICE ===================== */}
+              {settingsTab === "voice" && (
+                <>
+                  <SettingGroup
+                    title="Gemini API Credentials"
+                    subtitle="Stored locally in Babel's encrypted vault and used exclusively for speech dictation and Live Voice."
+                  >
+                    <SettingRow
+                      title="API key status"
+                      description={
+                        voiceConfig?.hasApiKey
+                          ? voiceConfig.keySource === "vault"
+                            ? `Configured in encrypted vault (${voiceConfig.keyHint || "saved"}).`
+                            : `Loaded from environment variable (${voiceConfig.keyHint || "GEMINI_API_KEY"}).`
+                          : "No Gemini API key configured yet. Paste a key restricted to the Generative Language API."
+                      }
+                      control={
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium ${
+                              voiceConfig?.hasApiKey
+                                ? "border border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                                : "border border-hairline bg-surface-2 text-ink-3"
+                            }`}
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                voiceConfig?.hasApiKey ? "bg-emerald-400" : "bg-ink-3"
+                              }`}
+                            />
+                            {voiceConfig?.hasApiKey ? "Connected" : "Not set"}
+                          </span>
+                          {voiceConfig?.keySource === "vault" && (
+                            <button
+                              type="button"
+                              disabled={voiceBusy}
+                              onClick={async () => {
+                                setVoiceBusy(true);
+                                try {
+                                  await updateVoiceConfig({ clearApiKey: true });
+                                } finally {
+                                  setVoiceBusy(false);
+                                }
+                              }}
+                              className="h-7 rounded-full border border-hairline px-2.5 text-[11.5px] text-ink-2 transition-colors hover:border-red-500/40 hover:text-red-400 disabled:opacity-45"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                      }
+                    />
+                    <div className="flex items-center gap-2.5 px-4 py-3.5">
+                      <KeyRound className="h-4 w-4 shrink-0 text-ink-3" strokeWidth={1.7} />
+                      <input
+                        type="password"
+                        value={voiceKeyDraft}
+                        onChange={(e) => setVoiceKeyDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && voiceKeyDraft.trim() && !voiceBusy) {
+                            e.preventDefault();
+                            setVoiceBusy(true);
+                            void updateVoiceConfig({ apiKey: voiceKeyDraft.trim() })
+                              .then(() => setVoiceKeyDraft(""))
+                              .finally(() => setVoiceBusy(false));
+                          }
+                        }}
+                        placeholder={
+                          voiceConfig?.hasApiKey
+                            ? "Paste a new AIza... key to replace the stored key"
+                            : "AIza... (Google AI Studio / GCP Generative Language key)"
+                        }
+                        className="h-8.5 min-w-0 flex-1 rounded-ctl border border-hairline bg-surface-2/70 px-3 text-[12.5px] text-ink-1 placeholder:text-ink-3 focus:border-strong focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={voiceBusy || !voiceKeyDraft.trim()}
+                        onClick={async () => {
+                          if (!voiceKeyDraft.trim()) return;
+                          setVoiceBusy(true);
+                          try {
+                            await updateVoiceConfig({ apiKey: voiceKeyDraft.trim() });
+                            setVoiceKeyDraft("");
+                          } finally {
+                            setVoiceBusy(false);
+                          }
+                        }}
+                        className="h-8.5 shrink-0 rounded-full bg-ink-1 px-4 text-[12px] font-medium text-canvas transition-opacity hover:opacity-90 disabled:opacity-40"
+                      >
+                        {voiceBusy ? "Saving..." : "Save key"}
+                      </button>
+                    </div>
+                  </SettingGroup>
+
+                  <SettingGroup
+                    title="Dictation"
+                    subtitle="Tap the mic button in the composer or press Ctrl+Shift+M to dictate directly into your prompt."
+                  >
+                    <SettingRow
+                      title="Transcription model"
+                      description="Fast Gemini audio model used to transcribe recorded clips."
+                      control={
+                        <PillDropdown<string>
+                          value={voiceConfig?.dictationModel ?? "gemini-flash-lite-latest"}
+                          minWidth={210}
+                          ariaLabel="Dictation model"
+                          options={(
+                            voiceConfig?.availableDictationModels ?? [
+                              {
+                                id: "gemini-flash-lite-latest",
+                                label: "Gemini Flash-Lite (Fastest)",
+                                description: "Sub-second transcription, ultra low cost."
+                              }
+                            ]
+                          ).map((m) => ({ value: m.id, label: m.label, description: m.description }))}
+                          onChange={(v) => void updateVoiceConfig({ dictationModel: v })}
+                        />
+                      }
+                    />
+                    <SettingRow
+                      title="Clean punctuation & dev terms"
+                      description="Automatically punctuate sentences, fix technical names (API, Docker, TypeScript), and trim filler words."
+                      control={
+                        <Switch
+                          checked={voiceConfig?.dictationClean ?? true}
+                          onChange={(next) => void updateVoiceConfig({ dictationClean: next })}
+                          ariaLabel="Clean punctuation and technical terms"
+                        />
+                      }
+                    />
+                    <SettingRow
+                      title="Shortcuts"
+                      description="Start or stop dictation hands-free, or discard a clip mid-recording."
+                      control={
+                        <div className="flex items-center gap-1.5 text-[11px] text-ink-2">
+                          <kbd className="rounded-[5px] border border-hairline bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-ink-1">
+                            Ctrl+Shift+M
+                          </kbd>
+                          <span className="text-ink-3">toggle</span>
+                          <kbd className="ml-1 rounded-[5px] border border-hairline bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-ink-1">
+                            Esc
+                          </kbd>
+                          <span className="text-ink-3">cancel</span>
+                        </div>
+                      }
+                    />
+                  </SettingGroup>
+
+                  <SettingGroup
+                    title="Live Voice Conversation"
+                    subtitle="Full-duplex real-time voice dialogue with native 24 kHz speech, instant barge-in, and automatic context compression."
+                  >
+                    <SettingRow
+                      title="Live audio model"
+                      description="Gemini bidirectional native-audio model used for real-time voice sessions."
+                      control={
+                        <PillDropdown<string>
+                          value={voiceConfig?.liveModel ?? "gemini-4-live"}
+                          minWidth={210}
+                          ariaLabel="Live Voice model"
+                          options={(
+                            voiceConfig?.availableLiveModels ?? [
+                              {
+                                id: "gemini-4-live",
+                                label: "Gemini 4 Live (Recommended)",
+                                description: "Natural 24 kHz voice, lowest token footprint."
+                              }
+                            ]
+                          ).map((m) => ({ value: m.id, label: m.label, description: m.description }))}
+                          onChange={(v) => void updateVoiceConfig({ liveModel: v })}
+                        />
+                      }
+                    />
+                    <SettingRow
+                      title="Voice preset"
+                      description="Timbre used when Babel speaks back. You can also switch voices mid-call."
+                      control={
+                        <PillDropdown<string>
+                          value={voiceConfig?.liveVoice ?? "Aoede"}
+                          minWidth={176}
+                          ariaLabel="Live Voice preset"
+                          options={(
+                            voiceConfig?.availableVoices ?? [
+                              { id: "Aoede", label: "Aoede", description: "Warm, natural, expressive" }
+                            ]
+                          ).map((v) => ({ value: v.id, label: v.label, description: v.description }))}
+                          onChange={(v) => void updateVoiceConfig({ liveVoice: v })}
+                        />
+                      }
+                    />
+                    <SettingRow
+                      title="Long-session compression"
+                      description="Sliding-window audio context compression stays enabled automatically so long conversations do not spike token costs."
+                      control={
+                        <span className="rounded-full border border-hairline bg-surface-2 px-2.5 py-1 text-[11px] font-medium text-ink-2">
+                          Always on
+                        </span>
                       }
                     />
                   </SettingGroup>

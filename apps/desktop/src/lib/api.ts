@@ -127,6 +127,43 @@ export interface UndoResult extends RedoResult {
   restoredPrompt: string;
 }
 
+export interface VoiceOption {
+  id: string;
+  label: string;
+  description: string;
+}
+
+export interface VoiceModelOption {
+  id: string;
+  label: string;
+  description: string;
+}
+
+export interface PublicVoiceConfig {
+  hasApiKey: boolean;
+  keySource: "vault" | "env" | "none";
+  keyHint: string;
+  dictationModel: string;
+  liveModel: string;
+  liveVoice: string;
+  dictationClean: boolean;
+  availableVoices: VoiceOption[];
+  availableDictationModels: VoiceModelOption[];
+  availableLiveModels: VoiceModelOption[];
+}
+
+export interface TranscribeAudioResult {
+  ok: true;
+  text: string;
+  model: string;
+  durationMs: number;
+  usage: {
+    promptTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  };
+}
+
 export interface MessageRecord {
   id: string;
   sessionId: string;
@@ -186,9 +223,39 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const babelApi = {
   bootstrap: () =>
-    apiJson<{ manifest: BootstrapManifest; profile: UserProfile; cloud: CloudStatus; browserState: { connected: boolean; url: string; title: string } }>("/api/bootstrap"),
+    apiJson<{
+      manifest: BootstrapManifest;
+      profile: UserProfile;
+      cloud: CloudStatus;
+      browserState: { connected: boolean; url: string; title: string };
+      voice?: PublicVoiceConfig;
+    }>("/api/bootstrap"),
   updateProfile: (patch: Partial<UserProfile>) =>
     apiJson<{ profile: UserProfile }>("/api/profile", { method: "PATCH", body: JSON.stringify(patch) }),
+
+  getVoiceConfig: () => apiJson<{ voice: PublicVoiceConfig }>("/api/voice/config"),
+  updateVoiceConfig: (patch: {
+    apiKey?: string;
+    clearApiKey?: boolean;
+    dictationModel?: string;
+    liveModel?: string;
+    liveVoice?: string;
+    dictationClean?: boolean;
+  }) =>
+    apiJson<{ voice: PublicVoiceConfig }>("/api/voice/config", {
+      method: "PATCH",
+      body: JSON.stringify(patch)
+    }),
+  transcribeAudio: (input: { audioBase64: string; mimeType?: string; model?: string; clean?: boolean }) =>
+    apiJson<TranscribeAudioResult>("/api/audio/transcribe", {
+      method: "POST",
+      body: JSON.stringify(input)
+    }),
+  appendVoiceTranscript: (sessionId: string, input: { userText: string; assistantText: string; modelId?: string }) =>
+    apiJson<{ ok: boolean; messages: MessageRecord[] }>(`/api/sessions/${encodeURIComponent(sessionId)}/voice-transcript`, {
+      method: "POST",
+      body: JSON.stringify(input)
+    }),
 
   cloudStatus: () => apiJson<{ cloud: CloudStatus }>("/api/cloud/status"),
   cloudSetHubUrl: (hubUrl: string) =>

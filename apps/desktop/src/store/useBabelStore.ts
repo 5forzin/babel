@@ -21,6 +21,7 @@ import {
   type CloudStatus,
   type MessageRecord,
   type ProjectRecord,
+  type PublicVoiceConfig,
   type SessionRecord,
   type StoredToolCall,
   type UserProfile
@@ -48,7 +49,7 @@ import {
 } from "../lib/permissions";
 
 export type PrimaryView = "chat" | "library" | "automations" | "nodes" | "modules";
-export type SettingsTab = "general" | "appearance" | "providers" | "models" | "environment" | "modules" | "account" | "project";
+export type SettingsTab = "general" | "appearance" | "voice" | "providers" | "models" | "environment" | "modules" | "account" | "project";
 export type RightSidebarMode = "menu" | "browser" | "diff" | "review";
 export type ThemeMode = "system" | "light" | "dark";
 export type ContrastMode = "default" | "strong";
@@ -162,6 +163,8 @@ interface BabelStore {
   manifest: BootstrapManifest | null;
   profile: UserProfile | null;
   cloud: CloudStatus | null;
+  voiceConfig: PublicVoiceConfig | null;
+  liveVoiceOpen: boolean;
   theme: "dark" | "light";
   uiPrefs: UiPreferences;
 
@@ -178,7 +181,7 @@ interface BabelStore {
   activeModal: null | "settings" | "commands" | "handoff" | "onboarding";
   settingsTab: SettingsTab;
   activeSettingsProjectId: string | null;
-  composerPopover: null | "models" | "effort" | "mode" | "node";
+  composerPopover: null | "models" | "effort" | "mode";
 
   workspaceDir: string;
   workspaceGit: WorkspaceGitInfo | null;
@@ -311,6 +314,17 @@ interface BabelStore {
   refreshNodes: () => Promise<void>;
   refreshAutomations: () => Promise<void>;
   setCloudStatus: (cloud: CloudStatus) => void;
+  setLiveVoiceOpen: (open: boolean) => void;
+  refreshVoiceConfig: () => Promise<void>;
+  updateVoiceConfig: (patch: {
+    apiKey?: string;
+    clearApiKey?: boolean;
+    dictationModel?: string;
+    liveModel?: string;
+    liveVoice?: string;
+    dictationClean?: boolean;
+  }) => Promise<void>;
+  appendVoiceTranscript: (userText: string, assistantText: string, modelId?: string) => Promise<void>;
 }
 
 const initialStreaming: StreamingState = {
@@ -335,6 +349,8 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
   manifest: null,
   profile: null,
   cloud: null,
+  voiceConfig: null,
+  liveVoiceOpen: false,
   theme: resolveTheme(initialPrefs.themeMode),
   uiPrefs: initialPrefs,
 
@@ -410,7 +426,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
   initialize: async () => {
     set({ loadingBootstrap: true });
     try {
-      const [{ manifest, profile, cloud }, { sessions }, { projects }, libRes, pbRes, modRes, autoRes] = await Promise.all([
+      const [{ manifest, profile, cloud, voice }, { sessions }, { projects }, libRes, pbRes, modRes, autoRes] = await Promise.all([
         babelApi.bootstrap(),
         babelApi.listSessions(),
         babelApi.listProjects(),
@@ -434,6 +450,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
         manifest,
         profile,
         cloud,
+        voiceConfig: voice ?? null,
         theme: resolvedTheme,
         uiPrefs: mergedPrefs,
         workspaceDir,
@@ -538,13 +555,14 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
   refreshBootstrap: async () => {
     set({ loadingBootstrap: true });
     try {
-      const { manifest, profile, cloud } = await babelApi.bootstrap();
+      const { manifest, profile, cloud, voice } = await babelApi.bootstrap();
       const curModel = get().selectedModelId;
       const validCur = manifest.models.some((m) => m.id === curModel);
       set({
         manifest,
         profile,
         cloud,
+        voiceConfig: voice ?? get().voiceConfig,
         nodes: manifest.nodes,
         modules: manifest.modules,
         selectedModelId: validCur ? curModel : manifest.models[0]?.id || "",
@@ -1296,5 +1314,37 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
     set({ automations, automationRuns: runs });
   },
 
-  setCloudStatus: (cloud) => set({ cloud })
+  setCloudStatus: (cloud) => set({ cloud }),
+  setLiveVoiceOpen: (open) => set({ liveVoiceOpen: open }),
+  refreshVoiceConfig: async () => {
+    try {
+      const { voice } = await babelApi.getVoiceConfig();
+      set({ voiceConfig: voice });
+    } catch {
+      /* ignore */
+    }
+  },
+  updateVoiceConfig: async (patch) => {
+    const { voice } = await babelApi.updateVoiceConfig(patch);
+    set({ voiceConfig: voice });
+  },
+  appendVoiceTranscript: async (userText, assistantText, modelId) => {
+    let sid = get().activeSessionId;
+    if (!sid) {
+      const state = get();
+      const { session } = await babelApi.createSession({
+        workspaceDir: state.workspaceDir || "",
+        nodeId: state.selectedNodeId,
+        modelId: state.selectedModelId,
+        effort: state.effort,
+        permissionMode: state.permissionMode
+      });
+      sid = session.id;
+      set((s) => ({ sessions: [session, ...s.sessions], activeSessionId: session.id }));
+    }
+    const res = await babelApi.appendVoiceTranscript(sid, { userText, assistantText, modelId });
+    if (get().activeSessionId === sid) {
+      set({ messages: res.messages });
+    }
+  }
 }));

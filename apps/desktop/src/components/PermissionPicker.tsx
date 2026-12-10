@@ -19,7 +19,13 @@ export const PERMISSION_OPTIONS: PermissionOption[] = [
   { id: "full", label: "Turbo", triggerLabel: "Turbo", description: "Edits and runs without asking", icon: ShieldAlert }
 ];
 
-export function PermissionPicker({ onSelectDone }: { onSelectDone?: () => void }) {
+export function PermissionPicker({
+  onSelectDone,
+  align = "left"
+}: {
+  onSelectDone?: () => void;
+  align?: "left" | "right";
+}) {
   const permissionMode = useBabelStore((s) => s.permissionMode);
   const setPermissionMode = useBabelStore((s) => s.setPermissionMode);
   const userDefaultMode = useBabelStore((s) => s.profile?.permissionMode ?? "ask");
@@ -54,6 +60,7 @@ export function PermissionPicker({ onSelectDone }: { onSelectDone?: () => void }
         anchorRef={triggerRef}
         onClose={() => setComposerPopover(null)}
         width={248}
+        align={align}
         maxHeight={260}
         minSpaceAbove={200}
         ariaLabel="Agent permission mode"

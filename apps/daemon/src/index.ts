@@ -4,6 +4,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  LibraryItemKindSchema,
   PermissionResolutionSchema,
   ProviderUpsertSchema,
   type BootstrapManifest,
@@ -51,6 +52,8 @@ import {
 } from "./session-service.js";
 export type { MessageRecord, SessionCompaction, SessionRecord, SessionSyncEvent, SwarmWorkerSpec };
 import { TerminalService } from "./terminal-service.js";
+import { VoiceService, type PublicVoiceConfig } from "./voice-service.js";
+export type { PublicVoiceConfig };
 import {
   createAgentWorktree,
   getStructuredWorktreeDiff,
@@ -78,7 +81,7 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > 8 * 1024 * 1024) throw new Error("Request body too large.");
+    if (total > 24 * 1024 * 1024) throw new Error("Request body too large.");
     chunks.push(buf);
   }
   const text = Buffer.concat(chunks).toString("utf8").trim();
@@ -188,6 +191,7 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
 
   // Checkpoints of the workspace files of a session, kept in the git repository of the workspace.
   const checkpoints = new CheckpointService(db);
+  const voiceService = new VoiceService(db, vault);
 
   const sessions = new SessionService(
     db,
@@ -391,8 +395,36 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
           manifest: await buildManifest(),
           profile: getProfile(),
           cloud: cloudClient.getStatus(),
-          browserState: browserBridge.getState()
+          browserState: browserBridge.getState(),
+          voice: voiceService.getPublicConfig()
         });
+      }
+
+      // Voice Dictation & Gemini Live Configuration
+      if (pathname === "/api/voice/config" && req.method === "GET") {
+        return sendJson(res, 200, { voice: voiceService.getPublicConfig() });
+      }
+      if (pathname === "/api/voice/config" && req.method === "PATCH") {
+        const body = await readJsonBody(req);
+        const voice = voiceService.updateConfig({
+          apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
+          clearApiKey: body.clearApiKey === true,
+          dictationModel: typeof body.dictationModel === "string" ? body.dictationModel : undefined,
+          liveModel: typeof body.liveModel === "string" ? body.liveModel : undefined,
+          liveVoice: typeof body.liveVoice === "string" ? body.liveVoice : undefined,
+          dictationClean: typeof body.dictationClean === "boolean" ? body.dictationClean : undefined
+        });
+        return sendJson(res, 200, { voice });
+      }
+      if (pathname === "/api/audio/transcribe" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const result = await voiceService.transcribeAudio({
+          audioBase64: typeof body.audioBase64 === "string" ? body.audioBase64 : "",
+          mimeType: typeof body.mimeType === "string" ? body.mimeType : "audio/webm",
+          model: typeof body.model === "string" ? body.model : undefined,
+          clean: typeof body.clean === "boolean" ? body.clean : undefined
+        });
+        return sendJson(res, 200, result);
       }
 
       // Babel Cloud Account, Plans, Registry, Sync & Managed Relay
@@ -566,7 +598,10 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
       if (pathname === "/api/library" && req.method === "GET") {
         const q = url.searchParams.get("q")?.trim() || "";
         const packId = url.searchParams.get("packId")?.trim() || undefined;
-        const items = q ? library.search(q, { packId, limit: 25 }) : library.list({ packId });
+        const rawKind = url.searchParams.get("kind")?.trim() || undefined;
+        const parsedKind = rawKind ? LibraryItemKindSchema.safeParse(rawKind) : null;
+        const kind = parsedKind?.success ? parsedKind.data : undefined;
+        const items = q ? library.search(q, { packId, kind, limit: 25 }) : library.list({ packId, kind });
         return sendJson(res, 200, { items });
       }
       if (pathname === "/api/library" && req.method === "POST") {
@@ -1161,6 +1196,17 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         const restored = sessRestoreMatch[2] === "undo" ? await sessions.undoSession(sid) : await sessions.redoSession(sid);
         return sendJson(res, 200, restored);
       }
+      const sessVoiceMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/voice-transcript$/);
+      if (sessVoiceMatch && req.method === "POST") {
+        const sid = decodeURIComponent(sessVoiceMatch[1]);
+        const body = await readJsonBody(req);
+        const saved = sessions.appendVoiceTurn(sid, {
+          userText: typeof body.userText === "string" ? body.userText : "",
+          assistantText: typeof body.assistantText === "string" ? body.assistantText : "",
+          modelId: typeof body.modelId === "string" ? body.modelId : "gemini-4-live"
+        });
+        return sendJson(res, saved ? 201 : 404, saved ? { ok: true, messages: saved } : { error: "Session not found." });
+      }
       const sessIdMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
       if (sessIdMatch && req.method === "PATCH") {
         const sid = decodeURIComponent(sessIdMatch[1]);
@@ -1238,6 +1284,34 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
       return;
     }
 
+    if (url.pathname === "/ws/voice-live") {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        const voice = url.searchParams.get("voice") || undefined;
+        const model = url.searchParams.get("model") || undefined;
+        const sessionId = url.searchParams.get("sessionId") || undefined;
+        let contextSummary: string | undefined;
+        if (sessionId) {
+          const sess = sessions.getSession(sessionId);
+          if (sess) {
+            const recent = sessions
+              .listMessages(sessionId)
+              .filter((m) => m.role === "user" || m.role === "assistant")
+              .slice(-4)
+              .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content.slice(0, 320)}`)
+              .join("\n");
+            contextSummary = [
+              `Workspace: ${sess.workspaceDir}${sess.gitBranch ? ` (branch: ${sess.gitBranch})` : ""}`,
+              recent ? `Recent chat:\n${recent}` : ""
+            ]
+              .filter(Boolean)
+              .join("\n");
+          }
+        }
+        voiceService.attachLiveSession(ws, { voice, model, contextSummary });
+      });
+      return;
+    }
+
     if (url.pathname === "/ws/events") {
       wss.handleUpgrade(req, socket, head, (ws) => {
         eventClients.add(ws);
@@ -1275,6 +1349,7 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
     turnBridges,
     permissions,
     checkpoints,
+    voiceService,
     async listen(): Promise<number> {
       return new Promise<number>((resolve) => {
         server.listen(config.port, config.bindHost, () => {
@@ -1315,6 +1390,7 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
       mcpServer.close();
       automations.stop();
       terminalService.closeAll();
+      voiceService.closeAll();
       nodeHub.closeAll();
       eventClients.clear();
       for (const client of wss.clients) {

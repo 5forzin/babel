@@ -1,5 +1,5 @@
 import type { EffortLevel } from "@babel-harness/contracts";
-import { HelpCircle, Sparkles } from "lucide-react";
+import { HelpCircle } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { useBabelStore } from "../store/useBabelStore";
 import { AnchoredPopover } from "./AnchoredPopover";
@@ -92,7 +92,7 @@ export function EffortPicker({ onSelectDone }: { onSelectDone?: () => void }) {
         aria-expanded={open}
         data-max={isMax ? "" : undefined}
         onClick={() => setComposerPopover(open ? null : "effort")}
-        className={`flex h-8 shrink-0 items-center gap-1.5 rounded-ctl px-2 text-[12.5px] font-medium leading-none transition-colors ${
+        className={`flex h-8 shrink-0 items-center rounded-ctl px-2 text-[12.5px] font-medium leading-none transition-colors ${
           isMax
             ? open
               ? "bg-spark/15 text-spark"
@@ -102,7 +102,6 @@ export function EffortPicker({ onSelectDone }: { onSelectDone?: () => void }) {
               : "text-ink-2 hover:bg-hover hover:text-ink-1"
         }`}
       >
-        <Sparkles className="h-3.5 w-3.5 shrink-0" strokeWidth={1.85} />
         <span>{current.label}</span>
       </button>
 

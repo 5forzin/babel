@@ -6,6 +6,7 @@ interface AnchoredPopoverProps {
   anchorRef: React.RefObject<HTMLElement | null>;
   onClose: () => void;
   width: number;
+  align?: "left" | "right";
   matchTriggerWidth?: boolean;
   preferDownward?: boolean;
   maxHeight?: number;
@@ -27,6 +28,7 @@ export function AnchoredPopover({
   anchorRef,
   onClose,
   width,
+  align = "left",
   matchTriggerWidth = false,
   preferDownward = false,
   maxHeight = 440,
@@ -54,7 +56,8 @@ export function AnchoredPopover({
 
       const desiredWidth = matchTriggerWidth ? Math.max(width, rect.width) : width;
       const actualWidth = Math.min(desiredWidth, vw - margin * 2);
-      const left = Math.max(margin, Math.min(rect.left, vw - actualWidth - margin));
+      const preferredLeft = align === "right" ? rect.right - actualWidth : rect.left;
+      const left = Math.max(margin, Math.min(preferredLeft, vw - actualWidth - margin));
 
       const spaceAbove = rect.top - margin - gap;
       const spaceBelow = vh - rect.bottom - margin - gap;
@@ -86,7 +89,7 @@ export function AnchoredPopover({
       window.removeEventListener("resize", updatePosition);
       window.removeEventListener("scroll", updatePosition, true);
     };
-  }, [open, anchorRef, width, matchTriggerWidth, preferDownward, maxHeight, minSpaceAbove]);
+  }, [open, anchorRef, width, align, matchTriggerWidth, preferDownward, maxHeight, minSpaceAbove]);
 
   useEffect(() => {
     if (!open) return;

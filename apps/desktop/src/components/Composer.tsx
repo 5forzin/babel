@@ -1,76 +1,12 @@
-import { ArrowUp, Check, ChevronDown, Plus, ShieldAlert, Square } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { ArrowUp, AudioLines, Loader2, Mic, Plus, ShieldAlert, Square } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { babelApi } from "../lib/api";
+import { startDictationRecording, type DictationSession } from "../lib/voice-audio";
 import { useBabelStore } from "../store/useBabelStore";
-import { AnchoredPopover } from "./AnchoredPopover";
-import { IconNodes } from "./BabelIcons";
 import { EffortPicker } from "./EffortPicker";
+import { LiveVoicePanel } from "./LiveVoicePanel";
 import { ModelPicker } from "./ModelPicker";
 import { PermissionPicker } from "./PermissionPicker";
-
-function NodePicker({ onSelectDone }: { onSelectDone?: () => void }) {
-  const nodes = useBabelStore((s) => s.nodes);
-  const selectedNodeId = useBabelStore((s) => s.selectedNodeId);
-  const setSelectedNodeId = useBabelStore((s) => s.setSelectedNodeId);
-  const composerPopover = useBabelStore((s) => s.composerPopover);
-  const setComposerPopover = useBabelStore((s) => s.setComposerPopover);
-
-  const open = composerPopover === "node";
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const active = nodes.find((n) => n.id === selectedNodeId) ?? nodes[0];
-
-  if (nodes.length <= 1) return null;
-
-  return (
-    <>
-      <button
-        ref={triggerRef}
-        type="button"
-        onClick={() => setComposerPopover(open ? null : "node")}
-        className={`flex h-8 shrink-0 items-center gap-1.5 rounded-ctl px-2 text-[12px] leading-none transition-colors ${
-          open ? "bg-active text-ink-1" : "text-ink-2 hover:bg-hover hover:text-ink-1"
-        }`}
-      >
-        <IconNodes size={14} className="shrink-0" />
-        <span className="max-w-[96px] truncate">{active?.isLocal ? "Local" : active?.name ?? "Local"}</span>
-        <ChevronDown className="h-3 w-3 text-ink-3" />
-      </button>
-
-      <AnchoredPopover
-        open={open}
-        anchorRef={triggerRef}
-        onClose={() => setComposerPopover(null)}
-        width={260}
-        maxHeight={260}
-        ariaLabel="Select execution machine"
-      >
-        <div className="space-y-1 p-2">
-          <div className="px-2 pb-1 text-[11px] font-medium text-ink-3">Execution Machine (Babel Node)</div>
-          {nodes.map((n) => (
-            <button
-              key={n.id}
-              type="button"
-              onClick={() => {
-                setSelectedNodeId(n.id);
-                setComposerPopover(null);
-                onSelectDone?.();
-              }}
-              className="flex w-full items-center justify-between gap-2 rounded-ctl px-2.5 py-2 text-left hover:bg-hover"
-            >
-              <div className="flex min-w-0 items-center gap-2">
-                <span className={`h-2 w-2 rounded-full ${n.status === "online" ? "bg-success" : "bg-ink-3/50"}`} />
-                <div className="min-w-0">
-                  <div className="truncate text-[13px] font-medium text-ink-1">{n.name}</div>
-                  <div className="truncate text-[11px] text-ink-3">{n.isLocal ? "This machine" : n.endpoint}</div>
-                </div>
-              </div>
-              {selectedNodeId === n.id && <Check className="h-3.5 w-3.5 text-ink-1" />}
-            </button>
-          ))}
-        </div>
-      </AnchoredPopover>
-    </>
-  );
-}
 
 interface SparkParticle {
   x: number;
@@ -98,11 +34,119 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
   const cancelActiveTurn = useBabelStore((s) => s.cancelActiveTurn);
   const redactDraftSecrets = useBabelStore((s) => s.redactDraftSecrets);
   const dismissGuard = useBabelStore((s) => s.dismissGuard);
+  const voiceConfig = useBabelStore((s) => s.voiceConfig);
+  const liveVoiceOpen = useBabelStore((s) => s.liveVoiceOpen);
+  const setLiveVoiceOpen = useBabelStore((s) => s.setLiveVoiceOpen);
+  const openSettings = useBabelStore((s) => s.openSettings);
+  const showToast = useBabelStore((s) => s.showToast);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const sparkRef = useRef<HTMLCanvasElement>(null);
   const typingRef = useRef({ energy: 0, strokes: 0 });
+  const dictationRef = useRef<DictationSession | null>(null);
+  const [dictationState, setDictationState] = useState<"idle" | "recording" | "transcribing">("idle");
   const isMax = effort === "max";
+
+  useEffect(() => {
+    return () => {
+      dictationRef.current?.cancel();
+      dictationRef.current = null;
+    };
+  }, []);
+
+  const toggleDictation = useCallback(async () => {
+    if (dictationState === "transcribing") return;
+
+    if (dictationState === "recording") {
+      const active = dictationRef.current;
+      dictationRef.current = null;
+      if (!active) {
+        setDictationState("idle");
+        return;
+      }
+      setDictationState("transcribing");
+      try {
+        const clip = await active.stop();
+        if (clip.durationMs < 250) {
+          setDictationState("idle");
+          return;
+        }
+        const res = await babelApi.transcribeAudio({
+          audioBase64: clip.audioBase64,
+          mimeType: clip.mimeType
+        });
+        if (res.text) {
+          const cur = useBabelStore.getState().composerDraft;
+          const next = cur.trim() ? `${cur.trimEnd()} ${res.text}` : res.text;
+          setComposerDraft(next);
+          requestAnimationFrame(() => {
+            const el = textareaRef.current;
+            if (el) {
+              el.focus();
+              el.setSelectionRange(el.value.length, el.value.length);
+            }
+          });
+        } else {
+          showToast("No speech detected");
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      } finally {
+        setDictationState("idle");
+      }
+      return;
+    }
+
+    if (voiceConfig && !voiceConfig.hasApiKey) {
+      showToast("Add a Gemini API key in Settings -> Voice to enable dictation");
+      openSettings("voice");
+      return;
+    }
+    if (liveVoiceOpen) {
+      setLiveVoiceOpen(false);
+    }
+
+    try {
+      const session = await startDictationRecording();
+      dictationRef.current = session;
+      setDictationState("recording");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Could not access microphone");
+      setDictationState("idle");
+    }
+  }, [dictationState, liveVoiceOpen, openSettings, setComposerDraft, setLiveVoiceOpen, showToast, voiceConfig]);
+
+  // Global shortcut Ctrl+Shift+M to toggle dictation cleanly, Escape to cancel active recording
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        void toggleDictation();
+      } else if (e.key === "Escape" && dictationState === "recording") {
+        e.preventDefault();
+        dictationRef.current?.cancel();
+        dictationRef.current = null;
+        setDictationState("idle");
+        showToast("Dictation cancelled");
+      }
+    };
+    window.addEventListener("keydown", onGlobalKey);
+    return () => window.removeEventListener("keydown", onGlobalKey);
+  }, [dictationState, showToast, toggleDictation]);
+
+  const toggleLiveVoice = () => {
+    if (!liveVoiceOpen && voiceConfig && !voiceConfig.hasApiKey) {
+      showToast("Add a Gemini API key in Settings -> Voice to start Live Voice");
+      openSettings("voice");
+      return;
+    }
+    if (dictationState === "recording") {
+      dictationRef.current?.cancel();
+      dictationRef.current = null;
+      setDictationState("idle");
+    }
+    setLiveVoiceOpen(!liveVoiceOpen);
+  };
 
   useEffect(() => {
     if (autoFocus) textareaRef.current?.focus();
@@ -286,6 +330,8 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
         </div>
       )}
 
+      <LiveVoicePanel />
+
       <div className="composer" data-max={isMax ? "" : undefined}>
         <canvas ref={sparkRef} className="composer__sparks" aria-hidden="true" />
 
@@ -312,7 +358,15 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
               handleSubmit();
             }
           }}
-          placeholder={sendKey === "ctrl-enter" ? "Ask Babel anything... (Ctrl+Enter to send)" : "Ask Babel anything..."}
+          placeholder={
+            dictationState === "recording"
+              ? "Listening... click mic or press Ctrl+Shift+M to transcribe"
+              : dictationState === "transcribing"
+                ? "Transcribing..."
+                : sendKey === "ctrl-enter"
+                  ? "Ask Babel anything... (Ctrl+Enter to send)"
+                  : "Ask Babel anything..."
+          }
           className="relative z-10 block max-h-[208px] w-full resize-none overflow-y-auto bg-transparent px-2 py-2 text-[15px] leading-[24px] text-ink-1 placeholder:text-ink-3"
         />
 
@@ -330,30 +384,85 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
 
             <ModelPicker onSelectDone={focusInput} />
             <EffortPicker onSelectDone={focusInput} />
-            <PermissionPicker onSelectDone={focusInput} />
-            <NodePicker onSelectDone={focusInput} />
           </div>
 
-          {streamingActive ? (
+          <div className="flex shrink-0 items-center gap-1">
+            <PermissionPicker align="right" onSelectDone={focusInput} />
+
             <button
               type="button"
-              aria-label="Stop execution"
-              onClick={() => void cancelActiveTurn()}
-              className="anim-icon-swap flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl bg-cta-bg text-cta-fg hover:bg-cta-hover"
+              aria-label={
+                dictationState === "recording"
+                  ? "Stop dictation and transcribe"
+                  : dictationState === "transcribing"
+                    ? "Transcribing audio"
+                    : "Dictate (Ctrl+Shift+M)"
+              }
+              aria-pressed={dictationState === "recording"}
+              disabled={dictationState === "transcribing"}
+              onClick={() => void toggleDictation()}
+              title={
+                dictationState === "recording"
+                  ? "Stop dictation (Esc to cancel)"
+                  : dictationState === "transcribing"
+                    ? "Transcribing..."
+                    : "Dictate (Ctrl+Shift+M)"
+              }
+              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl transition-colors ${
+                dictationState === "recording"
+                  ? "bg-danger/15 text-danger hover:bg-danger/25"
+                  : "text-ink-2 hover:bg-hover hover:text-ink-1 disabled:opacity-60"
+              }`}
             >
-              <Square className="h-3 w-3 shrink-0 fill-current" />
+              {dictationState === "recording" ? (
+                <span className="composer-eq" aria-hidden="true">
+                  <i />
+                  <i />
+                  <i />
+                </span>
+              ) : dictationState === "transcribing" ? (
+                <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.8} />
+              ) : (
+                <Mic className="h-4 w-4 shrink-0" strokeWidth={1.7} />
+              )}
             </button>
-          ) : (
+
             <button
               type="button"
-              aria-label="Send message"
-              disabled={!composerDraft.trim()}
-              onClick={handleSubmit}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl bg-cta-bg text-cta-fg hover:bg-cta-hover disabled:cursor-not-allowed disabled:bg-active disabled:text-ink-3"
+              aria-label={liveVoiceOpen ? "Close Live Voice" : "Start Live Voice conversation"}
+              aria-pressed={liveVoiceOpen}
+              onClick={toggleLiveVoice}
+              title={liveVoiceOpen ? "End Live Voice" : "Live Voice (real-time conversation)"}
+              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl transition-colors ${
+                liveVoiceOpen
+                  ? "bg-spark/18 text-spark hover:bg-spark/25"
+                  : "text-ink-2 hover:bg-hover hover:text-ink-1"
+              }`}
             >
-              <ArrowUp className="h-4 w-4 shrink-0" strokeWidth={2} />
+              <AudioLines className="h-4 w-4 shrink-0" strokeWidth={1.75} />
             </button>
-          )}
+
+            {streamingActive ? (
+              <button
+                type="button"
+                aria-label="Stop execution"
+                onClick={() => void cancelActiveTurn()}
+                className="anim-icon-swap flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl bg-cta-bg text-cta-fg hover:bg-cta-hover"
+              >
+                <Square className="h-3 w-3 shrink-0 fill-current" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                aria-label="Send message"
+                disabled={!composerDraft.trim()}
+                onClick={handleSubmit}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl bg-cta-bg text-cta-fg hover:bg-cta-hover disabled:cursor-not-allowed disabled:bg-active disabled:text-ink-3"
+              >
+                <ArrowUp className="h-4 w-4 shrink-0" strokeWidth={2} />
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>
