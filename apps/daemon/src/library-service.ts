@@ -112,7 +112,9 @@ export class LibraryService {
     if (options?.enabledOnly) {
       sql += " AND enabled = 1";
     }
-    sql += " ORDER BY updated_at DESC LIMIT 300";
+    // Items written in the same instant, such as the seeded packs, share `updated_at`; the id
+    // settles their order.
+    sql += " ORDER BY updated_at DESC, id ASC LIMIT 300";
 
     const rows = this.db.prepare(sql).all(...params) as unknown as LibraryRow[];
     let items = rows.map((r) => this.rowToItem(r));
@@ -294,12 +296,17 @@ export class LibraryService {
         tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
       }
     }
+    // The manifest is part of the system prompt, which providers cache by prefix. Its text follows
+    // from the set of items alone, not from the order in which they were last edited: editing an
+    // item reorders the rows but leaves the manifest as it was.
+    const byName = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
     const topTags = Array.from(tagCounts.entries())
-      .sort((a, b) => b[1] - a[1])
+      .sort((a, b) => b[1] - a[1] || byName(a[0], b[0]))
       .slice(0, 16)
       .map(([t]) => t)
       .join(", ");
     const packList = Array.from(packCounts.entries())
+      .sort((a, b) => byName(a[0], b[0]))
       .map(([p, c]) => `${p} (${c})`)
       .join(", ");
 

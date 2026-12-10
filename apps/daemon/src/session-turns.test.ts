@@ -349,6 +349,13 @@ test("an aborted turn that unwinds late does not release the abort slot of the t
     await assert.rejects(second.done);
     assert.deepEqual(sessions.getActiveSessionIds(), []);
 
+    // The replacement started before the reply of the first turn was stored, so its history ends
+    // with the first prompt. Two user messages in a row reach the provider as one.
+    assert.deepEqual(
+      (provider.requests[1].messages as Array<{ role: string; content: string }>).filter((m) => m.role !== "system"),
+      [{ role: "user", content: "first prompt\n\nsecond prompt" }]
+    );
+
     const messages = sessions.listMessages(session.id);
     assert.deepEqual(
       messages.map((m) => [m.role, m.content, m.usage?.stopReason ?? null]),
@@ -356,7 +363,7 @@ test("an aborted turn that unwinds late does not release the abort slot of the t
         ["user", "first prompt", null],
         ["assistant", "partial reply to: first prompt", "aborted"],
         ["user", "second prompt", null],
-        ["assistant", "partial reply to: second prompt", "aborted"]
+        ["assistant", "partial reply to: first prompt\n\nsecond prompt", "aborted"]
       ],
       "each partial reply is stored next to its own prompt"
     );

@@ -80,8 +80,20 @@ export interface SessionRecord {
   archivedAt: string | null;
   gitRepo: string | null;
   gitBranch: string | null;
+  /**
+   * Message at which the history replayed to the model starts; null replays from the first one.
+   * Absent on a daemon that predates history compaction.
+   */
+  historyFloorMessageId?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Outcome of compacting a session. `compactedMessages` is 0 when there was nothing to compact. */
+export interface SessionCompaction {
+  session: SessionRecord;
+  compactedMessages: number;
+  summaryPreview: string;
 }
 
 export interface MessageRecord {
@@ -94,8 +106,11 @@ export interface MessageRecord {
   runtime: RuntimeId | null;
   toolCalls: StoredToolCall[];
   usage: {
+    /** Prompt tokens billed at the regular rate; cache reads and cache writes are counted apart. */
     inputTokens?: number;
     outputTokens?: number;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
     durationMs?: number;
     costUsd?: number;
     stopReason?: string;
@@ -351,6 +366,12 @@ export const babelApi = {
       method: "POST",
       body: JSON.stringify({ targetModelId })
     }),
+  /**
+   * Replaces the conversation a session replays to its model by a summary. The daemon answers 409
+   * while a turn of the session is running.
+   */
+  compactSession: (id: string) =>
+    apiJson<SessionCompaction>(`/api/sessions/${encodeURIComponent(id)}/compact`, { method: "POST", body: "{}" }),
 
   getWorkspace: (dir: string) => apiJson<{ git: WorkspaceGitInfo }>(`/api/workspace?dir=${encodeURIComponent(dir)}`),
   getDiff: (dir: string, file?: string | null) =>

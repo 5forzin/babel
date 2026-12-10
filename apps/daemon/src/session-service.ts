@@ -14,6 +14,7 @@ import {
   SUBMIT_RESULT_TOOL_NAME,
   assertTurnGuardrails,
   createWorkspaceTools,
+  leadingChars,
   mcpToolName,
   resolveGuardrailRuntimeKind,
   runAgentTurn,
@@ -25,6 +26,7 @@ import { evaluateSendPolicy } from "@babel-harness/secret-guard";
 import type { BrowserBridge } from "./browser-bridge.js";
 import { runWithConcurrency } from "./concurrency.js";
 import { getWorkspaceDiff, inspectWorkspaceGit } from "./git-service.js";
+import { discoverInstructionFiles, renderInstructionFiles } from "./instruction-discovery.js";
 import type { LearningService } from "./learning-service.js";
 import type { LibraryService } from "./library-service.js";
 import type { TurnBridgeHandle, TurnBridgeProvider } from "./mcp-server.js";
@@ -39,6 +41,12 @@ import {
 } from "./permission-gate.js";
 import type { ProjectService } from "./project-service.js";
 import type { ProviderRegistry } from "./provider-registry.js";
+import {
+  buildBudgetedHistory,
+  countReplayedMessages,
+  renderCompactionSummary,
+  resolveHistoryBudgetChars
+} from "./session-history.js";
 import type { TerminalService } from "./terminal-service.js";
 import {
   createAgentWorktree,
@@ -138,6 +146,12 @@ export interface SessionRecord {
   modelId: string;
   runtime: RuntimeId;
   runtimeSessionId: string | null;
+  /**
+   * Id of the message at which the history replayed to the model starts. Null replays from the
+   * first message. It moves forward when the history outgrows its budget and when the session is
+   * compacted.
+   */
+  historyFloorMessageId: string | null;
   effort: EffortLevel;
   permissionMode: PermissionMode;
   pinned: boolean;
@@ -148,6 +162,17 @@ export interface SessionRecord {
   createdAt: string;
   updatedAt: string;
 }
+
+/** What a compaction did to a session. */
+export interface SessionCompaction {
+  session: SessionRecord;
+  /** User and assistant messages the compaction moved below the history floor. */
+  compactedMessages: number;
+  /** Beginning of the summary that now stands in for them; empty when nothing was compacted. */
+  summaryPreview: string;
+}
+
+const SUMMARY_PREVIEW_CHARS = 400;
 
 export interface MessageRecord {
   id: string;
@@ -299,6 +324,7 @@ export class SessionService {
       modelId: String(r.model_id),
       runtime: String(r.runtime) as RuntimeId,
       runtimeSessionId: r.runtime_session_id ? String(r.runtime_session_id) : null,
+      historyFloorMessageId: r.history_floor_message_id ? String(r.history_floor_message_id) : null,
       effort: String(r.effort || "high") as EffortLevel,
       permissionMode: String(r.permission_mode || "ask") as PermissionMode,
       pinned: Number(r.pinned || 0) === 1,
@@ -328,9 +354,26 @@ export class SessionService {
     return row ? this.rowToSession(row) : null;
   }
 
+  /**
+   * What decides which part of a session's transcript a turn replays: the history floor and the
+   * summary that stands in for everything below it. The summary is kept out of `SessionRecord`,
+   * which every session list carries.
+   */
+  private readHistoryState(sessionId: string): { floorMessageId: string | null; compactionSummary: string | null } {
+    const row = this.db
+      .prepare("SELECT history_floor_message_id, compaction_summary FROM sessions WHERE id = ?")
+      .get(sessionId) as { history_floor_message_id: string | null; compaction_summary: string | null } | undefined;
+    return {
+      floorMessageId: row?.history_floor_message_id || null,
+      compactionSummary: row?.compaction_summary || null
+    };
+  }
+
   listMessages(sessionId: string): MessageRecord[] {
+    // Messages stored within the same millisecond keep the order they were stored in; the history
+    // floor is a position in this list.
     const rows = this.db
-      .prepare("SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC")
+      .prepare("SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC")
       .all(sessionId) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       id: String(r.id),
@@ -500,16 +543,19 @@ export class SessionService {
       );
 
     const msgs = this.db
-      .prepare("SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC")
+      .prepare("SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC")
       .all(id) as Array<Record<string, unknown>>;
 
     const insertMsg = this.db.prepare(`
       INSERT INTO messages (id, session_id, role, content, thinking, model_id, runtime, tool_calls_json, usage_json, handoff_json, structured_output_json, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
+    const copiedIds = new Map<string, string>();
     for (const m of msgs) {
+      const copyId = `msg_${crypto.randomBytes(6).toString("hex")}`;
+      copiedIds.set(String(m.id), copyId);
       insertMsg.run(
-        `msg_${crypto.randomBytes(6).toString("hex")}`,
+        copyId,
         forkedId,
         String(m.role),
         String(m.content),
@@ -522,6 +568,15 @@ export class SessionService {
         m.structured_output_json ? String(m.structured_output_json) : null,
         String(m.created_at)
       );
+    }
+
+    // The fork replays the same history as its source: the floor follows the copied message.
+    const history = this.readHistoryState(id);
+    const forkedFloor = history.floorMessageId ? copiedIds.get(history.floorMessageId) ?? null : null;
+    if (forkedFloor || history.compactionSummary) {
+      this.db
+        .prepare("UPDATE sessions SET history_floor_message_id = ?, compaction_summary = ? WHERE id = ?")
+        .run(forkedFloor, history.compactionSummary, forkedId);
     }
 
     const forked = this.getSession(forkedId);
@@ -1206,6 +1261,12 @@ export class SessionService {
     libraryPackIds?: string[];
     /** How the model reaches the tools named in `activeToolNames`. Defaults to "native". */
     toolSurface?: ToolSurface;
+    /**
+     * Adds the AGENTS.md / CLAUDE.md files found between the repository root and the workspace.
+     * Set for a turn on an HTTP runtime that works on this machine. Never set for the Claude CLI,
+     * which discovers those files itself and would otherwise receive every one of them twice.
+     */
+    includeWorkspaceInstructions?: boolean;
   }): string {
     const surface: ToolSurface = options.toolSurface ?? { kind: "native" };
     // A section that points the model at a Babel tool is written only when the model can reach the
@@ -1226,6 +1287,11 @@ export class SessionService {
       null;
     if (project?.instructions?.trim()) {
       parts.push(`[Project Instructions: ${project.name}]\n${project.instructions.trim()}`);
+    }
+
+    if (options.includeWorkspaceInstructions) {
+      const instructions = renderInstructionFiles(discoverInstructionFiles(options.workspaceDir));
+      if (instructions) parts.push(instructions);
     }
 
     const effectiveLibraryPacks =
@@ -1257,11 +1323,18 @@ export class SessionService {
     }
 
     if (toolsReachable) {
-      const nodes = this.nodeHub.listNodes().filter((n) => !n.isLocal);
+      // Only what is configured for a node is listed, in a fixed order. Whether a node is connected
+      // changes from one turn to the next; writing it here would rewrite the system prompt, and
+      // with it everything a provider has cached behind it.
+      const nodes = this.nodeHub
+        .listNodes()
+        .filter((n) => !n.isLocal)
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       if (nodes.length > 0) {
         parts.push(
           `[Connected Babel Nodes]\n` +
-            nodes.map((n) => `- ${n.id} (${n.name}): status=${n.status}, workspace=${n.defaultWorkspace ?? "default"}`).join("\n")
+            `Remote machines paired with this Babel instance. Their live connection state is not listed here: a node connects when it is used, and a call to a node that cannot be reached fails with that reason.\n` +
+            nodes.map((n) => `- ${n.id} (${n.name}): workspace=${n.defaultWorkspace ?? "default"}`).join("\n")
         );
       }
 
@@ -1345,10 +1418,22 @@ export class SessionService {
       throw new Error(describeRemoteNodeOnCliError(nodeId));
     }
 
-    const history = this.listMessages(session.id)
-      .filter((m) => m.role === "user" || m.role === "assistant")
-      .slice(-24)
-      .map((m) => ({ role: m.role as "user" | "assistant", content: m.content }));
+    // The replayed history starts at the session's floor and is built before the new prompt is
+    // stored. A floor that had to move is persisted, so the following turns start from the same
+    // message and share this turn's prefix.
+    const historyState = this.readHistoryState(session.id);
+    const replay = buildBudgetedHistory({
+      messages: this.listMessages(session.id),
+      floorMessageId: historyState.floorMessageId,
+      compactionSummary: historyState.compactionSummary,
+      budgetChars: resolveHistoryBudgetChars(resolved.contextTokens)
+    });
+    if (replay.floorMessageId !== historyState.floorMessageId) {
+      this.db
+        .prepare("UPDATE sessions SET history_floor_message_id = ? WHERE id = ?")
+        .run(replay.floorMessageId, session.id);
+    }
+    const history = replay.history;
 
     const now = new Date().toISOString();
     const userMsgId = `msg_${crypto.randomBytes(6).toString("hex")}`;
@@ -1462,7 +1547,9 @@ export class SessionService {
         projectId: session.projectId,
         nodeId,
         activeToolNames: toolSetup.activeToolNames,
-        toolSurface: toolSetup.surface
+        toolSurface: toolSetup.surface,
+        // The workspace of a remote node is not on this machine's disk.
+        includeWorkspaceInstructions: !isCliRuntime && nodeId === "local"
       });
 
       if (!resolved.provider && resolved.protocol !== "cli") {
@@ -2096,14 +2183,15 @@ export class SessionService {
     return { text: res.text };
   }
 
-  createHandoff(sessionId: string, targetModelId: string): { session: SessionRecord; packet: HandoffPacket } {
-    const session = this.getSession(sessionId);
-    if (!session) throw new Error("Session not found.");
-    const messages = this.listMessages(sessionId);
+  /**
+   * The state a conversation is handed over with: where it comes from and goes to, what the user
+   * last asked for, and the git state of the workspace. A handoff stores it with the transfer; a
+   * compaction builds its summary on it.
+   */
+  private buildHandoffPacket(session: SessionRecord, targetModelId: string, messages: MessageRecord[]): HandoffPacket {
     const git = inspectWorkspaceGit(session.workspaceDir);
     const target = this.providers.resolveModelSelection(targetModelId);
-
-    const packet: HandoffPacket = {
+    return {
       parentSessionId: session.id,
       sourceRuntime: session.runtime,
       sourceModel: session.modelId,
@@ -2120,6 +2208,59 @@ export class SessionService {
       gitBranch: git.branch,
       gitDiffStat: git.diffStat
     };
+  }
+
+  /**
+   * Replaces the replayed history of a session by a summary. The messages stay stored and visible;
+   * what changes is what the next turn sends to the model: the summary and whatever is said from
+   * here on. The Claude CLI session of the conversation is dropped with it, so the next CLI turn
+   * starts a fresh one from the summary instead of resuming the transcript that was compacted.
+   */
+  compactSession(sessionId: string): SessionCompaction {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error("Session not found.");
+    // A running turn was built on the history this would replace.
+    if (this.activeAborts.has(session.id)) throw new SessionBusyError(session.id);
+
+    const messages = this.listMessages(session.id);
+    const compactedMessages = countReplayedMessages(messages, session.historyFloorMessageId);
+    if (compactedMessages === 0) {
+      return { session, compactedMessages: 0, summaryPreview: "" };
+    }
+
+    const packet = this.buildHandoffPacket(session, session.modelId, messages);
+    const summary = renderCompactionSummary({ messages, packet });
+    const now = new Date().toISOString();
+    const markerId = `msg_${crypto.randomBytes(6).toString("hex")}`;
+    // The marker is the new floor: it follows every message stored so far, and a system message is
+    // never replayed itself.
+    this.db
+      .prepare("INSERT INTO messages (id, session_id, role, content, handoff_json, created_at) VALUES (?, ?, 'system', ?, ?, ?)")
+      .run(
+        markerId,
+        session.id,
+        `Compacted ${compactedMessages} ${compactedMessages === 1 ? "message" : "messages"} into a summary`,
+        JSON.stringify({ ...packet, summary }),
+        now
+      );
+    this.db
+      .prepare(
+        "UPDATE sessions SET history_floor_message_id = ?, compaction_summary = ?, runtime_session_id = NULL, updated_at = ? WHERE id = ?"
+      )
+      .run(markerId, summary, now, session.id);
+
+    this.emitSync({ type: "sessions.changed", sessionId: session.id });
+    return {
+      session: this.getSession(session.id)!,
+      compactedMessages,
+      summaryPreview: leadingChars(summary, SUMMARY_PREVIEW_CHARS)
+    };
+  }
+
+  createHandoff(sessionId: string, targetModelId: string): { session: SessionRecord; packet: HandoffPacket } {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error("Session not found.");
+    const packet = this.buildHandoffPacket(session, targetModelId, this.listMessages(sessionId));
 
     const updated = this.updateSession(sessionId, { modelId: targetModelId })!;
     this.db.prepare("UPDATE sessions SET runtime_session_id = NULL WHERE id = ?").run(sessionId);
@@ -2212,7 +2353,8 @@ export class SessionService {
         nodeId: input.nodeId,
         activeToolNames: toolSetup.activeToolNames,
         libraryPackIds: input.libraryPackIds,
-        toolSurface: toolSetup.surface
+        toolSurface: toolSetup.surface,
+        includeWorkspaceInstructions: !isCliRuntime && input.nodeId === "local"
       });
 
       const result = await runAgentTurn({

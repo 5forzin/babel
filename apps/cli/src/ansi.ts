@@ -66,6 +66,19 @@ export function formatRelativeTime(iso: string): string {
   return `${Math.floor(hr / 24)}d`;
 }
 
+/**
+ * Prompt-cache figures of a run of turns: the prompt tokens the provider read from its cache and
+ * wrote to it, followed by the share of all prompt tokens that was read from the cache when any
+ * was. `inputTokens` counts the prompt tokens billed at the regular rate, which excludes both.
+ */
+export function formatCacheUsage(usage: { inputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }): string {
+  const figures = `${usage.cacheReadTokens.toLocaleString()} read / ${usage.cacheWriteTokens.toLocaleString()} written`;
+  const promptTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
+  if (usage.cacheReadTokens <= 0 || promptTokens <= 0) return figures;
+  const percent = Math.round((usage.cacheReadTokens / promptTokens) * 100);
+  return `${figures} · ${percent === 0 ? "<1" : percent}% of prompt tokens read from cache`;
+}
+
 export function colorizeDiff(diff: string): string {
   if (!diff.trim()) return c.muted("(no uncommitted changes)");
   return diff
@@ -81,7 +94,7 @@ export function colorizeDiff(diff: string): string {
     .join("\n");
 }
 
-function truncateTerminal(text: string, maxCols: number): string {
+export function truncateTerminal(text: string, maxCols: number): string {
   const clean = text.replace(/[\r\n\t]+/g, " ");
   if (clean.length <= maxCols) return clean;
   return `${clean.slice(0, Math.max(8, maxCols - 1))}…`;

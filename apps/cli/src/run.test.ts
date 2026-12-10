@@ -33,9 +33,14 @@ const textChunk = (text: string) => ({ choices: [{ delta: { content: text } }] }
 const toolCallChunk = (id: string, name: string, args: Record<string, unknown>) => ({
   choices: [{ delta: { tool_calls: [{ index: 0, id, function: { name, arguments: JSON.stringify(args) } }] } }]
 });
-const usageChunk = (promptTokens: number, completionTokens: number) => ({
+/** Usage of one request. `cachedTokens`, when given, is the part of `promptTokens` read from the provider's prompt cache. */
+const usageChunk = (promptTokens: number, completionTokens: number, cachedTokens?: number) => ({
   choices: [],
-  usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens }
+  usage: {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    ...(cachedTokens === undefined ? {} : { prompt_tokens_details: { cached_tokens: cachedTokens } })
+  }
 });
 
 function lastUserPrompt(body: ChatRequest): string {
@@ -224,6 +229,29 @@ test("babel run --output-schema returns the accepted result as structuredOutput 
       assert.equal(inline.envelope.status, "completed");
       assert.deepEqual(inline.envelope.structuredOutput, { answer: "ok", count: 3 });
       assert.deepEqual(advertisedSubmitSchema(ctx.requests[1]), answerSchema, "inline JSON is accepted in place of a file");
+    }
+  );
+});
+
+test("babel run --json reports the prompt tokens read from the provider's cache apart from the input tokens", async () => {
+  await withPairedDaemon(
+    // The second request of the turn reads 380 of its 500 prompt tokens from the cache.
+    (_body, ordinal) =>
+      ordinal === 1
+        ? [toolCallChunk("call_1", "babel_fs_list", { path: "." }), usageChunk(400, 20)]
+        : [textChunk("One file."), usageChunk(500, 40, 380)],
+    async (ctx) => {
+      const run = await runBabel(runArgs(ctx, "List the workspace"));
+      assert.equal(run.code, 0);
+      assert.equal(run.envelope.status, "completed");
+      assert.equal(run.envelope.text, "One file.");
+      assert.equal(ctx.requests.length, 2);
+      const usage = run.envelope.usage as Record<string, unknown>;
+      assert.deepEqual(
+        [usage.inputTokens, usage.outputTokens, usage.cacheReadTokens, usage.cacheWriteTokens],
+        [520, 60, 380, 0],
+        "cached prompt tokens are counted once, as cache reads"
+      );
     }
   );
 });

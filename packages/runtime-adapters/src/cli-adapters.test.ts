@@ -14,9 +14,11 @@ import {
   mcpToolName,
   prepareClaudeLaunchFiles,
   probeClaudeMaxTurnsSupport,
+  renderPriorConversation,
   runClaudeCliTurn,
   summarizeClaudeCliResult
 } from "../dist/index.js";
+import type { ConversationMessage } from "../dist/index.js";
 
 /**
  * Stand-in for the Claude CLI. It reproduces the option-parser replies the adapter probes for and
@@ -1153,3 +1155,72 @@ test("runClaudeCliTurn summarizes the text blocks of an MCP tool result", { skip
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+/** Twelve alternating messages, "message 1" to "message 12". */
+function numberedConversation(): ConversationMessage[] {
+  return Array.from({ length: 12 }, (_, index) => ({
+    role: index % 2 === 0 ? ("user" as const) : ("assistant" as const),
+    content: `message ${index + 1}`
+  }));
+}
+
+const EARLIER_CONVERSATION: ConversationMessage = {
+  role: "user",
+  content: "[Earlier conversation]\nSummary of the compacted conversation:\nGoal:\nShip the parser\n[End of earlier conversation]",
+  pinned: true
+};
+
+test("renderPriorConversation keeps pinned context whole ahead of the ten most recent messages", () => {
+  const recent = numberedConversation();
+  const lastTen = recent
+    .slice(-10)
+    .map((message) => `${message.role === "user" ? "User" : "Assistant"}: ${message.content}`)
+    .join("\n\n");
+
+  assert.equal(renderPriorConversation(recent), lastTen, "without pinned context only the recent messages are carried over");
+  assert.equal(
+    renderPriorConversation([EARLIER_CONVERSATION, ...recent]),
+    `${EARLIER_CONVERSATION.content}\n\n${lastTen}`,
+    "a pinned entry is kept although it is older than the ten most recent messages, and carries no speaker label"
+  );
+  assert.equal(renderPriorConversation([]), "");
+  assert.equal(renderPriorConversation([{ role: "user", content: "   " }]), "");
+
+  const long = renderPriorConversation([{ role: "user", content: "x".repeat(5_000) }]);
+  assert.equal(long, `User: ${"x".repeat(3_000)}`, "a recent message is cut to its first 3000 characters");
+
+  const oversized = renderPriorConversation([{ role: "user", content: `${"h".repeat(20_000)}${"t".repeat(20_000)}`, pinned: true }]);
+  assert.equal(oversized, `${"h".repeat(8_000)}\n[... 24000 chars omitted ...]\n${"t".repeat(8_000)}`);
+});
+
+test(
+  "runClaudeCliTurn seeds a session it cannot resume with the pinned context, and sends only the prompt when it resumes",
+  { skip: shimUnsupported },
+  async () => {
+    const dir = createTempDir();
+    try {
+      const cli = createStandInCli(dir, "current");
+      const history = [EARLIER_CONVERSATION, ...numberedConversation()];
+      const turns = (): string[][] => cli.invocations().filter((args) => args.includes("--output-format"));
+
+      const seeded = await runClaudeCliTurn({ ...turnInput(dir, cli.binaryPath, []), history });
+      assert.equal(
+        seeded.text,
+        `echo:Prior conversation context:\n${renderPriorConversation(history)}\n\nCurrent user message:\nhello`
+      );
+      assert.ok(seeded.text.includes("Ship the parser"), "the summary of the compacted conversation reaches the CLI");
+      assert.equal(seeded.text.includes("message 2\n"), false, "messages older than the recent window are not replayed");
+      assert.equal(turns()[0].includes("--resume"), false);
+
+      const resumed = await runClaudeCliTurn({
+        ...turnInput(dir, cli.binaryPath, []),
+        history,
+        runtimeSessionId: "stand-in-session"
+      });
+      assert.equal(resumed.text, "echo:hello", "a resumed CLI session already holds the conversation");
+      assert.equal(flagValue(turns()[1], "--resume"), "stand-in-session");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }
+);

@@ -1,4 +1,4 @@
-import { ArrowRightLeft, MoreVertical, Pencil, Scale, Trash2 } from "lucide-react";
+import { ArrowRightLeft, FoldVertical, MoreVertical, Pencil, Scale, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useBabelStore } from "../store/useBabelStore";
 import { IconArchive, IconArchiveRestore, IconOverview, IconPlus, IconSidebarLeft, IconSidebarRight } from "./BabelIcons";
@@ -30,6 +30,7 @@ export function TitleBar() {
   const deleteSession = useBabelStore((s) => s.deleteSession);
   const setActiveModal = useBabelStore((s) => s.setActiveModal);
   const runDualReview = useBabelStore((s) => s.runDualReview);
+  const compactActiveSession = useBabelStore((s) => s.compactActiveSession);
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
@@ -162,6 +163,19 @@ export function TitleBar() {
                 >
                   <ArrowRightLeft className="h-4 w-4 text-ink-2" />
                   <span>Model Handoff</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={streaming.active && streaming.sessionId === activeSession.id}
+                  title="Replace the conversation sent to the model by a summary"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void compactActiveSession();
+                  }}
+                  className="flex h-8 w-full items-center gap-2 rounded-ctl px-2 text-[13px] text-ink-1 hover:bg-hover disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
+                >
+                  <FoldVertical className="h-4 w-4 text-ink-2" />
+                  <span>Compact Context</span>
                 </button>
                 <button
                   type="button"

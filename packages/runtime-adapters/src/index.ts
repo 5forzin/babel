@@ -8,6 +8,7 @@ export * from "./types.js";
 export * from "./json-schema.js";
 export * from "./tool-executor.js";
 export * from "./guardrails.js";
+export * from "./context-compaction.js";
 export * from "./anthropic-adapter.js";
 export * from "./openai-adapter.js";
 export * from "./cli-adapters.js";

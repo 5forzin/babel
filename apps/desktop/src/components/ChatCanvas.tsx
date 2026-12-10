@@ -311,7 +311,13 @@ const MessageItem = React.memo(function MessageItem({
           <span>{msg.modelId ? formatModelShortName(msg.modelId, models) : "Assistant"}</span>
           {msg.usage.inputTokens !== undefined && (
             <span>
-              {formatTokens(msg.usage.inputTokens)} in · {formatTokens(msg.usage.outputTokens)} out
+              {formatTokens(msg.usage.inputTokens) || "0"} in · {formatTokens(msg.usage.outputTokens)} out
+              {(msg.usage.cacheReadTokens ?? 0) > 0 && (
+                <span title="Prompt tokens read from the provider's prompt cache">
+                  {" · "}
+                  {formatTokens(msg.usage.cacheReadTokens)} cached
+                </span>
+              )}
             </span>
           )}
           {msg.usage.durationMs !== undefined && msg.usage.durationMs > 0 && <span>{formatDuration(msg.usage.durationMs)}</span>}

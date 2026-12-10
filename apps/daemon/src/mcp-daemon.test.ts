@@ -1234,7 +1234,15 @@ test("a Claude CLI turn reaches Babel's own tools over its bridge, and only thos
       ),
       prompt
     );
-    assert.ok(prompt.includes(`[Connected Babel Nodes]\n- ${node.id} (Build Box): status=offline, workspace=default`), prompt);
+    assert.ok(
+      prompt.includes(
+        "[Connected Babel Nodes]\n" +
+          "Remote machines paired with this Babel instance. Their live connection state is not listed here: a node connects when it is used, and a call to a node that cannot be reached fails with that reason.\n" +
+          `- ${node.id} (Build Box): workspace=default`
+      ),
+      prompt
+    );
+    assert.equal(/status=/.test(prompt), false, "the connection state of a node is not written into the prompt");
     assert.ok(prompt.includes("[Babel Living Library]\n"), prompt);
     assert.ok(
       prompt.includes("call `mcp__babel__babel_library_search` first and reuse matching curated components via `mcp__babel__babel_library_get`"),

@@ -486,8 +486,10 @@ export async function runHeadlessTurn(client: BabelClient, args: ParsedCliArgs):
           usage = {
             inputTokens: e.inputTokens,
             outputTokens: e.outputTokens,
-            cacheReadTokens: e.cacheReadTokens,
-            cacheWriteTokens: e.cacheWriteTokens,
+            // Reported as numbers whenever usage is: a runtime that names no cache figures read and
+            // wrote none.
+            cacheReadTokens: e.cacheReadTokens ?? 0,
+            cacheWriteTokens: e.cacheWriteTokens ?? 0,
             costUsd: e.costUsd,
             ttftMs: e.ttftMs,
             durationMs: e.durationMs

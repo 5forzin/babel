@@ -12,7 +12,8 @@ import {
   resolveMaxOutputTokens,
   runAgentTurn,
   runAnthropicMessagesTurn,
-  runOpenAiChatTurn
+  runOpenAiChatTurn,
+  toolResultElisionMarker
 } from "../dist/index.js";
 import type { AdapterRunInput, AdapterRunResult, AgentToolSpec } from "../dist/index.js";
 
@@ -454,6 +455,12 @@ interface ToolResultView {
   isError?: boolean;
 }
 
+/** One tool round of a conversation: the calls of one model reply and the results that answer them. */
+interface ToolRoundView {
+  calls: Array<{ callId: string; name: string }>;
+  results: ToolResultView[];
+}
+
 /** What differs between the two HTTP protocols, so each guardrail test runs against both adapters. */
 interface ProtocolHarness {
   label: string;
@@ -465,6 +472,11 @@ interface ProtocolHarness {
   systemPrompt: (body: Record<string, unknown>) => string;
   /** Tool results the adapter appended for the most recent round. */
   toolResults: (body: Record<string, unknown>) => ToolResultView[];
+  /**
+   * Every tool round of the conversation in a request body, oldest first. Fails when a result does
+   * not directly follow the reply that issued its call, which is what a provider would reject.
+   */
+  toolRounds: (body: Record<string, unknown>) => ToolRoundView[];
 }
 
 function isToolBlock(block: ScriptedBlock): block is { id: string; name: string; args: Record<string, unknown> } {
@@ -527,6 +539,24 @@ const openAiHarness: ProtocolHarness = {
       results.unshift({ callId: String(messages[index].tool_call_id), content: String(messages[index].content) });
     }
     return results;
+  },
+  toolRounds(body) {
+    const messages = body.messages as Array<Record<string, unknown>>;
+    const rounds: ToolRoundView[] = [];
+    messages.forEach((message, index) => {
+      if (message.role === "assistant" && Array.isArray(message.tool_calls)) {
+        const calls = message.tool_calls as Array<{ id: string; function: { name: string } }>;
+        rounds.push({ calls: calls.map((call) => ({ callId: call.id, name: call.function.name })), results: [] });
+      } else if (message.role === "tool") {
+        const previous = messages[index - 1];
+        assert.ok(
+          previous.role === "tool" || (previous.role === "assistant" && Array.isArray(previous.tool_calls)),
+          "a tool message follows the reply that issued its call, or another result of that reply"
+        );
+        rounds[rounds.length - 1].results.push({ callId: String(message.tool_call_id), content: String(message.content) });
+      }
+    });
+    return rounds;
   }
 };
 
@@ -572,7 +602,12 @@ const anthropicHarness: ProtocolHarness = {
       name: tool.name,
       schema: tool.input_schema
     })),
-  systemPrompt: (body) => (typeof body.system === "string" ? body.system : ""),
+  // The system prompt is a plain string, or a list of text blocks while prompt caching is on.
+  systemPrompt(body) {
+    if (typeof body.system === "string") return body.system;
+    if (!Array.isArray(body.system)) return "";
+    return (body.system as Array<{ text?: unknown }>).map((block) => (typeof block.text === "string" ? block.text : "")).join("");
+  },
   toolResults(body) {
     const messages = body.messages as Array<{ role: string; content: unknown }>;
     const last = messages[messages.length - 1];
@@ -584,6 +619,35 @@ const anthropicHarness: ProtocolHarness = {
         content: String(block.content),
         isError: block.is_error === true
       }));
+  },
+  toolRounds(body) {
+    const messages = body.messages as Array<{ role: string; content: unknown }>;
+    const rounds: ToolRoundView[] = [];
+    let lastCallingReply = -1;
+    messages.forEach((message, index) => {
+      assert.equal(message.role, index % 2 === 0 ? "user" : "assistant", "the roles alternate, starting with the user");
+      const blocks = Array.isArray(message.content) ? (message.content as Array<Record<string, unknown>>) : [];
+      if (message.role === "assistant") {
+        const calls = blocks
+          .filter((block) => block.type === "tool_use")
+          .map((block) => ({ callId: String(block.id), name: String(block.name) }));
+        if (calls.length === 0) return;
+        rounds.push({ calls, results: [] });
+        lastCallingReply = index;
+        return;
+      }
+      const results = blocks
+        .filter((block) => block.type === "tool_result")
+        .map((block) => ({
+          callId: String(block.tool_use_id),
+          content: String(block.content),
+          isError: block.is_error === true
+        }));
+      if (results.length === 0) return;
+      assert.equal(lastCallingReply, index - 1, "tool results answer the reply directly before them");
+      rounds[rounds.length - 1].results.push(...results);
+    });
+    return rounds;
   }
 };
 
@@ -992,4 +1056,363 @@ for (const harness of [openAiHarness, anthropicHarness]) {
       await provider.close();
     }
   });
+
+  test(`${harness.label} elides the tool results of older rounds once the prompt passes 70% of the context window`, async () => {
+    const bulkOutput = (query: string): string => `bulk:${query}:${"x".repeat(4_000)}`;
+    const bulkTool: AgentToolSpec = {
+      name: "bulk_tool",
+      description: "Returns a large output",
+      inputSchema: echoTool.inputSchema,
+      async execute(args) {
+        return { ok: true, output: bulkOutput(String(args.query)) };
+      }
+    };
+    // `input` is the prompt size the provider reports for each request. Whether a request elides is
+    // decided by the report of the request before it: with a window of 10000 tokens, 7000 is exactly
+    // 70% and 7001 is the first value above it.
+    const provider = await startScriptedProvider(harness, [
+      { blocks: [{ id: "call_1", name: "bulk_tool", args: { query: "one" } }], usage: { input: 1_000, output: 10 } },
+      {
+        blocks: [
+          { id: "call_2a", name: "bulk_tool", args: { query: "two" } },
+          { id: "call_2b", name: "echo_tool", args: { query: "small" } }
+        ],
+        usage: { input: 2_000, output: 10 }
+      },
+      { blocks: [{ id: "call_3", name: "bulk_tool", args: { query: "three" } }], usage: { input: 3_000, output: 10 } },
+      { blocks: [{ id: "call_4", name: "bulk_tool", args: { query: "four" } }], usage: { input: 7_000, output: 10 } },
+      { blocks: [{ id: "call_5", name: "bulk_tool", args: { query: "five" } }], usage: { input: 7_001, output: 10 } },
+      { blocks: [{ id: "call_6", name: "bulk_tool", args: { query: "six" } }], usage: { input: 9_000, output: 10 } },
+      { blocks: [{ text: "done" }], usage: { input: 2_000, output: 10 } }
+    ]);
+
+    try {
+      const result = await harness.run(
+        scriptedTurn(harness, provider, [], { tools: [bulkTool, echoTool], contextTokens: 10_000 })
+      );
+      assert.equal(result.text, "done");
+      assert.equal(provider.requests.length, 7);
+
+      const verbatim: Record<string, string> = {
+        call_1: bulkOutput("one"),
+        call_2a: bulkOutput("two"),
+        call_2b: "echo:small",
+        call_3: bulkOutput("three"),
+        call_4: bulkOutput("four"),
+        call_5: bulkOutput("five"),
+        call_6: bulkOutput("six")
+      };
+      const elided = (callId: string): string => toolResultElisionMarker("bulk_tool", verbatim[callId].length);
+      assert.match(elided("call_1"), /bulk_tool returned 4009 characters/, "the marker names the tool and the original size");
+
+      /** Content of every tool result in request `ordinal`, by call id. */
+      const resultsOf = (ordinal: number): Record<string, string> => {
+        const contents: Record<string, string> = {};
+        for (const round of harness.toolRounds(provider.requests[ordinal - 1].body)) {
+          assert.deepEqual(
+            round.results.map((entry) => entry.callId),
+            round.calls.map((call) => call.callId),
+            `request ${ordinal}: every call keeps exactly one result, in call order`
+          );
+          for (const entry of round.results) contents[entry.callId] = entry.content;
+        }
+        return contents;
+      };
+
+      // Up to request 5 no report exceeded 70% of the window: every result is sent as it was returned.
+      assert.deepEqual(resultsOf(5), {
+        call_1: verbatim.call_1,
+        call_2a: verbatim.call_2a,
+        call_2b: verbatim.call_2b,
+        call_3: verbatim.call_3,
+        call_4: verbatim.call_4
+      });
+      for (let ordinal = 1; ordinal <= 4; ordinal += 1) {
+        for (const [callId, content] of Object.entries(resultsOf(ordinal))) assert.equal(content, verbatim[callId]);
+      }
+
+      // Request 6 follows a report above 70%. Of its five rounds the last three stay verbatim; a
+      // result too short to be worth replacing stays as well.
+      assert.deepEqual(resultsOf(6), {
+        call_1: elided("call_1"),
+        call_2a: elided("call_2a"),
+        call_2b: verbatim.call_2b,
+        call_3: verbatim.call_3,
+        call_4: verbatim.call_4,
+        call_5: verbatim.call_5
+      });
+
+      // Request 7 holds six rounds. The third one is now older than the last three, and the markers
+      // of the first two are sent again unchanged.
+      assert.deepEqual(resultsOf(7), {
+        call_1: elided("call_1"),
+        call_2a: elided("call_2a"),
+        call_2b: verbatim.call_2b,
+        call_3: elided("call_3"),
+        call_4: verbatim.call_4,
+        call_5: verbatim.call_5,
+        call_6: verbatim.call_6
+      });
+    } finally {
+      await provider.close();
+    }
+  });
+
+  test(`${harness.label} never elides tool results while the context window is unknown`, async () => {
+    const bulkOutput = (query: string): string => `bulk:${query}:${"x".repeat(4_000)}`;
+    const bulkTool: AgentToolSpec = {
+      name: "bulk_tool",
+      description: "Returns a large output",
+      inputSchema: echoTool.inputSchema,
+      async execute(args) {
+        return { ok: true, output: bulkOutput(String(args.query)) };
+      }
+    };
+    const provider = await startScriptedProvider(harness, (ordinal) =>
+      ordinal <= 5
+        ? {
+            blocks: [{ id: `call_${ordinal}`, name: "bulk_tool", args: { query: `q${ordinal}` } }],
+            usage: { input: 900_000, output: 10 }
+          }
+        : { blocks: [{ text: "done" }], usage: { input: 900_000, output: 10 } }
+    );
+
+    try {
+      await harness.run(scriptedTurn(harness, provider, [], { tools: [bulkTool] }));
+      assert.equal(provider.requests.length, 6);
+      const rounds = harness.toolRounds(provider.requests[5].body);
+      assert.deepEqual(
+        rounds.map((round) => round.results.map((entry) => entry.content)),
+        [1, 2, 3, 4, 5].map((ordinal) => [bulkOutput(`q${ordinal}`)])
+      );
+    } finally {
+      await provider.close();
+    }
+  });
 }
+
+const EPHEMERAL = { type: "ephemeral" };
+
+interface AnthropicRequestBody {
+  system?: unknown;
+  tools?: Array<Record<string, unknown>>;
+  messages: Array<{ role: string; content: string | Array<Record<string, unknown>> }>;
+  max_tokens?: number;
+}
+
+/** Number of `cache_control` markers anywhere in a request body or a part of it. */
+function countCacheBreakpoints(value: unknown): number {
+  if (Array.isArray(value)) return value.reduce((sum: number, item) => sum + countCacheBreakpoints(item), 0);
+  if (!value || typeof value !== "object") return 0;
+  return Object.entries(value).reduce(
+    (sum, [key, child]) => sum + (key === "cache_control" ? 1 : countCacheBreakpoints(child)),
+    0
+  );
+}
+
+/** A copy of `value` without its `cache_control` markers; the order of all other keys is kept. */
+function withoutCacheBreakpoints(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(withoutCacheBreakpoints);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key]) => key !== "cache_control")
+      .map(([key, child]) => [key, withoutCacheBreakpoints(child)])
+  );
+}
+
+function anthropicBodies(provider: MockProvider): AnthropicRequestBody[] {
+  return provider.requests.map((request) => request.body as unknown as AnthropicRequestBody);
+}
+
+test("runAnthropicMessagesTurn sets one cache breakpoint on the system prompt and one at the end of the conversation", async () => {
+  const provider = await startScriptedProvider(anthropicHarness, [
+    { blocks: [{ text: "Checking." }, { id: "call_1", name: "echo_tool", args: { query: "one" } }] },
+    { blocks: [{ id: "call_2", name: "echo_tool", args: { query: "two" } }] },
+    { blocks: [{ text: "done" }] }
+  ]);
+
+  try {
+    await runAnthropicMessagesTurn(
+      scriptedTurn(anthropicHarness, provider, [], {
+        systemContext: "Base instructions.",
+        history: [
+          { role: "user", content: "Earlier question" },
+          { role: "assistant", content: "Earlier answer" }
+        ],
+        tools: [echoTool]
+      })
+    );
+    const bodies = anthropicBodies(provider);
+    assert.equal(bodies.length, 3);
+
+    bodies.forEach((body, index) => {
+      const label = `request ${index + 1}`;
+      assert.deepEqual(body.system, [{ type: "text", text: "Base instructions.", cache_control: EPHEMERAL }], label);
+      assert.equal(countCacheBreakpoints(body.tools), 0, `${label}: the breakpoint of the system prompt covers the tool definitions`);
+      assert.equal(countCacheBreakpoints(body.messages), 1, `${label}: the conversation holds one breakpoint`);
+      assert.equal(countCacheBreakpoints(body), 2, `${label}: the request holds two breakpoints`);
+      const lastMessage = body.messages[body.messages.length - 1];
+      const blocks = lastMessage.content as Array<Record<string, unknown>>;
+      assert.deepEqual(blocks[blocks.length - 1].cache_control, EPHEMERAL, `${label}: on the last block of the last message`);
+    });
+
+    assert.deepEqual(bodies[0].messages, [
+      { role: "user", content: [{ type: "text", text: "Earlier question" }] },
+      { role: "assistant", content: [{ type: "text", text: "Earlier answer" }] },
+      { role: "user", content: [{ type: "text", text: "Run the scripted turn", cache_control: EPHEMERAL }] }
+    ]);
+    // In the second request the breakpoint has moved to the tool result; the prompt no longer carries one.
+    assert.deepEqual(bodies[1].messages.slice(2), [
+      { role: "user", content: [{ type: "text", text: "Run the scripted turn" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Checking." },
+          { type: "tool_use", id: "call_1", name: "echo_tool", input: { query: "one" } }
+        ]
+      },
+      {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "call_1", is_error: false, content: "echo:one", cache_control: EPHEMERAL }]
+      }
+    ]);
+
+    // Apart from the marker, every request repeats the one before it and only appends to it, so
+    // the prefix a provider cached for one request is the prefix of the next.
+    for (let index = 1; index < bodies.length; index += 1) {
+      const previous = bodies[index - 1];
+      const current = bodies[index];
+      assert.equal(JSON.stringify(current.system), JSON.stringify(previous.system));
+      assert.equal(JSON.stringify(current.tools), JSON.stringify(previous.tools));
+      assert.equal(
+        JSON.stringify(withoutCacheBreakpoints(current.messages.slice(0, previous.messages.length))),
+        JSON.stringify(withoutCacheBreakpoints(previous.messages))
+      );
+    }
+  } finally {
+    await provider.close();
+  }
+});
+
+test("runAnthropicMessagesTurn moves the first breakpoint to the last tool definition when there is no system prompt", async () => {
+  const provider = await startScriptedProvider(anthropicHarness, () => ({ blocks: [{ text: "done" }] }));
+
+  try {
+    const secondTool: AgentToolSpec = { ...echoTool, name: "second_tool" };
+    await runAnthropicMessagesTurn(scriptedTurn(anthropicHarness, provider, [], { tools: [echoTool, secondTool] }));
+    await runAnthropicMessagesTurn(scriptedTurn(anthropicHarness, provider, []));
+    const [withTools, bare] = anthropicBodies(provider);
+
+    assert.equal("system" in withTools, false);
+    assert.deepEqual(
+      (withTools.tools ?? []).map((tool) => [tool.name, tool.cache_control]),
+      [
+        ["echo_tool", undefined],
+        ["second_tool", EPHEMERAL]
+      ]
+    );
+    assert.equal(countCacheBreakpoints(withTools.messages), 1);
+    assert.equal(countCacheBreakpoints(withTools), 2);
+
+    // With neither a system prompt nor tools there is nothing ahead of the conversation to mark.
+    assert.equal("system" in bare, false);
+    assert.equal("tools" in bare, false);
+    assert.deepEqual(bare.messages, [
+      { role: "user", content: [{ type: "text", text: "Run the scripted turn", cache_control: EPHEMERAL }] }
+    ]);
+    assert.equal(countCacheBreakpoints(bare), 1);
+  } finally {
+    await provider.close();
+  }
+});
+
+test("runAnthropicMessagesTurn retries without cache breakpoints when an endpoint rejects them and remembers it per base URL", async () => {
+  const answer = (res: http.ServerResponse): void => anthropicHarness.send(res, { blocks: [{ text: "ok" }] });
+  // Stands for a proxy that validates request bodies strictly and knows no `cache_control` field.
+  const strict = await startMockProvider((request, _ordinal, res) => {
+    if (countCacheBreakpoints(request.body) > 0) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          type: "error",
+          error: { type: "invalid_request_error", message: "system.0.cache_control: Extra inputs are not permitted" }
+        })
+      );
+      return;
+    }
+    answer(res);
+  });
+  const tolerant = await startMockProvider((_request, _ordinal, res) => answer(res));
+
+  try {
+    const events: Array<Record<string, unknown>> = [];
+    const turn = (provider: MockProvider, extra: Partial<AdapterRunInput> = {}): Promise<AdapterRunResult> =>
+      runAnthropicMessagesTurn(
+        scriptedTurn(anthropicHarness, provider, events, { systemContext: "Base instructions.", tools: [echoTool], ...extra })
+      );
+    const notices = (): number =>
+      events.filter((event) => event.type === "status" && /prompt-cache markers/.test(String(event.detail))).length;
+
+    const first = await turn(strict);
+    assert.equal(first.text, "ok");
+    assert.equal(strict.requests.length, 2, "one rejected request, then the same request without breakpoints");
+    assert.equal(countCacheBreakpoints(strict.requests[0].body), 2);
+    assert.equal(countCacheBreakpoints(strict.requests[1].body), 0);
+    assert.equal(strict.requests[1].body.system, "Base instructions.", "without breakpoints the system prompt is a plain string");
+    assert.deepEqual(strict.requests[1].body.messages, [{ role: "user", content: "Run the scripted turn" }]);
+    assert.equal(notices(), 1, "the fallback is reported to the client");
+
+    await turn(strict);
+    assert.equal(strict.requests.length, 3, "a later turn does not try the breakpoints again");
+    assert.equal(countCacheBreakpoints(strict.requests[2].body), 0);
+
+    await turn(strict, { baseUrl: `${strict.baseUrl}/` });
+    assert.equal(strict.requests.length, 4, "a trailing slash names the same endpoint");
+    assert.equal(countCacheBreakpoints(strict.requests[3].body), 0);
+    assert.equal(notices(), 1, "the fallback is reported once");
+
+    await turn(tolerant);
+    assert.equal(tolerant.requests.length, 1);
+    assert.equal(countCacheBreakpoints(tolerant.requests[0].body), 2, "another endpoint keeps its breakpoints");
+  } finally {
+    await strict.close();
+    await tolerant.close();
+  }
+});
+
+test("runAnthropicMessagesTurn keeps its cache breakpoints when a request is rejected for another reason", async () => {
+  const provider = await startMockProvider((_request, ordinal, res) => {
+    if (ordinal === 1) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: { message: "max_tokens: 32768 > 8192, which is the maximum allowed number of output tokens for this model" }
+        })
+      );
+      return;
+    }
+    anthropicHarness.send(res, { blocks: [{ text: "ok" }] });
+  });
+
+  try {
+    const run = (): Promise<AdapterRunResult> =>
+      runAnthropicMessagesTurn(scriptedTurn(anthropicHarness, provider, [], { systemContext: "Base instructions." }));
+    assert.equal((await run()).text, "ok");
+    assert.equal((await run()).text, "ok");
+
+    const bodies = anthropicBodies(provider);
+    assert.deepEqual(
+      bodies.map((body) => body.max_tokens),
+      [32768, 8192, 32768],
+      "the rejected request is repeated with the lower output ceiling"
+    );
+    assert.deepEqual(
+      bodies.map((body) => countCacheBreakpoints(body)),
+      [2, 2, 2],
+      "a rejection that does not name the cache markers leaves them in place"
+    );
+  } finally {
+    await provider.close();
+  }
+});

@@ -3,6 +3,41 @@ import type { EffortLevel, NormalizedAgentEvent, PermissionMode, ProviderProtoco
 export interface ConversationMessage {
   role: "user" | "assistant";
   content: string;
+  /**
+   * Set on context that stands in for conversation which is no longer replayed, such as the
+   * request that opened the session or a compaction summary. An adapter that replays only part of
+   * `history` keeps pinned entries.
+   */
+  pinned?: boolean;
+}
+
+/** One message of the conversation an HTTP adapter sends: plain text under a single role. */
+export interface FoldedConversationMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+/**
+ * The conversation an HTTP adapter sends to its provider: the prior messages followed by the
+ * prompt, each trimmed, empty ones dropped, and neighbours of the same role joined by a blank line
+ * so that the roles strictly alternate.
+ */
+export function foldConversation(
+  history: readonly ConversationMessage[] | undefined,
+  prompt: string
+): FoldedConversationMessage[] {
+  const folded: FoldedConversationMessage[] = [];
+  for (const message of [...(history ?? []), { role: "user" as const, content: prompt }]) {
+    const content = wellFormedText(message.content).trim();
+    if (!content) continue;
+    const previous = folded[folded.length - 1];
+    if (previous && previous.role === message.role) {
+      previous.content = `${previous.content}\n\n${content}`;
+    } else {
+      folded.push({ role: message.role, content });
+    }
+  }
+  return folded;
 }
 
 export interface AgentToolContext {
@@ -290,16 +325,43 @@ export function summarizeToolArgs(args: Record<string, unknown>): string {
  */
 export const MAX_TOOL_RESULT_CHARS = 72_000;
 
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+/**
+ * `text` with every half of a surrogate pair that lost its other half replaced by U+FFFD. Text cut
+ * at a fixed length can end in one, and a provider rejects a request body that contains one.
+ */
+export function wellFormedText(text: string): string {
+  LONE_SURROGATE.lastIndex = 0;
+  return LONE_SURROGATE.test(text) ? text.replace(LONE_SURROGATE, "\uFFFD") : text;
+}
+
+/** The first `maxChars` characters of `text`, never ending inside a surrogate pair. */
+export function leadingChars(text: string, maxChars: number): string {
+  const limit = Math.max(0, Math.floor(maxChars));
+  if (text.length <= limit) return text;
+  return text.slice(0, isHighSurrogate(text.charCodeAt(limit - 1)) ? limit - 1 : limit);
+}
+
 /**
  * Bounds text to `maxChars` by keeping the head and the tail and stating exactly how much was
- * removed in between. Never truncates silently.
+ * removed in between. Never truncates silently, and never cuts inside a surrogate pair.
  */
 export function clampHeadTail(text: string, maxChars: number, tailShare = 0.5): string {
   if (text.length <= maxChars) return text;
   const budget = Math.max(0, maxChars);
   const tailChars = Math.min(budget, Math.max(0, Math.floor(budget * tailShare)));
   const headChars = budget - tailChars;
-  const omitted = text.length - headChars - tailChars;
-  const tail = tailChars > 0 ? text.slice(text.length - tailChars) : "";
-  return `${text.slice(0, headChars)}\n[... ${omitted} chars omitted ...]\n${tail}`;
+  const headEnd = isHighSurrogate(text.charCodeAt(headChars - 1)) ? headChars - 1 : headChars;
+  const tailStart = text.length - tailChars + (isLowSurrogate(text.charCodeAt(text.length - tailChars)) ? 1 : 0);
+  const tail = tailChars > 0 ? text.slice(tailStart) : "";
+  return `${text.slice(0, headEnd)}\n[... ${tailStart - headEnd} chars omitted ...]\n${tail}`;
 }

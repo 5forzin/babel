@@ -16,7 +16,7 @@ import type {
   RemoteNodeRecord,
   WorkspaceGitInfo
 } from "@babel-harness/contracts";
-import type { MessageRecord, SessionRecord, SwarmWorkerSpec } from "@babel-harness/daemon";
+import type { MessageRecord, SessionCompaction, SessionRecord, SwarmWorkerSpec } from "@babel-harness/daemon";
 
 export interface DaemonDiscovery {
   pid: number;
@@ -92,6 +92,11 @@ export interface BabelClient {
   }>;
   updateSession: (id: string, patch: Record<string, unknown>) => Promise<SessionRecord>;
   forkSession: (id: string) => Promise<SessionRecord>;
+  /**
+   * Replaces the conversation a session replays to its model by a summary. Rejects while a turn of
+   * the session is running. `compactedMessages` is 0 when there was nothing to compact.
+   */
+  compactSession: (id: string) => Promise<SessionCompaction>;
   deleteSession: (id: string) => Promise<boolean>;
   abortSession: (id: string) => Promise<void>;
   streamTurn: (
@@ -406,6 +411,8 @@ export async function connectBabelClient(options?: {
       (await apiJson<{ session: SessionRecord }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) })).session,
     forkSession: async (id) =>
       (await apiJson<{ session: SessionRecord }>(`/api/sessions/${encodeURIComponent(id)}/fork`, { method: "POST", body: "{}" })).session,
+    compactSession: (id) =>
+      apiJson<SessionCompaction>(`/api/sessions/${encodeURIComponent(id)}/compact`, { method: "POST", body: "{}" }, 30_000),
     deleteSession: async (id) =>
       (await apiJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" })).ok,
     abortSession: async (id) => {

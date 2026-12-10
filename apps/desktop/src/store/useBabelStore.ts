@@ -281,6 +281,8 @@ interface BabelStore {
   runDualReview: () => Promise<void>;
   setReviewerModelId: (id: string) => void;
   handoffToModel: (targetModelId: string) => Promise<void>;
+  /** Replaces what the viewed conversation replays to its model by a summary. */
+  compactActiveSession: () => Promise<void>;
 
   refreshLibrary: (q?: string) => Promise<void>;
   saveCodeToLibrary: (input: { title: string; code: string; language: string; tags?: string[] }) => Promise<void>;
@@ -1118,6 +1120,27 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
       sessions: s.sessions.map((item) => (item.id === sid ? session : item))
     }));
     get().showToast(`Transferred context to ${targetModelId}`);
+  },
+
+  compactActiveSession: async () => {
+    const sid = get().activeSessionId;
+    if (!sid) return;
+    try {
+      const { session, compactedMessages } = await babelApi.compactSession(sid);
+      if (compactedMessages === 0) {
+        get().showToast("Nothing to compact yet");
+        return;
+      }
+      const { messages } = await babelApi.getSessionMessages(sid);
+      set((s) => ({
+        sessions: s.sessions.map((item) => (item.id === sid ? session : item)),
+        // Another conversation may have been opened while the request ran.
+        ...(s.activeSessionId === sid ? { messages } : {})
+      }));
+      get().showToast(`Compacted ${compactedMessages} ${compactedMessages === 1 ? "message" : "messages"} into a summary`);
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : String(err));
+    }
   },
 
   refreshLibrary: async (q = "") => {

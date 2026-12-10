@@ -5,7 +5,17 @@ import path from "node:path";
 import readline from "node:readline";
 import type { EffortLevel, NormalizedAgentEvent, PermissionDecision, PermissionMode } from "@babel-harness/contracts";
 import { evaluateSendPolicy, redactSecrets } from "@babel-harness/secret-guard";
-import { c, ce, colorizeDiff, createSpinner, formatDuration, formatRelativeTime, prettifyModel } from "./ansi.js";
+import {
+  c,
+  ce,
+  colorizeDiff,
+  createSpinner,
+  formatCacheUsage,
+  formatDuration,
+  formatRelativeTime,
+  prettifyModel,
+  truncateTerminal
+} from "./ansi.js";
 import type { ParsedCliArgs } from "./args.js";
 import type { BabelClient } from "./client.js";
 import { createMarkdownStream } from "./markdown.js";
@@ -142,8 +152,8 @@ function printTuiHelp() {
       `  ${c.accent("/diff")}              Show colorized git diff of the active session's workspace/worktree\n` +
       `  ${c.accent("/review [model]")}    Run Dual Review and save findings into the current conversation\n` +
       `  ${c.accent("/worktree [sub]")}    Manage isolated agent worktrees (list | prune)\n` +
-      `  ${c.accent("/cost /context")}     Inspect session token usage, cost, and context summary\n` +
-      `  ${c.accent("/compact")}           Summarize and compact conversation context into a fresh fork\n` +
+      `  ${c.accent("/cost /context")}     Inspect session token usage, prompt-cache reads and writes, and cost\n` +
+      `  ${c.accent("/compact")}           Replace the conversation replayed to the model by a summary to free context\n` +
       `  ${c.accent("/new")}               Start a brand-new conversation\n` +
       `  ${c.accent("/status")}            Show pairing, active models, projects, and remote nodes\n` +
       `  ${c.accent("/exit")}              Exit Babel CLI\n\n`
@@ -428,6 +438,8 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
   let sessionCostUsd = 0;
   let sessionInputTokens = 0;
   let sessionOutputTokens = 0;
+  let sessionCacheReadTokens = 0;
+  let sessionCacheWriteTokens = 0;
   let sessionTurns = 0;
 
   const isTty = Boolean(process.stdin.isTTY);
@@ -602,6 +614,8 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
     let turnCost = 0;
     let turnOutTok = 0;
     let turnInTok = 0;
+    let turnCacheReadTok = 0;
+    let turnCacheWriteTok = 0;
 
     const renderEvent = (e: NormalizedAgentEvent): void => {
       if (e.type === "session.init") {
@@ -640,6 +654,8 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
       } else if (e.type === "usage.update") {
         turnInTok = e.inputTokens ?? 0;
         turnOutTok = e.outputTokens ?? 0;
+        turnCacheReadTok = e.cacheReadTokens ?? 0;
+        turnCacheWriteTok = e.cacheWriteTokens ?? 0;
         turnCost = typeof e.costUsd === "number" ? e.costUsd : 0;
       } else if (e.type === "error") {
         mdStream.flush();
@@ -701,6 +717,8 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
       sessionTurns += 1;
       sessionInputTokens += turnInTok;
       sessionOutputTokens += turnOutTok;
+      sessionCacheReadTokens += turnCacheReadTok;
+      sessionCacheWriteTokens += turnCacheWriteTok;
       sessionCostUsd += turnCost;
 
       const statusBits = [
@@ -897,6 +915,8 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
       sessionCostUsd = 0;
       sessionInputTokens = 0;
       sessionOutputTokens = 0;
+      sessionCacheReadTokens = 0;
+      sessionCacheWriteTokens = 0;
       sessionTurns = 0;
       process.stdout.write(`${c.success("✓")} Started new conversation ${c.muted(`(${sessionId})`)}\n\n`);
       return false;
@@ -972,13 +992,29 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
           `  Session:    ${sessionId}\n` +
           `  Workspace:  ${activeWorkspaceDir}${gitBranch ? ` (${gitBranch})` : ""}\n` +
           `  Messages:   ${messages.length} (~${estTokens.toLocaleString()} est. tokens in transcript)\n` +
-          `  This CLI:   ${sessionTurns} turn(s) · ${sessionInputTokens.toLocaleString()} in / ${sessionOutputTokens.toLocaleString()} out · $${sessionCostUsd.toFixed(4)}\n\n`
+          `  This CLI:   ${sessionTurns} turn(s) · ${sessionInputTokens.toLocaleString()} in / ${sessionOutputTokens.toLocaleString()} out · $${sessionCostUsd.toFixed(4)}\n` +
+          `  Cache:      ${formatCacheUsage({ inputTokens: sessionInputTokens, cacheReadTokens: sessionCacheReadTokens, cacheWriteTokens: sessionCacheWriteTokens })}\n\n`
       );
       return false;
     }
     if (cmd === "compact") {
-      await handleTurn(
-        "Produce a crisp, structured handoff summary of our progress, decisions, modified files, and remaining tasks so we can continue cleanly."
+      const compaction = await client.compactSession(sessionId);
+      if (compaction.compactedMessages === 0) {
+        process.stdout.write(
+          `${c.muted("Nothing to compact: no messages were exchanged since the conversation started or was last compacted.")}\n\n`
+        );
+        return false;
+      }
+      const count = compaction.compactedMessages;
+      // The summary on one line: a separator between its sections, a space between their lines.
+      const preview = truncateTerminal(
+        compaction.summaryPreview.trim().replace(/\n{2,}/g, " · "),
+        Math.max(40, (process.stdout.columns || 100) - 4)
+      );
+      process.stdout.write(
+        `${c.success("✓")} Compacted ${count} ${count === 1 ? "message" : "messages"} into a summary. The next turn continues from it.\n` +
+          (preview ? `  ${c.muted(preview)}\n` : "") +
+          "\n"
       );
       return false;
     }

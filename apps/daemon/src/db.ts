@@ -254,6 +254,10 @@ export function openBabelDatabase(sqlitePath: string): DatabaseSync {
   if (!sessionCols.has("archived_at")) db.exec("ALTER TABLE sessions ADD COLUMN archived_at TEXT;");
   if (!sessionCols.has("parent_session_id")) db.exec("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT;");
   if (!sessionCols.has("session_kind")) db.exec("ALTER TABLE sessions ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'chat';");
+  // history_floor_message_id names the message at which the history replayed to the model starts;
+  // NULL replays from the first message. compaction_summary stands in for what lies below the floor.
+  if (!sessionCols.has("history_floor_message_id")) db.exec("ALTER TABLE sessions ADD COLUMN history_floor_message_id TEXT;");
+  if (!sessionCols.has("compaction_summary")) db.exec("ALTER TABLE sessions ADD COLUMN compaction_summary TEXT;");
 
   // messages.structured_output_json holds the result accepted against a turn's output schema.
   const messageCols = new Set(

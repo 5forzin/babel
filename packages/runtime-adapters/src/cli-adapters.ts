@@ -8,11 +8,14 @@ import { TurnGuardrailError, assertTurnGuardrails } from "./guardrails.js";
 import { compileJsonSchema, formatJsonSchemaIssues, type JsonSchemaValidator } from "./json-schema.js";
 import {
   DEFAULT_MCP_BRIDGE_SERVER_NAME,
+  clampHeadTail,
   emptyRequestUsage,
+  leadingChars,
   mcpToolName,
   readTokenCount,
   type AdapterRunInput,
   type AdapterRunResult,
+  type ConversationMessage,
   type McpBridgeConfig,
   type RequestUsage
 } from "./types.js";
@@ -547,6 +550,28 @@ export function probeClaudeMaxTurnsSupport(binaryPath: string): Promise<CliFlagS
   return entry.probe;
 }
 
+/** Most recent messages carried into a CLI session that starts without one to resume. */
+const SEEDED_RECENT_MESSAGES = 10;
+const SEEDED_MESSAGE_MAX_CHARS = 3000;
+/** Bound for one pinned entry; what exceeds it is cut with an explicit marker. */
+const SEEDED_PINNED_MAX_CHARS = 16_000;
+
+/**
+ * The part of `history` that seeds a CLI session which has nothing to resume: every pinned entry,
+ * which stands in for conversation no longer replayed, followed by the most recent messages.
+ */
+export function renderPriorConversation(history: readonly ConversationMessage[]): string {
+  const pinned = history
+    .filter((m) => m.pinned && m.content.trim())
+    .map((m) => clampHeadTail(m.content.trim(), SEEDED_PINNED_MAX_CHARS));
+  const recent = history
+    .filter((m) => !m.pinned)
+    .slice(-SEEDED_RECENT_MESSAGES)
+    .filter((m) => m.content.trim())
+    .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${leadingChars(m.content.trim(), SEEDED_MESSAGE_MAX_CHARS)}`);
+  return [...pinned, ...recent].join("\n\n");
+}
+
 export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
   assertTurnGuardrails("cli", input);
   const validateStructuredOutput = input.outputSchema ? compileJsonSchema(input.outputSchema) : undefined;
@@ -613,16 +638,13 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
   if (input.apiKey) childEnv.ANTHROPIC_AUTH_TOKEN = input.apiKey;
   if (input.caCertPath) childEnv.NODE_EXTRA_CA_CERTS = input.caCertPath;
 
-  // If continuing a conversation that started on a different model/runtime, carry prior turns into stdin
+  // A conversation the CLI holds no session for is carried into stdin: one that started on another
+  // model or runtime, or one whose CLI session was dropped by a compaction.
   let promptToSend = input.prompt;
   if (!input.runtimeSessionId && input.history && input.history.length > 0) {
-    const recent = input.history
-      .slice(-10)
-      .filter((m) => m.content.trim())
-      .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content.trim().slice(0, 3000)}`)
-      .join("\n\n");
-    if (recent) {
-      promptToSend = `Prior conversation context:\n${recent}\n\nCurrent user message:\n${input.prompt}`;
+    const prior = renderPriorConversation(input.history);
+    if (prior) {
+      promptToSend = `Prior conversation context:\n${prior}\n\nCurrent user message:\n${input.prompt}`;
     }
   }
 

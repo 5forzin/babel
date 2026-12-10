@@ -1,9 +1,11 @@
+import { elideOpenAiToolResults, shouldElideToolResults } from "./context-compaction.js";
 import { isTokenBudgetExhausted, prepareHttpTurn, resolveHttpStopReason } from "./guardrails.js";
 import { fetchWithTls } from "./tls-fetch.js";
 import { executeToolCalls, parseToolCallArguments } from "./tool-executor.js";
 import {
   TurnUsageAccumulator,
   extractLowerMaxTokensCeiling,
+  foldConversation,
   readTokenCount,
   resolveMaxOutputTokens,
   type AdapterRunInput,
@@ -62,16 +64,11 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
     detail: `Connecting (${modelToSend})`
   });
 
-  const messages: OpenAiChatMessage[] = [];
+  let messages: OpenAiChatMessage[] = [];
   if (turn.systemContext) {
     messages.push({ role: "system", content: turn.systemContext });
   }
-  for (const h of input.history ?? []) {
-    if (h.content.trim()) {
-      messages.push({ role: h.role, content: h.content.trim() });
-    }
-  }
-  messages.push({ role: "user", content: input.prompt.trim() });
+  messages.push(...foldConversation(input.history, input.prompt));
 
   const trimmedBase = input.baseUrl.replace(/\/+$/, "");
   const endpoint = trimmedBase.endsWith("/chat/completions")
@@ -92,6 +89,9 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
     if (round > 0 && isTokenBudgetExhausted(usage, input.maxBudgetTokens)) {
       budgetExhausted = true;
       break;
+    }
+    if (round > 0 && shouldElideToolResults(usage.lastPromptTokens, input.contextTokens)) {
+      messages = elideOpenAiToolResults(messages).messages;
     }
     let res: Response | null = null;
     for (let attempt = 0; attempt < MAX_REQUEST_ATTEMPTS; attempt += 1) {

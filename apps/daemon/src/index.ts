@@ -32,8 +32,16 @@ import { NodeHubService } from "./node-hub.js";
 import { PermissionGateService, type PermissionEvent } from "./permission-gate.js";
 import { ProjectService } from "./project-service.js";
 import { ProviderRegistry } from "./provider-registry.js";
-import { SessionBusyError, SessionService, type MessageRecord, type SessionRecord, type SessionSyncEvent, type SwarmWorkerSpec } from "./session-service.js";
-export type { MessageRecord, SessionRecord, SessionSyncEvent, SwarmWorkerSpec };
+import {
+  SessionBusyError,
+  SessionService,
+  type MessageRecord,
+  type SessionCompaction,
+  type SessionRecord,
+  type SessionSyncEvent,
+  type SwarmWorkerSpec
+} from "./session-service.js";
+export type { MessageRecord, SessionCompaction, SessionRecord, SessionSyncEvent, SwarmWorkerSpec };
 import { TerminalService } from "./terminal-service.js";
 import {
   createAgentWorktree,
@@ -249,7 +257,9 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         turnGuardrails: true,
         // Turns accept interactivePermissions, and permission requests are answered over
         // /api/sessions/:id/permissions.
-        interactivePermissions: true
+        interactivePermissions: true,
+        // POST /api/sessions/:id/compact replaces the replayed history of a session by a summary.
+        sessionCompaction: true
       }
     };
   };
@@ -1113,6 +1123,13 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         const body = await readJsonBody(req);
         const result = sessions.createHandoff(sid, String(body.targetModelId ?? ""));
         return sendJson(res, 200, result);
+      }
+      const sessCompactMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/compact$/);
+      if (sessCompactMatch && req.method === "POST") {
+        const sid = decodeURIComponent(sessCompactMatch[1]);
+        if (!sessions.getSession(sid)) return sendJson(res, 404, { error: "Session not found." });
+        // A session whose turn is still running is refused with 409 (SessionBusyError).
+        return sendJson(res, 200, sessions.compactSession(sid));
       }
       const sessIdMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
       if (sessIdMatch && req.method === "PATCH") {

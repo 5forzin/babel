@@ -1,3 +1,4 @@
+import { elideAnthropicToolResults, shouldElideToolResults } from "./context-compaction.js";
 import { isTokenBudgetExhausted, prepareHttpTurn, resolveHttpStopReason } from "./guardrails.js";
 import { fetchWithTls } from "./tls-fetch.js";
 import { executeToolCalls, parseToolCallArguments } from "./tool-executor.js";
@@ -5,23 +6,111 @@ import {
   TurnUsageAccumulator,
   emptyRequestUsage,
   extractLowerMaxTokensCeiling,
+  foldConversation,
   readTokenCount,
   resolveMaxOutputTokens,
   type AdapterRunInput,
   type AdapterRunResult,
+  type AgentToolSpec,
   type RequestUsage,
   type ToolCallRequest
 } from "./types.js";
 
+type AnthropicBlock = Record<string, unknown>;
+
 interface AnthropicMessage {
   role: "user" | "assistant";
-  content: string | Array<Record<string, unknown>>;
+  content: string | AnthropicBlock[];
 }
 
 interface PendingToolCall {
   id: string;
   name: string;
   jsonBuffer: string;
+}
+
+// One capability fallback (prompt-cache markers) plus retries that lower the output ceiling.
+const MAX_REQUEST_ATTEMPTS = 4;
+
+const CACHE_BREAKPOINT = { type: "ephemeral" } as const;
+
+/** Content block types that may carry a cache breakpoint. */
+const CACHEABLE_BLOCK_TYPES: ReadonlySet<unknown> = new Set(["text", "image", "document", "tool_use", "tool_result"]);
+
+/**
+ * Base URLs whose endpoint refused prompt-cache markers. Some proxies and gateways validate the
+ * request body strictly and reject `cache_control`; once one has, no later request to it carries
+ * the field for as long as this process runs.
+ */
+const endpointsWithoutPromptCaching = new Set<string>();
+
+/** True when a provider's HTTP 400 names the prompt-cache markers as what it rejected. */
+function rejectsPromptCacheMarkers(detail: string): boolean {
+  return /cache[\s_-]?control|ephemeral/i.test(detail);
+}
+
+function isCacheableBlock(block: AnthropicBlock): boolean {
+  if (!CACHEABLE_BLOCK_TYPES.has(block.type)) return false;
+  return block.type !== "text" || (typeof block.text === "string" && block.text.length > 0);
+}
+
+/**
+ * The conversation as sent while prompt caching is on. Every message is in block form, so a message
+ * is serialized the same way whether or not it currently carries the breakpoint, and the last
+ * content block of the last message is the breakpoint. The marker exists only in the copy that is
+ * sent: the stored conversation never holds one, so the breakpoint moves forward with the
+ * conversation instead of accumulating.
+ */
+function withConversationBreakpoint(messages: readonly AnthropicMessage[]): AnthropicMessage[] {
+  return messages.map((message, index) => {
+    const blocks: AnthropicBlock[] =
+      typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
+    const last = blocks[blocks.length - 1];
+    if (index !== messages.length - 1 || !last || !isCacheableBlock(last)) {
+      return { role: message.role, content: blocks };
+    }
+    return { role: message.role, content: [...blocks.slice(0, -1), { ...last, cache_control: CACHE_BREAKPOINT }] };
+  });
+}
+
+/**
+ * Body of one Messages request. With prompt caching on it carries two breakpoints: one that covers
+ * the tool definitions and the system prompt, which stay the same for the whole turn, and one at
+ * the end of the conversation, which the next request reads back.
+ */
+function buildRequestBody(options: {
+  model: string;
+  maxTokens: number;
+  systemContext: string;
+  tools: readonly AgentToolSpec[];
+  messages: readonly AnthropicMessage[];
+  promptCaching: boolean;
+}): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    model: options.model,
+    max_tokens: options.maxTokens,
+    stream: true,
+    messages: options.promptCaching ? withConversationBreakpoint(options.messages) : options.messages
+  };
+  if (options.systemContext) {
+    body.system = options.promptCaching
+      ? [{ type: "text", text: options.systemContext, cache_control: CACHE_BREAKPOINT }]
+      : options.systemContext;
+  }
+  if (options.tools.length > 0) {
+    const tools: AnthropicBlock[] = options.tools.map((t) => ({
+      name: t.name,
+      description: t.description,
+      input_schema: t.inputSchema
+    }));
+    // Tool definitions render ahead of the system prompt, so its breakpoint covers them. Without a
+    // system prompt the last definition carries that breakpoint itself.
+    if (options.promptCaching && !options.systemContext) {
+      tools[tools.length - 1] = { ...tools[tools.length - 1], cache_control: CACHE_BREAKPOINT };
+    }
+    body.tools = tools;
+  }
+  return body;
 }
 
 /**
@@ -61,21 +150,10 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
     detail: `Connecting (${modelToSend})`
   });
 
-  const normalizedHistory: AnthropicMessage[] = [];
-  for (const m of [
-    ...(input.history ?? []).map((x) => ({ role: x.role, content: x.content.trim() })),
-    { role: "user" as const, content: input.prompt.trim() }
-  ]) {
-    if (!m.content) continue;
-    const prev = normalizedHistory[normalizedHistory.length - 1];
-    if (prev && prev.role === m.role && typeof prev.content === "string") {
-      prev.content = `${prev.content}\n\n${m.content}`;
-    } else {
-      normalizedHistory.push({ role: m.role, content: m.content });
-    }
-  }
+  let normalizedHistory: AnthropicMessage[] = foldConversation(input.history, input.prompt);
 
-  const endpoint = `${input.baseUrl.replace(/\/+$/, "")}/v1/messages`;
+  const baseUrl = input.baseUrl.replace(/\/+$/, "");
+  const endpoint = `${baseUrl}/v1/messages`;
   let maxTokens = resolveMaxOutputTokens(input.effort, input.maxOutputTokens, input.contextTokens);
   let completedNormally = false;
   let budgetExhausted = false;
@@ -87,24 +165,20 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
       budgetExhausted = true;
       break;
     }
+    if (round > 0 && shouldElideToolResults(usage.lastPromptTokens, input.contextTokens)) {
+      normalizedHistory = elideAnthropicToolResults(normalizedHistory).messages;
+    }
     let res: Response | null = null;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const payload: Record<string, unknown> = {
+    for (let attempt = 0; attempt < MAX_REQUEST_ATTEMPTS; attempt += 1) {
+      const promptCaching = !endpointsWithoutPromptCaching.has(baseUrl);
+      const payload = buildRequestBody({
         model: modelToSend,
-        max_tokens: maxTokens,
-        stream: true,
-        messages: normalizedHistory
-      };
-      if (turn.systemContext) {
-        payload.system = turn.systemContext;
-      }
-      if (activeTools.length > 0) {
-        payload.tools = activeTools.map((t) => ({
-          name: t.name,
-          description: t.description,
-          input_schema: t.inputSchema
-        }));
-      }
+        maxTokens,
+        systemContext: turn.systemContext,
+        tools: activeTools,
+        messages: normalizedHistory,
+        promptCaching
+      });
 
       const headers: Record<string, string> = {
         "content-type": "application/json",
@@ -139,7 +213,16 @@ export async function runAnthropicMessagesTurn(input: AdapterRunInput): Promise<
         /* raw text */
       }
 
-      if (candidate.status === 400 && attempt < 2) {
+      if (candidate.status === 400 && attempt < MAX_REQUEST_ATTEMPTS - 1) {
+        if (promptCaching && rejectsPromptCacheMarkers(detail)) {
+          endpointsWithoutPromptCaching.add(baseUrl);
+          input.onEvent({
+            type: "status",
+            status: "connecting",
+            detail: "The provider rejected prompt-cache markers; continuing without them."
+          });
+          continue;
+        }
         const lower = extractLowerMaxTokensCeiling(detail, maxTokens);
         if (lower !== null && lower < maxTokens) {
           maxTokens = lower;
