@@ -271,6 +271,8 @@ export function openBabelDatabase(sqlitePath: string): DatabaseSync {
     INSERT OR IGNORE INTO voice_settings (id, gemini_api_key_enc, dictation_model, live_model, live_voice, dictation_clean, updated_at)
     VALUES (1, '', 'gemini-flash-lite-latest', 'gemini-4-live', 'Aoede', 1, ?)
   `).run(now);
+  // Voice runs through Babel Cloud for Plus & Pro plans — never keep local Gemini API keys on disk.
+  db.prepare("UPDATE voice_settings SET gemini_api_key_enc = '' WHERE id = 1 AND gemini_api_key_enc != ''").run();
 
   // Backwards-compatible column migrations for existing sessions tables
   const sessionCols = new Set(

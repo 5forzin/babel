@@ -191,7 +191,7 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
 
   // Checkpoints of the workspace files of a session, kept in the git repository of the workspace.
   const checkpoints = new CheckpointService(db);
-  const voiceService = new VoiceService(db, vault);
+  const voiceService = new VoiceService(db, cloudClient);
 
   const sessions = new SessionService(
     db,
@@ -400,15 +400,13 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         });
       }
 
-      // Voice Dictation & Gemini Live Configuration
+      // Voice Dictation & Live Voice Preferences (included with Babel Plus & Pro)
       if (pathname === "/api/voice/config" && req.method === "GET") {
         return sendJson(res, 200, { voice: voiceService.getPublicConfig() });
       }
       if (pathname === "/api/voice/config" && req.method === "PATCH") {
         const body = await readJsonBody(req);
         const voice = voiceService.updateConfig({
-          apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
-          clearApiKey: body.clearApiKey === true,
           dictationModel: typeof body.dictationModel === "string" ? body.dictationModel : undefined,
           liveModel: typeof body.liveModel === "string" ? body.liveModel : undefined,
           liveVoice: typeof body.liveVoice === "string" ? body.liveVoice : undefined,

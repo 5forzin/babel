@@ -97,9 +97,13 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
       return;
     }
 
-    if (voiceConfig && !voiceConfig.hasApiKey) {
-      showToast("Add a Gemini API key in Settings -> Voice to enable dictation");
-      openSettings("voice");
+    if (voiceConfig && !voiceConfig.included) {
+      showToast(
+        voiceConfig.signedIn
+          ? "Voice Dictation is included with Babel Plus & Pro"
+          : "Sign in to Babel Cloud (Plus or Pro) to use Voice Dictation"
+      );
+      openSettings("account");
       return;
     }
     if (liveVoiceOpen) {
@@ -135,9 +139,13 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
   }, [dictationState, showToast, toggleDictation]);
 
   const toggleLiveVoice = () => {
-    if (!liveVoiceOpen && voiceConfig && !voiceConfig.hasApiKey) {
-      showToast("Add a Gemini API key in Settings -> Voice to start Live Voice");
-      openSettings("voice");
+    if (!liveVoiceOpen && voiceConfig && !voiceConfig.included) {
+      showToast(
+        voiceConfig.signedIn
+          ? "Live Voice is included with Babel Plus & Pro"
+          : "Sign in to Babel Cloud (Plus or Pro) to use Live Voice"
+      );
+      openSettings("account");
       return;
     }
     if (dictationState === "recording") {

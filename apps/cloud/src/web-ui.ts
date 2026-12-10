@@ -155,7 +155,7 @@ export function renderCloudPortalHtml(publicUrl: string): string {
             <span class="pill plus">Most Popular</span>
             <h3 style="margin:10px 0 4px">Babel Plus</h3>
             <div class="price">$9<span class="muted"> / month</span></div>
-            <p class="muted">Cloud Sync across machines, Plus Component Registry packs with 1-click install, and Managed Babel Relay for up to 5 remote machines behind any NAT.</p>
+            <p class="muted">Voice Dictation &amp; real-time Live Voice included (no API keys), Cloud Sync across machines, Plus Component Registry packs, and Managed Babel Relay for up to 5 remote machines.</p>
           </div>
           <button class="btn btn-primary" style="justify-content:center" onclick="startUpgrade('plus')">Upgrade to Plus</button>
         </div>
@@ -164,7 +164,7 @@ export function renderCloudPortalHtml(publicUrl: string): string {
             <span class="pill pro">Power &amp; Teams</span>
             <h3 style="margin:10px 0 4px">Babel Pro</h3>
             <div class="price">$24<span class="muted"> / month</span></div>
-            <p class="muted">Everything in Plus + Unlimited Babel Relay Nodes, 24/7 Cloud Automations, Exclusive Pro UI/Cyber Packs, and shared team workspaces.</p>
+            <p class="muted">Everything in Plus (including Voice Dictation &amp; Live Voice) + Unlimited Babel Relay Nodes, 24/7 Cloud Automations, Exclusive Pro UI/Cyber Packs, and shared team workspaces.</p>
           </div>
           <button class="btn" style="justify-content:center" onclick="startUpgrade('pro')">Upgrade to Pro</button>
         </div>

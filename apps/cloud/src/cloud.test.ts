@@ -47,6 +47,25 @@ test("Babel Cloud handles Auth, Free/Plus/Pro gating, Invite Codes, Registry FTS
     const syncBlocked = await fetch(`${base}/api/sync/library`, { headers: { authorization: `Bearer ${userData.token}` } });
     assert.equal(syncBlocked.status, 403);
 
+    // 3b. Free user is blocked from managed Voice Dictation and Live Voice
+    const voiceFreeRes = await fetch(`${base}/api/voice/transcribe`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${userData.token}` },
+      body: JSON.stringify({ audioBase64: "AAAA", mimeType: "audio/wav" })
+    });
+    assert.equal(voiceFreeRes.status, 403);
+
+    const freeLiveErr = await new Promise<{ type?: string; code?: string }>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/voice-live?token=${userData.token}`);
+      ws.once("message", (raw) => {
+        resolve(JSON.parse(String(raw)) as { type?: string; code?: string });
+        ws.close();
+      });
+      ws.once("error", reject);
+    });
+    assert.equal(freeLiveErr.type, "error");
+    assert.equal(freeLiveErr.code, "PLAN_REQUIRED");
+
     // 4. Admin creates a Plus invite code -> Friend redeems it -> Sync + Relay unlock!
     const invRes = await fetch(`${base}/api/admin/invites`, {
       method: "POST",
@@ -61,9 +80,12 @@ test("Babel Cloud handles Auth, Free/Plus/Pro gating, Invite Codes, Registry FTS
       headers: { "content-type": "application/json", authorization: `Bearer ${userData.token}` },
       body: JSON.stringify({ code: inv.code })
     });
-    const redeemed = (await redeemRes.json()) as { account: { plan: string; cloudSyncEnabled: boolean } };
+    const redeemed = (await redeemRes.json()) as {
+      account: { plan: string; cloudSyncEnabled: boolean; voiceEnabled: boolean };
+    };
     assert.equal(redeemed.account.plan, "plus");
     assert.equal(redeemed.account.cloudSyncEnabled, true);
+    assert.equal(redeemed.account.voiceEnabled, true);
 
     // 5. Cloud Sync PUT & GET succeeds for Plus user
     const pushSync = await fetch(`${base}/api/sync/playbooks`, {

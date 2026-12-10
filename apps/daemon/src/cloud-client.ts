@@ -63,6 +63,15 @@ export class CloudClientService {
     };
   }
 
+  getAuthContext(): { hubUrl: string; token: string; status: CloudStatus } {
+    const status = this.getStatus();
+    return {
+      hubUrl: status.hubUrl,
+      token: this.getToken(),
+      status
+    };
+  }
+
   setHubUrl(hubUrl: string): CloudStatus {
     const clean = hubUrl.trim().replace(/\/+$/, "") || "https://babel.sforzin.dev";
     this.db

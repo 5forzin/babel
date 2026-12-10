@@ -198,7 +198,7 @@ export interface LiveVoiceCallbacks {
   onSpeakingChange: (speaking: boolean) => void;
   onInterrupted: () => void;
   onTurnComplete: () => void;
-  onUsage: (usage: LiveVoiceUsage) => void;
+  onUsage?: (usage: LiveVoiceUsage) => void;
   onLevel: (levels: { mic: number; ai: number }) => void;
   onError: (message: string) => void;
   onClose: () => void;
@@ -401,7 +401,7 @@ export class LiveVoiceClient {
         this.callbacks.onTurnComplete();
         break;
       case "usage":
-        this.callbacks.onUsage({
+        this.callbacks.onUsage?.({
           promptTokens: Number(msg.promptTokens || 0),
           responseTokens: Number(msg.responseTokens || 0),
           totalTokens: Number(msg.totalTokens || 0),

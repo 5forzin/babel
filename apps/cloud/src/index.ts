@@ -14,6 +14,7 @@ import {
   verifyPassword
 } from "./db.js";
 import { BabelRelayHub } from "./relay-hub.js";
+import { CloudVoiceGateway } from "./voice-gateway.js";
 import { renderCloudPortalHtml } from "./web-ui.js";
 
 export interface CloudServerConfig {
@@ -26,15 +27,16 @@ export interface CloudServerConfig {
   stripeSecretKey?: string;
   stripePricePlus?: string;
   stripePricePro?: string;
+  geminiApiKey?: string;
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJson(req: IncomingMessage, maxBytes = 8 * 1024 * 1024): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const c of req) {
     const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
     total += buf.length;
-    if (total > 8 * 1024 * 1024) throw new Error("Request body too large.");
+    if (total > maxBytes) throw new Error("Request body too large.");
     chunks.push(buf);
   }
   const text = Buffer.concat(chunks).toString("utf8").trim();
@@ -178,11 +180,13 @@ export function createBabelCloudServer(overrides?: Partial<CloudServerConfig>) {
     adminPassword: overrides?.adminPassword ?? process.env.BABEL_ADMIN_PASSWORD?.trim(),
     stripeSecretKey: overrides?.stripeSecretKey ?? process.env.STRIPE_SECRET_KEY?.trim(),
     stripePricePlus: overrides?.stripePricePlus ?? process.env.STRIPE_PRICE_PLUS?.trim(),
-    stripePricePro: overrides?.stripePricePro ?? process.env.STRIPE_PRICE_PRO?.trim()
+    stripePricePro: overrides?.stripePricePro ?? process.env.STRIPE_PRICE_PRO?.trim(),
+    geminiApiKey: overrides?.geminiApiKey ?? process.env.GEMINI_API_KEY?.trim()
   };
 
   const db = openCloudDatabase(config.sqlitePath);
   const relayHub = new BabelRelayHub();
+  const voiceGateway = new CloudVoiceGateway(config.geminiApiKey || "");
 
   // Optional deterministic admin bootstrap from env vars
   if (config.adminEmail && config.adminPassword) {
@@ -652,6 +656,29 @@ export function createBabelCloudServer(overrides?: Partial<CloudServerConfig>) {
         });
       }
 
+      // Managed Voice Dictation (included in Babel Plus & Pro — zero API keys on client)
+      if (pathname === "/api/voice/transcribe" && req.method === "POST") {
+        const account = authenticate(req, url);
+        if (!account) {
+          return sendJson(res, 401, { error: "Sign in to Babel Cloud to use Voice Dictation." });
+        }
+        if (!account.voiceEnabled) {
+          return sendJson(res, 403, {
+            error: "Voice Dictation & Live Voice are included with Babel Plus and Pro plans."
+          });
+        }
+        const body = await readJson(req, 24 * 1024 * 1024);
+        const audioBase64 = typeof body.audioBase64 === "string" ? body.audioBase64 : "";
+        if (!audioBase64) return sendJson(res, 400, { error: "audioBase64 is required." });
+        const result = await voiceGateway.transcribeAudio({
+          audioBase64,
+          mimeType: typeof body.mimeType === "string" ? body.mimeType : "audio/webm",
+          model: typeof body.model === "string" ? body.model : undefined,
+          clean: typeof body.clean === "boolean" ? body.clean : undefined
+        });
+        return sendJson(res, 200, result);
+      }
+
       // Admin endpoints
       if (pathname === "/api/admin/users" && req.method === "GET") {
         const account = authenticate(req, url);
@@ -697,10 +724,48 @@ export function createBabelCloudServer(overrides?: Partial<CloudServerConfig>) {
     }
   });
 
-  // WebSocket Relay Upgrade Handler (/ws/relay?role=node|client&nodeId=...&token=...)
+  // WebSocket Upgrade Handler (/ws/relay and /ws/voice-live)
   const wss = new WebSocketServer({ noServer: true });
   server.on("upgrade", (req, socket, head) => {
     const url = new URL(req.url || "/", config.publicUrl);
+
+    if (url.pathname === "/ws/voice-live") {
+      const account = authenticate(req, url);
+      if (!account) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      const voice = url.searchParams.get("voice") || undefined;
+      const model = url.searchParams.get("model") || undefined;
+      const ctxHeader = req.headers["x-babel-voice-context"];
+      let contextSummary: string | undefined;
+      if (typeof ctxHeader === "string" && ctxHeader.trim()) {
+        try {
+          contextSummary = Buffer.from(ctxHeader.trim(), "base64").toString("utf8").slice(0, 2000);
+        } catch {
+          /* ignore malformed context */
+        }
+      }
+
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        if (!account.voiceEnabled) {
+          ws.send(
+            JSON.stringify({
+              type: "error",
+              code: "PLAN_REQUIRED",
+              message: "Live Voice is included with Babel Plus and Pro plans."
+            })
+          );
+          ws.close(1008, "Babel Plus or Pro required");
+          return;
+        }
+        voiceGateway.attachLiveSession(ws, { voice, model, contextSummary });
+      });
+      return;
+    }
+
     if (url.pathname !== "/ws/relay") {
       socket.destroy();
       return;
@@ -766,6 +831,7 @@ export function createBabelCloudServer(overrides?: Partial<CloudServerConfig>) {
       });
     },
     async close(): Promise<void> {
+      voiceGateway.closeAll();
       relayHub.closeAll();
       for (const c of wss.clients) c.terminate();
       wss.close();

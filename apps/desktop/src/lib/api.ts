@@ -140,9 +140,10 @@ export interface VoiceModelOption {
 }
 
 export interface PublicVoiceConfig {
-  hasApiKey: boolean;
-  keySource: "vault" | "env" | "none";
-  keyHint: string;
+  included: boolean;
+  signedIn: boolean;
+  plan: BabelPlan | null;
+  hubUrl: string;
   dictationModel: string;
   liveModel: string;
   liveVoice: string;
@@ -235,8 +236,6 @@ export const babelApi = {
 
   getVoiceConfig: () => apiJson<{ voice: PublicVoiceConfig }>("/api/voice/config"),
   updateVoiceConfig: (patch: {
-    apiKey?: string;
-    clearApiKey?: boolean;
     dictationModel?: string;
     liveModel?: string;
     liveVoice?: string;

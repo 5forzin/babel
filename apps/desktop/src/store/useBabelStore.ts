@@ -317,8 +317,6 @@ interface BabelStore {
   setLiveVoiceOpen: (open: boolean) => void;
   refreshVoiceConfig: () => Promise<void>;
   updateVoiceConfig: (patch: {
-    apiKey?: string;
-    clearApiKey?: boolean;
     dictationModel?: string;
     liveModel?: string;
     liveVoice?: string;
@@ -1314,7 +1312,10 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
     set({ automations, automationRuns: runs });
   },
 
-  setCloudStatus: (cloud) => set({ cloud }),
+  setCloudStatus: (cloud) => {
+    set({ cloud });
+    void get().refreshVoiceConfig();
+  },
   setLiveVoiceOpen: (open) => set({ liveVoiceOpen: open }),
   refreshVoiceConfig: async () => {
     try {

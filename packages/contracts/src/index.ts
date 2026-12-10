@@ -240,6 +240,7 @@ export const CloudAccountSchema = z.object({
   relayNodeLimit: z.number().int().nonnegative(),
   cloudSyncEnabled: z.boolean(),
   cloudAutomationsEnabled: z.boolean(),
+  voiceEnabled: z.boolean().default(false),
   createdAt: z.string()
 });
 export type CloudAccount = z.infer<typeof CloudAccountSchema>;

@@ -12,6 +12,7 @@ export const PLAN_ENTITLEMENTS: Record<
     relayNodeLimit: number;
     cloudSyncEnabled: boolean;
     cloudAutomationsEnabled: boolean;
+    voiceEnabled: boolean;
     registryRank: number;
   }
 > = {
@@ -21,6 +22,7 @@ export const PLAN_ENTITLEMENTS: Record<
     relayNodeLimit: 0,
     cloudSyncEnabled: false,
     cloudAutomationsEnabled: false,
+    voiceEnabled: false,
     registryRank: 0
   },
   plus: {
@@ -29,6 +31,7 @@ export const PLAN_ENTITLEMENTS: Record<
     relayNodeLimit: 5,
     cloudSyncEnabled: true,
     cloudAutomationsEnabled: false,
+    voiceEnabled: true,
     registryRank: 1
   },
   pro: {
@@ -37,6 +40,7 @@ export const PLAN_ENTITLEMENTS: Record<
     relayNodeLimit: 999,
     cloudSyncEnabled: true,
     cloudAutomationsEnabled: true,
+    voiceEnabled: true,
     registryRank: 2
   }
 };
@@ -343,6 +347,7 @@ export function rowToAccount(row: Record<string, unknown>): CloudAccount {
     relayNodeLimit: ent.relayNodeLimit,
     cloudSyncEnabled: ent.cloudSyncEnabled,
     cloudAutomationsEnabled: ent.cloudAutomationsEnabled,
+    voiceEnabled: ent.voiceEnabled,
     createdAt: String(row.created_at)
   };
 }

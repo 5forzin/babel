@@ -1,25 +1,13 @@
 import { ChevronDown, Mic, MicOff, PhoneOff, Settings, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { getWsBase } from "../lib/api";
-import { LiveVoiceClient, type LiveVoiceUsage } from "../lib/voice-audio";
+import { LiveVoiceClient } from "../lib/voice-audio";
 import { useBabelStore } from "../store/useBabelStore";
 
 function formatElapsed(seconds: number): string {
   const m = Math.floor(seconds / 60);
   const s = seconds % 60;
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
-
-function estimateLiveUsd(usage: LiveVoiceUsage): number {
-  const textIn = Math.max(0, usage.promptTokens - usage.audioInputTokens);
-  const textOut = Math.max(0, usage.responseTokens - usage.audioOutputTokens);
-  return (
-    (usage.audioInputTokens * 3.0 +
-      textIn * 0.75 +
-      usage.audioOutputTokens * 12.0 +
-      textOut * 4.5) /
-    1_000_000
-  );
 }
 
 const BAR_WEIGHTS = [0.42, 0.75, 1.0, 0.85, 0.56, 0.92, 0.68, 0.45];
@@ -44,13 +32,6 @@ export function LiveVoicePanel() {
   const [userCaption, setUserCaption] = useState("");
   const [aiCaption, setAiCaption] = useState("");
   const [levels, setLevels] = useState({ mic: 0, ai: 0 });
-  const [totalUsage, setTotalUsage] = useState<LiveVoiceUsage>({
-    promptTokens: 0,
-    responseTokens: 0,
-    totalTokens: 0,
-    audioInputTokens: 0,
-    audioOutputTokens: 0
-  });
   const [reconnectNonce, setReconnectNonce] = useState(0);
 
   const clientRef = useRef<LiveVoiceClient | null>(null);
@@ -78,7 +59,6 @@ export function LiveVoicePanel() {
     turnUserRef.current = "";
     turnAiRef.current = "";
     setElapsedSec(0);
-    setTotalUsage({ promptTokens: 0, responseTokens: 0, totalTokens: 0, audioInputTokens: 0, audioOutputTokens: 0 });
 
     const clock = setInterval(() => {
       setElapsedSec((s) => s + 1);
@@ -126,16 +106,6 @@ export function LiveVoicePanel() {
         if (saveToChatRef.current && (u || a)) {
           void appendVoiceTranscript(u, a, activeModelRef.current).catch(() => {});
         }
-      },
-      onUsage: (u) => {
-        if (cancelled) return;
-        setTotalUsage((prev) => ({
-          promptTokens: prev.promptTokens + u.promptTokens,
-          responseTokens: prev.responseTokens + u.responseTokens,
-          totalTokens: prev.totalTokens + u.totalTokens,
-          audioInputTokens: prev.audioInputTokens + u.audioInputTokens,
-          audioOutputTokens: prev.audioOutputTokens + u.audioOutputTokens
-        }));
       },
       onLevel: (lvl) => {
         if (!cancelled) setLevels(lvl);
@@ -192,7 +162,11 @@ export function LiveVoicePanel() {
   };
 
   const activeLevel = status === "speaking" ? levels.ai : muted ? 0 : levels.mic;
-  const estUsd = estimateLiveUsd(totalUsage);
+  const planBadge = voiceConfig?.plan === "pro" ? "Pro" : voiceConfig?.plan === "plus" ? "Plus" : null;
+  const activeModelLabel =
+    voiceConfig?.availableLiveModels.find((m) => m.id === activeModel)?.label.replace(/\s*\(Recommended\)\s*/i, "") ||
+    "Babel Voice HD";
+  const needsUpgrade = Boolean(errorText && /plus|pro|sign in/i.test(errorText));
   const voices = voiceConfig?.availableVoices ?? [
     { id: "Aoede", label: "Aoede", description: "Warm, natural" },
     { id: "Zephyr", label: "Zephyr", description: "Bright, crisp" },
@@ -251,11 +225,11 @@ export function LiveVoicePanel() {
               </span>
               <span className="rounded-full bg-surface-3 px-2 py-0.5 font-mono text-[10.5px] text-ink-3">
                 {formatElapsed(elapsedSec)}
-                {totalUsage.totalTokens > 0 ? ` · ~$${estUsd.toFixed(3)}` : ""}
+                {planBadge ? ` · ${planBadge}` : ""}
               </span>
             </div>
             <div className="mt-0.5 flex items-center gap-2 text-[11.5px] text-ink-3">
-              <span>{activeModel}</span>
+              <span>{activeModelLabel}</span>
               <span>·</span>
               <span className="inline-flex items-center gap-1">
                 <Volume2 className="h-3 w-3" strokeWidth={1.7} />
@@ -330,13 +304,24 @@ export function LiveVoicePanel() {
       {errorText && (
         <div className="mt-2.5 flex items-center justify-between gap-2 rounded-ctl border border-danger/35 bg-danger/10 px-3 py-2 text-[12px] text-danger">
           <span className="min-w-0 truncate">{errorText}</span>
-          <button
-            type="button"
-            onClick={() => setReconnectNonce((n) => n + 1)}
-            className="shrink-0 rounded-ctl bg-danger/20 px-2 py-0.5 text-[11.5px] font-medium hover:bg-danger/30"
-          >
-            Retry
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {needsUpgrade && (
+              <button
+                type="button"
+                onClick={() => openSettings("account")}
+                className="rounded-ctl bg-cta-bg px-2.5 py-0.5 text-[11.5px] font-medium text-cta-fg"
+              >
+                Account &amp; Plans
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setReconnectNonce((n) => n + 1)}
+              className="rounded-ctl bg-danger/20 px-2 py-0.5 text-[11.5px] font-medium hover:bg-danger/30"
+            >
+              Retry
+            </button>
+          </div>
         </div>
       )}
 
