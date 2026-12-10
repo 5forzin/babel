@@ -1,16 +1,14 @@
+import { isTokenBudgetExhausted, prepareHttpTurn, resolveHttpStopReason } from "./guardrails.js";
 import { fetchWithTls } from "./tls-fetch.js";
+import { executeToolCalls, parseToolCallArguments } from "./tool-executor.js";
 import {
-  MAX_TOOL_RESULT_CHARS,
   TurnUsageAccumulator,
-  clampHeadTail,
   extractLowerMaxTokensCeiling,
   readTokenCount,
   resolveMaxOutputTokens,
-  summarizeToolArgs,
   type AdapterRunInput,
   type AdapterRunResult,
-  type AgentToolDiffPreview,
-  type AgentToolSpec
+  type ToolCallRequest
 } from "./types.js";
 
 type OpenAiChatMessage =
@@ -39,6 +37,7 @@ type OutputLimitParam = "max_tokens" | "max_completion_tokens";
 const MAX_REQUEST_ATTEMPTS = 5;
 
 export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+  const turn = prepareHttpTurn(input);
   const startedAt = Date.now();
   let firstTokenAt: number | undefined;
   let totalText = "";
@@ -46,8 +45,7 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
   let stopReason = "stop";
   const usage = new TurnUsageAccumulator();
 
-  const activeTools = input.enableTools === false ? [] : (input.tools ?? []);
-  const toolMap = new Map<string, AgentToolSpec>(activeTools.map((t) => [t.name, t]));
+  const activeTools = turn.tools;
   const maxRounds = Math.max(1, input.maxToolRounds ?? 20);
   const modelToSend = input.upstreamModelId || input.modelId;
 
@@ -65,8 +63,8 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
   });
 
   const messages: OpenAiChatMessage[] = [];
-  if (input.systemContext?.trim()) {
-    messages.push({ role: "system", content: input.systemContext.trim() });
+  if (turn.systemContext) {
+    messages.push({ role: "system", content: turn.systemContext });
   }
   for (const h of input.history ?? []) {
     if (h.content.trim()) {
@@ -86,9 +84,15 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
   let outputLimitParam: OutputLimitParam = "max_tokens";
   let includeStreamUsage = true;
   let completedNormally = false;
+  let budgetExhausted = false;
+  let structuredOutput: Record<string, unknown> | undefined;
 
   for (let round = 0; round < maxRounds; round += 1) {
     if (input.signal?.aborted) throw new Error("Execution aborted by user.");
+    if (round > 0 && isTokenBudgetExhausted(usage, input.maxBudgetTokens)) {
+      budgetExhausted = true;
+      break;
+    }
     let res: Response | null = null;
     for (let attempt = 0; attempt < MAX_REQUEST_ATTEMPTS; attempt += 1) {
       const payload: Record<string, unknown> = {
@@ -298,64 +302,34 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
       }))
     });
 
-    for (const tc of toolCalls) {
-      if (input.signal?.aborted) throw new Error("Execution aborted by user.");
-      let parsedArgs: Record<string, unknown> = {};
-      if (tc.arguments.trim()) {
-        try {
-          parsedArgs = JSON.parse(tc.arguments) as Record<string, unknown>;
-        } catch {
-          parsedArgs = { raw: tc.arguments };
-        }
-      }
-
-      const toolStarted = Date.now();
-      input.onEvent({ type: "status", status: "running_tool", detail: tc.name });
-      input.onEvent({
-        type: "tool.start",
-        callId: tc.id,
-        name: tc.name,
-        inputSummary: summarizeToolArgs(parsedArgs)
-      });
-
-      const spec = toolMap.get(tc.name);
-      let ok = false;
-      let output = `Unknown tool: ${tc.name}`;
-      let diffPreview: AgentToolDiffPreview | undefined;
-      if (spec) {
-        try {
-          const resTool = await spec.execute(parsedArgs, { signal: input.signal });
-          ok = resTool.ok;
-          output = resTool.output;
-          diffPreview = resTool.diff;
-        } catch (err) {
-          ok = false;
-          output = err instanceof Error ? err.message : String(err);
-        }
-      }
-
-      if (diffPreview) {
-        input.onEvent({ type: "diff.preview", ...diffPreview });
-      }
-      input.onEvent({
-        type: "tool.end",
-        callId: tc.id,
-        name: tc.name,
-        ok,
-        durationMs: Date.now() - toolStarted,
-        outputSummary: output.slice(0, 400)
-      });
-
-      messages.push({
-        role: "tool",
-        tool_call_id: tc.id,
-        content: clampHeadTail(output, MAX_TOOL_RESULT_CHARS)
-      });
+    const calls: ToolCallRequest[] = toolCalls.map((tc) => ({
+      callId: tc.id,
+      name: tc.name,
+      ...parseToolCallArguments(tc.arguments)
+    }));
+    const batch = await executeToolCalls(calls, turn.toolContext);
+    if (batch.structuredOutput) {
+      structuredOutput = batch.structuredOutput;
+      completedNormally = true;
+      break;
+    }
+    for (const outcome of batch.outcomes) {
+      messages.push({ role: "tool", tool_call_id: outcome.callId, content: outcome.output });
     }
   }
 
-  if (!completedNormally) {
-    stopReason = "max_tool_rounds";
+  stopReason = resolveHttpStopReason({
+    providerStopReason: stopReason,
+    roundsExhausted: !completedNormally && !budgetExhausted,
+    budgetExhausted,
+    structuredOutputAccepted: structuredOutput !== undefined,
+    outputSchemaRequested: input.outputSchema !== undefined
+  });
+  // An accepted result is reported as JSON text; it also becomes the reply when the model wrote no prose.
+  const structuredText = structuredOutput ? JSON.stringify(structuredOutput) : undefined;
+  if (structuredText !== undefined && !totalText.trim()) {
+    totalText = structuredText;
+    input.onEvent({ type: "text.delta", text: structuredText });
   }
   const durationMs = Date.now() - startedAt;
   const ttftMs = firstTokenAt ? firstTokenAt - startedAt : durationMs;
@@ -372,7 +346,8 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
   input.onEvent({
     type: "turn.complete",
     stopReason,
-    resultText: totalText
+    resultText: structuredText ?? totalText,
+    ...(structuredOutput ? { structuredOutput } : {})
   });
 
   return {
@@ -386,6 +361,7 @@ export async function runOpenAiChatTurn(input: AdapterRunInput): Promise<Adapter
     cacheWriteTokens: usage.cacheWriteTokens,
     lastPromptTokens: usage.lastPromptTokens,
     ttftMs,
-    durationMs
+    durationMs,
+    ...(structuredOutput ? { structuredOutput } : {})
   };
 }

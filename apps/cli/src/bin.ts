@@ -53,6 +53,10 @@ ${c.bold("Key Options")}
   --node <name|id>              Target a paired remote Babel Node (e.g. --node contabo)
   --timeout <seconds>           Hard execution timeout enforced daemon-side
   --max-rounds <n>              Max tool-calling rounds for HTTP adapters (default 20)
+  --output-schema <path|json>   Require a final answer matching a JSON Schema (file path or inline JSON);
+                                the validated value is returned as structuredOutput (babel run)
+  --max-budget-usd <amount>     Stop the turn at a USD spend cap (Claude CLI runtime; babel run)
+  --max-budget-tokens <count>   Stop the turn at a total token cap (HTTP runtimes; babel run)
   --allow-secrets               Bypass Secret Guard confirmation
   --redact-secrets              Auto-redact detected credentials before sending
   --json                        Emit structured JSON envelope (babel.run/v1 or babel.swarm/v1)

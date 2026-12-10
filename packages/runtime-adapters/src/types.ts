@@ -28,7 +28,50 @@ export interface AgentToolSpec {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  /**
+   * Declares that the tool only observes state. Read-only calls issued back to back in one model
+   * response run concurrently; every other call runs strictly in sequence. Defaults to false, so a
+   * tool that does not declare itself is always treated as mutating.
+   */
+  readOnly?: boolean;
   execute: (args: Record<string, unknown>, ctx?: AgentToolContext) => Promise<AgentToolResult>;
+}
+
+/** One tool invocation requested by the model, as handed to the shared tool execution seam. */
+export interface ToolCallRequest {
+  /** Provider-issued identifier that pairs `tool.start`, `tool.end` and the tool result. */
+  callId: string;
+  name: string;
+  args: Record<string, unknown>;
+  /** Set when the provider sent arguments that were not a JSON object; `args` then holds `{ raw }`. */
+  argsParseError?: string;
+}
+
+export interface ToolHookInfo {
+  call: ToolCallRequest;
+  tool: AgentToolSpec;
+  signal?: AbortSignal;
+}
+
+export type ToolGateDecision = { allow: true } | { allow: false; reason: string };
+
+/**
+ * Extension points of the shared tool execution seam. They apply to every runtime whose tools are
+ * executed by Babel (the HTTP adapters); the Claude CLI runtime executes its own tools.
+ */
+export interface ToolExecutionHooks {
+  /**
+   * Runs before every call that resolves to a registered tool. Returning `{ allow: false }` skips
+   * execution and hands `reason` to the model as the failed tool result; returning nothing allows
+   * the call. A hook that throws blocks the call. May run concurrently for read-only calls.
+   */
+  beforeToolExecute?: (info: ToolHookInfo) => ToolGateDecision | void | Promise<ToolGateDecision | void>;
+  /**
+   * Runs once per turn, immediately before the first call to a tool that is not read-only and
+   * after `beforeToolExecute` allowed it. If it throws, that call is blocked and the hook runs
+   * again before the next mutating call.
+   */
+  onBeforeFirstMutation?: (info: ToolHookInfo) => void | Promise<void>;
 }
 
 export interface AdapterRunInput {
@@ -55,6 +98,20 @@ export interface AdapterRunInput {
   caCertPath?: string;
   allowInsecureTls?: boolean;
   cliBinaryPath?: string;
+  /**
+   * JSON Schema (supported subset, object root) that the final answer must satisfy. The accepted
+   * value is returned as `structuredOutput`.
+   */
+  outputSchema?: Record<string, unknown>;
+  /** Spend cap in USD. Only runtimes that report USD cost (the Claude CLI) can enforce it. */
+  maxBudgetUsd?: number;
+  /**
+   * Cap on the turn's total tokens (input + output + cache read + cache write), enforced by the
+   * HTTP adapters between model requests.
+   */
+  maxBudgetTokens?: number;
+  /** Extension points of the shared tool execution seam; unused by the Claude CLI runtime. */
+  toolHooks?: ToolExecutionHooks;
   signal?: AbortSignal;
   onEvent: (event: NormalizedAgentEvent) => void;
 }
@@ -82,6 +139,8 @@ export interface AdapterRunResult {
   ttftMs?: number;
   durationMs: number;
   contextWindow?: number;
+  /** Value accepted against `outputSchema`; absent when no schema was set or nothing was accepted. */
+  structuredOutput?: unknown;
 }
 
 export interface RequestUsage {
@@ -105,6 +164,11 @@ export class TurnUsageAccumulator {
   cacheReadTokens = 0;
   cacheWriteTokens = 0;
   lastPromptTokens = 0;
+
+  /** Every token the turn has consumed so far: input, output, cache reads and cache writes. */
+  get totalTokens(): number {
+    return this.inputTokens + this.outputTokens + this.cacheReadTokens + this.cacheWriteTokens;
+  }
 
   commitRequest(usage: RequestUsage): void {
     this.inputTokens += usage.inputTokens;

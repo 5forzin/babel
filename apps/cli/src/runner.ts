@@ -1,6 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { EffortLevel, NormalizedAgentEvent, PermissionMode, RemoteNodeRecord } from "@babel-harness/contracts";
+import {
+  BABEL_STOP_REASONS,
+  type EffortLevel,
+  type NormalizedAgentEvent,
+  type PermissionMode,
+  type RemoteNodeRecord
+} from "@babel-harness/contracts";
 import type { SwarmWorkerSpec } from "@babel-harness/daemon";
 import { redactSecrets } from "@babel-harness/secret-guard";
 import { ce, createSpinner, formatDuration, prettifyModel } from "./ansi.js";
@@ -181,6 +187,65 @@ function writePrettyJson(obj: unknown, asciiSafe = !process.stdout.isTTY): void 
   process.stdout.write(`${out}\n`);
 }
 
+/**
+ * Resolves the --output-schema value: the contents of the file it names when that file exists,
+ * otherwise the value itself as inline JSON. The result must be a JSON object.
+ */
+export function loadOutputSchema(value: string): Record<string, unknown> {
+  const filePath = path.resolve(value);
+  let isFile = false;
+  try {
+    isFile = fs.statSync(filePath).isFile();
+  } catch {
+    isFile = false;
+  }
+
+  const text = isFile ? decodeBufferSmart(fs.readFileSync(filePath)) : value;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text.replace(/^\uFEFF/, ""));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      isFile
+        ? `--output-schema file "${value}" does not contain valid JSON: ${detail}`
+        : `--output-schema is neither an existing file nor valid inline JSON: ${detail}`
+    );
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`--output-schema must be a JSON object describing a JSON Schema.`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+/** Stop reasons that end a turn before the requested work is done. */
+const INCOMPLETE_STOP_REASONS = new Set<string>([
+  BABEL_STOP_REASONS.maxToolRounds,
+  BABEL_STOP_REASONS.budgetExceeded,
+  BABEL_STOP_REASONS.structuredOutputMissing
+]);
+
+/**
+ * Explains why a turn that ended without an error still counts as incomplete, or returns null
+ * when it completed.
+ */
+export function describeIncompleteTurn(state: {
+  sawTerminal: boolean;
+  stopReason: string;
+  schemaRequested: boolean;
+  hasStructuredOutput: boolean;
+}): string | null {
+  if (!state.sawTerminal) return "Turn did not finish cleanly (missing terminal event).";
+  if (state.stopReason === BABEL_STOP_REASONS.budgetExceeded) {
+    return "Turn stopped before completion: the budget was reached (budget_exceeded).";
+  }
+  if (INCOMPLETE_STOP_REASONS.has(state.stopReason)) return `Turn did not finish cleanly (${state.stopReason}).`;
+  if (state.schemaRequested && !state.hasStructuredOutput) {
+    return "Turn ended without a structured result matching --output-schema.";
+  }
+  return null;
+}
+
 export async function runHeadlessTurn(client: BabelClient, args: ParsedCliArgs): Promise<number> {
   let cliPrompt = args.prompt.trim();
   if (args.promptFile) {
@@ -201,6 +266,17 @@ export async function runHeadlessTurn(client: BabelClient, args: ParsedCliArgs):
   prompt = expanded.text;
   if (args.redactSecrets) {
     prompt = redactSecrets(prompt).redacted;
+  }
+
+  const outputSchema = args.outputSchema !== undefined ? loadOutputSchema(args.outputSchema) : undefined;
+  if (outputSchema !== undefined || args.maxBudgetUsd !== undefined || args.maxBudgetTokens !== undefined) {
+    // An older daemon would accept the request and ignore the guardrail, so its support is confirmed first.
+    const { manifest } = await client.bootstrap();
+    if (manifest.features?.turnGuardrails !== true) {
+      throw new Error(
+        "The connected Babel daemon does not support --output-schema, --max-budget-usd or --max-budget-tokens. Restart it on the current build and retry."
+      );
+    }
   }
 
   const isResuming = Boolean(args.session?.trim() || args.continueLatest);
@@ -284,6 +360,7 @@ export async function runHeadlessTurn(client: BabelClient, args: ParsedCliArgs):
   let finalResultText = "";
   let thinking = "";
   let stopReason = "";
+  let structuredOutput: unknown;
   let sawTerminal = false;
   let aborted = false;
   let errorMsg: string | null = null;
@@ -324,7 +401,10 @@ export async function runHeadlessTurn(client: BabelClient, args: ParsedCliArgs):
         enableTools: !args.noTools,
         maxToolRounds: args.maxRounds,
         timeoutMs: args.timeoutSec ? args.timeoutSec * 1000 : undefined,
-        allowWithFindings: args.allowSecrets
+        allowWithFindings: args.allowSecrets,
+        outputSchema,
+        maxBudgetUsd: args.maxBudgetUsd,
+        maxBudgetTokens: args.maxBudgetTokens
       },
       (ev) => {
         if (args.streamJson) {
@@ -407,6 +487,7 @@ export async function runHeadlessTurn(client: BabelClient, args: ParsedCliArgs):
             inputTokens: e.inputTokens,
             outputTokens: e.outputTokens,
             cacheReadTokens: e.cacheReadTokens,
+            cacheWriteTokens: e.cacheWriteTokens,
             costUsd: e.costUsd,
             ttftMs: e.ttftMs,
             durationMs: e.durationMs
@@ -417,6 +498,7 @@ export async function runHeadlessTurn(client: BabelClient, args: ParsedCliArgs):
           sawTerminal = true;
           stopReason = e.stopReason;
           if (e.resultText) finalResultText = e.resultText;
+          if (e.structuredOutput !== undefined) structuredOutput = e.structuredOutput;
           return;
         }
         if (e.type === "error") {
@@ -450,7 +532,16 @@ export async function runHeadlessTurn(client: BabelClient, args: ParsedCliArgs):
 
   const durationMs = Date.now() - startedAt;
   const result = finalResultText || streamedText;
-  const isIncomplete = !aborted && !errorMsg && (!sawTerminal || stopReason === "max_tool_rounds");
+  const incompleteReason =
+    aborted || errorMsg
+      ? null
+      : describeIncompleteTurn({
+          sawTerminal,
+          stopReason,
+          schemaRequested: outputSchema !== undefined,
+          hasStructuredOutput: structuredOutput !== undefined
+        });
+  const isIncomplete = incompleteReason !== null;
   const status: "completed" | "incomplete" | "aborted" | "error" = aborted
     ? "aborted"
     : errorMsg
@@ -484,12 +575,13 @@ export async function runHeadlessTurn(client: BabelClient, args: ParsedCliArgs):
     },
     result,
     text: streamedText || result,
+    structuredOutput,
     thinking: args.showThinking ? thinking : undefined,
     toolCalls,
     usage,
     stopReason,
     durationMs,
-    error: errorMsg ?? (isIncomplete ? `Turn did not finish cleanly (${stopReason || "missing terminal event"}).` : null)
+    error: errorMsg ?? incompleteReason
   };
 
   if (args.json) {
@@ -510,6 +602,10 @@ export async function runHeadlessTurn(client: BabelClient, args: ParsedCliArgs):
 
   if (wroteText && !streamedText.endsWith("\n")) {
     process.stdout.write("\n");
+  }
+  // The accepted result is streamed as text only when the model wrote nothing else.
+  if (structuredOutput !== undefined && streamedText.trim() !== finalResultText.trim()) {
+    process.stdout.write(`${JSON.stringify(structuredOutput, null, 2)}\n`);
   }
 
   if (errorMsg) {

@@ -219,8 +219,10 @@ async function handleNodeSocketMessage(
       return;
     }
 
+    // Mutating and shell tools are offered only when the caller grants them explicitly, as in node.tool_exec.
     const allowWrite = msg.params?.allowWrite === true;
-    const tools = createWorkspaceTools(wsRes.dir, { allowWrite });
+    const allowExec = msg.params?.allowExec === true;
+    const tools = createWorkspaceTools(wsRes.dir, { allowWrite, allowExec });
     const prompt = typeof msg.params?.prompt === "string" ? msg.params.prompt : "";
     if (!prompt.trim()) {
       ws.send(JSON.stringify({ type: "rpc.response", requestId: msg.requestId, ok: false, error: "Prompt is required." }));

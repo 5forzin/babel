@@ -1,9 +1,13 @@
 import { runAnthropicMessagesTurn } from "./anthropic-adapter.js";
 import { detectCliBinary, killProcessTree, runClaudeCliTurn } from "./cli-adapters.js";
+import { resolveGuardrailRuntimeKind } from "./guardrails.js";
 import { runOpenAiChatTurn } from "./openai-adapter.js";
 import type { AdapterRunInput, AdapterRunResult } from "./types.js";
 
 export * from "./types.js";
+export * from "./json-schema.js";
+export * from "./tool-executor.js";
+export * from "./guardrails.js";
 export * from "./anthropic-adapter.js";
 export * from "./openai-adapter.js";
 export * from "./cli-adapters.js";
@@ -17,7 +21,7 @@ export async function runAgentTurn(input: AdapterRunInput): Promise<AdapterRunRe
       `Runtime "${input.runtime}" is not supported yet. Select a model served by the Claude Code CLI, the Anthropic API, or an OpenAI-compatible endpoint.`
     );
   }
-  if (input.protocol === "cli" || input.runtime === "claude-code") {
+  if (resolveGuardrailRuntimeKind(input.runtime, input.protocol) === "cli") {
     return runClaudeCliTurn(input);
   }
   if (input.protocol === "anthropic" || input.runtime === "anthropic-api") {

@@ -4,8 +4,7 @@ import path from "node:path";
 import { killProcessTree } from "./cli-adapters.js";
 import { applyLiteralEdit, buildEditDiff, renderUnifiedDiff } from "./text-edit.js";
 import type { AgentToolResult, AgentToolSpec } from "./types.js";
-
-const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", ".turbo", "coverage", "release"]);
+import { GLOB_MAX_LIMIT, GREP_MAX_LIMIT, globWorkspace, grepWorkspace } from "./workspace-search.js";
 
 function resolveInsideWorkspace(workspaceDir: string, relativePath: string): string {
   const root = path.resolve(workspaceDir);
@@ -17,34 +16,8 @@ function resolveInsideWorkspace(workspaceDir: string, relativePath: string): str
   return candidate;
 }
 
-function walkFiles(root: string, dir: string, out: string[], limit: number): void {
-  if (out.length >= limit) return;
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const e of entries) {
-    if (out.length >= limit) return;
-    if (SKIP_DIRS.has(e.name)) continue;
-    const full = path.join(dir, e.name);
-    if (e.isDirectory()) {
-      walkFiles(root, full, out, limit);
-    } else if (e.isFile()) {
-      out.push(path.relative(root, full).replace(/\\/g, "/"));
-    }
-  }
-}
-
-function globToRegex(pattern: string): RegExp {
-  const escaped = pattern
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*\*\//g, "(?:.+/)?")
-    .replace(/\*\*/g, ".*")
-    .replace(/\*/g, "[^/]*")
-    .replace(/\?/g, ".");
-  return new RegExp(`^${escaped}$`, "i");
+function readSearchLimit(value: unknown, fallback: number, max: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(1, Math.floor(value))) : fallback;
 }
 
 const EDIT_OUTPUT_DIFF_MAX_LINES = 120;
@@ -219,6 +192,7 @@ export function createWorkspaceTools(
     {
       name: "babel_fs_list",
       description: "List files and directories inside the active workspace.",
+      readOnly: true,
       inputSchema: {
         type: "object",
         properties: {
@@ -239,89 +213,62 @@ export function createWorkspaceTools(
     },
     {
       name: "babel_fs_glob",
-      description: "Find files matching a glob pattern (e.g. 'src/**/*.ts' or '*.json') inside the workspace.",
+      description:
+        "Find files matching a glob pattern (e.g. 'src/**/*.ts' or '*.json') inside the workspace, ignoring case. Inside a git repository the listing covers tracked and untracked files and leaves out files excluded by .gitignore, unless the pattern starts with an ignored directory. Results are sorted, and a listing cut short by a limit ends with an explicit truncation notice.",
+      readOnly: true,
       inputSchema: {
         type: "object",
         properties: {
           pattern: { type: "string", description: "Glob pattern relative to workspace root" },
-          limit: { type: "number", description: "Max matching files (default 80)" }
+          limit: { type: "number", description: `Max matching files (default 80, max ${GLOB_MAX_LIMIT})` }
         },
         required: ["pattern"]
       },
-      async execute(args) {
+      async execute(args, ctx) {
         const pattern = typeof args.pattern === "string" && args.pattern.trim() ? args.pattern.trim() : "**/*";
-        const limit = typeof args.limit === "number" ? Math.min(200, Math.max(1, args.limit)) : 80;
-        const all: string[] = [];
-        walkFiles(root, root, all, 4000);
-        const rx = globToRegex(pattern.replace(/\\/g, "/"));
-        const matches = all.filter((f) => rx.test(f)).slice(0, limit);
-        return { ok: true, output: matches.join("\n") || "(no matching files)" };
+        return globWorkspace({
+          root,
+          pattern,
+          limit: readSearchLimit(args.limit, 80, GLOB_MAX_LIMIT),
+          signal: ctx?.signal
+        });
       }
     },
     {
       name: "babel_fs_grep",
-      description: "Search for a text or regex pattern across files in the active workspace.",
+      description:
+        "Search for a text or regex pattern across files in the active workspace, one line at a time and ignoring case. Inside a git repository the search covers tracked and untracked files and skips files excluded by .gitignore, unless path points at an ignored file or directory. A search cut short by a limit ends with an explicit truncation notice.",
+      readOnly: true,
       inputSchema: {
         type: "object",
         properties: {
           query: { type: "string", description: "Literal substring or regex pattern to search for" },
           path: { type: "string", description: "Optional relative subdirectory or file to scope search" },
           regex: { type: "boolean", description: "Treat query as regular expression (default false)" },
-          limit: { type: "number", description: "Max matching lines (default 60)" }
+          limit: { type: "number", description: `Max matching lines (default 60, max ${GREP_MAX_LIMIT})` }
         },
         required: ["query"]
       },
-      async execute(args) {
+      async execute(args, ctx) {
         const query = typeof args.query === "string" ? args.query : "";
         if (!query) return { ok: false, output: "Missing query argument." };
         const sub = typeof args.path === "string" && args.path.trim() ? args.path.trim() : ".";
-        const target = resolveInsideWorkspace(root, sub);
-        if (!fs.existsSync(target)) return { ok: false, output: `Not found: ${sub}` };
-        const limit = typeof args.limit === "number" ? Math.min(150, Math.max(1, args.limit)) : 60;
-
-        let matcher: (line: string) => boolean;
-        if (args.regex === true) {
-          const rx = new RegExp(query, "i");
-          matcher = (line) => rx.test(line);
-        } else {
-          const qLower = query.toLowerCase();
-          matcher = (line) => line.toLowerCase().includes(qLower);
-        }
-
-        const files: string[] = [];
-        if (fs.statSync(target).isFile()) {
-          files.push(path.relative(root, target).replace(/\\/g, "/"));
-        } else {
-          walkFiles(root, target, files, 2000);
-        }
-
-        const hits: string[] = [];
-        for (const rel of files) {
-          if (hits.length >= limit) break;
-          const abs = path.join(root, rel);
-          try {
-            const stat = fs.statSync(abs);
-            if (stat.size > 512_000) continue;
-            const buf = fs.readFileSync(abs);
-            if (buf.includes(0)) continue; // skip binary files
-            const lines = buf.toString("utf8").split(/\r?\n/);
-            for (let i = 0; i < lines.length; i += 1) {
-              if (matcher(lines[i])) {
-                hits.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 200)}`);
-                if (hits.length >= limit) break;
-              }
-            }
-          } catch {
-            /* skip unreadable */
-          }
-        }
-        return { ok: true, output: hits.join("\n") || "(no matches)" };
+        return grepWorkspace({
+          root,
+          target: resolveInsideWorkspace(root, sub),
+          displayPath: sub,
+          query,
+          regex: args.regex === true,
+          limit: readSearchLimit(args.limit, 60, GREP_MAX_LIMIT),
+          signal: ctx?.signal
+        });
       }
     },
     {
       name: "babel_fs_read",
       description:
         "Read a UTF-8 file inside the active workspace, optionally sliced by line range. Output that exceeds maxChars ends with an explicit truncation notice stating the file's total size.",
+      readOnly: true,
       inputSchema: {
         type: "object",
         properties: {

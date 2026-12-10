@@ -3,7 +3,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import type { AdapterRunInput, AdapterRunResult } from "./types.js";
+import { BABEL_STOP_REASONS } from "@babel-harness/contracts";
+import { TurnGuardrailError, assertTurnGuardrails } from "./guardrails.js";
+import { compileJsonSchema, formatJsonSchemaIssues, type JsonSchemaValidator } from "./json-schema.js";
+import {
+  emptyRequestUsage,
+  readTokenCount,
+  type AdapterRunInput,
+  type AdapterRunResult,
+  type RequestUsage
+} from "./types.js";
 
 function findBinaryOnPath(names: string[], extraCandidates: string[] = []): string | null {
   for (const candidate of extraCandidates) {
@@ -112,11 +121,152 @@ export function killProcessTree(child: ChildProcess): void {
   }
 }
 
+/** True when `binaryPath` is a Windows batch shim, which can only be launched through cmd.exe. */
+export function isWindowsBatchShim(binaryPath: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath);
+}
+
 function resolveCliSpawn(binaryPath: string, args: string[]): { command: string; args: string[] } {
-  const isWinBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath);
-  return isWinBatch
+  return isWindowsBatchShim(binaryPath)
     ? { command: process.env.ComSpec || "cmd.exe", args: ["/d", "/s", "/c", binaryPath, ...args] }
     : { command: binaryPath, args };
+}
+
+/**
+ * Builds the Claude CLI arguments that carry a turn's headless guardrails. An output schema is
+ * refused when the CLI would be launched through a batch shim: cmd.exe parses the command line
+ * again, which corrupts the quotes of the JSON argument.
+ */
+export function buildClaudeGuardrailArgs(
+  guardrails: Pick<AdapterRunInput, "outputSchema" | "maxBudgetUsd">,
+  binaryPath: string,
+  platform: NodeJS.Platform = process.platform
+): string[] {
+  const args: string[] = [];
+  if (guardrails.outputSchema !== undefined) {
+    if (isWindowsBatchShim(binaryPath, platform)) {
+      throw new TurnGuardrailError(
+        `Structured output is not available through the Claude CLI batch shim "${binaryPath}": cmd.exe would corrupt the quoted JSON schema argument. Install the native Claude CLI executable (claude.exe) or select a model on an HTTP runtime.`
+      );
+    }
+    args.push("--json-schema", JSON.stringify(guardrails.outputSchema));
+  }
+  if (guardrails.maxBudgetUsd !== undefined) {
+    args.push("--max-budget-usd", String(guardrails.maxBudgetUsd));
+  }
+  return args;
+}
+
+/**
+ * Name of the tool through which the Claude CLI takes the structured result of a turn started with
+ * --json-schema, as observed in the stream of Claude CLI 2.1.341.
+ */
+export const CLAUDE_CLI_STRUCTURED_OUTPUT_TOOL = "StructuredOutput";
+
+/** Result subtypes that end a turn early without being failures, and the stop reason each maps to. */
+const CLEAN_STOP_SUBTYPES: Readonly<Record<string, string>> = {
+  error_max_turns: BABEL_STOP_REASONS.maxToolRounds,
+  error_max_budget_usd: BABEL_STOP_REASONS.budgetExceeded,
+  error_max_structured_output_retries: BABEL_STOP_REASONS.structuredOutputMissing
+};
+
+export interface ClaudeCliResultSummary {
+  isError: boolean;
+  /** Set whenever `isError` is true. */
+  errorMessage?: string;
+  stopReason: string;
+  /** Final text reported by the CLI itself, when it reported one. */
+  resultText?: string;
+  /** Present only when an output schema was requested and the CLI returned a matching value. */
+  structuredOutput?: unknown;
+  usage: RequestUsage;
+  costUsd?: number;
+  ttftMs?: number;
+  durationMs?: number;
+}
+
+function readClaudeCliUsage(msg: Record<string, unknown>): RequestUsage {
+  const usage = emptyRequestUsage();
+  if (msg.usage && typeof msg.usage === "object") {
+    const reported = msg.usage as Record<string, unknown>;
+    usage.inputTokens = readTokenCount(reported.input_tokens) ?? 0;
+    usage.outputTokens = readTokenCount(reported.output_tokens) ?? 0;
+    usage.cacheReadTokens = readTokenCount(reported.cache_read_input_tokens) ?? 0;
+    usage.cacheWriteTokens = readTokenCount(reported.cache_creation_input_tokens) ?? 0;
+  }
+
+  const total = usage.inputTokens + usage.outputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
+  if (total === 0 && msg.modelUsage && typeof msg.modelUsage === "object") {
+    // A budget stop reports an all-zero usage block; the per-model totals still hold the real counts.
+    for (const entry of Object.values(msg.modelUsage as Record<string, unknown>)) {
+      if (!entry || typeof entry !== "object") continue;
+      const model = entry as Record<string, unknown>;
+      usage.inputTokens += readTokenCount(model.inputTokens) ?? 0;
+      usage.outputTokens += readTokenCount(model.outputTokens) ?? 0;
+      usage.cacheReadTokens += readTokenCount(model.cacheReadInputTokens) ?? 0;
+      usage.cacheWriteTokens += readTokenCount(model.cacheCreationInputTokens) ?? 0;
+    }
+  }
+  return usage;
+}
+
+function describeClaudeCliError(msg: Record<string, unknown>): string {
+  if (typeof msg.result === "string" && msg.result.trim()) return msg.result;
+  if (Array.isArray(msg.errors)) {
+    const details = msg.errors.filter(
+      (entry): entry is string => typeof entry === "string" && entry.trim().length > 0
+    );
+    if (details.length > 0) return details.join("; ");
+  }
+  return "Claude CLI returned an error.";
+}
+
+/**
+ * Interprets the final `result` event of a Claude CLI stream. Reaching the turn limit, the USD
+ * budget or the structured-output retry limit is a normal stop with its own stop reason; every
+ * other non-success result is an error. Pass `validateStructuredOutput` when the turn requested an
+ * output schema: the returned value is then checked again before it is reported.
+ */
+export function summarizeClaudeCliResult(
+  msg: Record<string, unknown>,
+  validateStructuredOutput?: JsonSchemaValidator
+): ClaudeCliResultSummary {
+  const subtype = typeof msg.subtype === "string" ? msg.subtype : "";
+  const cleanStopReason = Object.prototype.hasOwnProperty.call(CLEAN_STOP_SUBTYPES, subtype)
+    ? CLEAN_STOP_SUBTYPES[subtype]
+    : undefined;
+
+  const summary: ClaudeCliResultSummary = {
+    isError: cleanStopReason === undefined && (msg.is_error === true || msg.subtype !== "success"),
+    stopReason: cleanStopReason ?? (typeof msg.stop_reason === "string" ? msg.stop_reason : "end_turn"),
+    usage: readClaudeCliUsage(msg)
+  };
+  if (typeof msg.result === "string") summary.resultText = msg.result;
+  if (typeof msg.total_cost_usd === "number") summary.costUsd = msg.total_cost_usd;
+  if (typeof msg.ttft_ms === "number") summary.ttftMs = msg.ttft_ms;
+  if (typeof msg.duration_ms === "number") summary.durationMs = msg.duration_ms;
+
+  if (summary.isError) {
+    summary.errorMessage = describeClaudeCliError(msg);
+    return summary;
+  }
+
+  if (validateStructuredOutput && cleanStopReason === undefined) {
+    const submitted = msg.structured_output;
+    if (submitted === undefined || submitted === null) {
+      summary.stopReason = BABEL_STOP_REASONS.structuredOutputMissing;
+    } else {
+      const validation = validateStructuredOutput(submitted);
+      if (validation.valid) {
+        summary.structuredOutput = submitted;
+        summary.stopReason = BABEL_STOP_REASONS.structuredOutput;
+      } else {
+        summary.isError = true;
+        summary.errorMessage = `The Claude CLI returned structured output that does not match the requested schema:\n${formatJsonSchemaIssues(validation.issues, validation.truncated)}`;
+      }
+    }
+  }
+  return summary;
 }
 
 function inheritedCliEnv(): NodeJS.ProcessEnv {
@@ -217,6 +367,9 @@ export function probeClaudeMaxTurnsSupport(binaryPath: string): Promise<CliFlagS
 }
 
 export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterRunResult> {
+  assertTurnGuardrails("cli", input);
+  const validateStructuredOutput = input.outputSchema ? compileJsonSchema(input.outputSchema) : undefined;
+
   const detected = detectCliBinary("claude", input.cliBinaryPath);
   if (!detected.binaryPath) {
     throw new Error("Claude Code CLI was not found on this machine.");
@@ -232,6 +385,7 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
     "--include-partial-messages",
     "--model", modelToSend
   ];
+  args.push(...buildClaudeGuardrailArgs(input, binaryPath));
   if (input.effort) {
     args.push("--effort", input.effort);
   }
@@ -315,6 +469,7 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
   let sawResult = false;
   let isError = false;
   let errorMessage: string | undefined;
+  let structuredOutput: unknown;
   let stderrBuffer = "";
   const activeTools = new Map<string, { name: string; startedAt: number }>();
 
@@ -452,25 +607,21 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
 
       if (msg.type === "result") {
         sawResult = true;
-        // Reaching --max-turns is a normal stop, reported like the round limit of the HTTP adapters.
-        const hitTurnLimit = msg.subtype === "error_max_turns";
-        isError = !hitTurnLimit && (msg.is_error === true || msg.subtype !== "success");
-        if (typeof msg.stop_reason === "string") stopReason = msg.stop_reason;
-        if (hitTurnLimit) stopReason = "max_tool_rounds";
-        if (typeof msg.total_cost_usd === "number") costUsd = msg.total_cost_usd;
-        if (typeof msg.ttft_ms === "number") ttftMs = msg.ttft_ms;
-        if (typeof msg.duration_ms === "number") durationMs = msg.duration_ms;
-        if (msg.usage && typeof msg.usage === "object") {
-          const u = msg.usage as Record<string, unknown>;
-          if (typeof u.input_tokens === "number") inputTokens = u.input_tokens;
-          if (typeof u.output_tokens === "number") outputTokens = u.output_tokens;
-          if (typeof u.cache_read_input_tokens === "number") cacheReadTokens = u.cache_read_input_tokens;
-          if (typeof u.cache_creation_input_tokens === "number") cacheWriteTokens = u.cache_creation_input_tokens;
-        }
+        const summary = summarizeClaudeCliResult(msg, validateStructuredOutput);
+        isError = summary.isError;
+        stopReason = summary.stopReason;
+        structuredOutput = summary.structuredOutput;
+        costUsd = summary.costUsd;
+        ttftMs = summary.ttftMs;
+        durationMs = summary.durationMs;
+        inputTokens = summary.usage.inputTokens;
+        outputTokens = summary.usage.outputTokens;
+        cacheReadTokens = summary.usage.cacheReadTokens;
+        cacheWriteTokens = summary.usage.cacheWriteTokens;
         if (isError) {
-          errorMessage = typeof msg.result === "string" ? msg.result : "Claude CLI returned an error.";
+          errorMessage = summary.errorMessage;
         } else {
-          const rText = typeof msg.result === "string" ? msg.result : finalText;
+          const rText = summary.resultText ?? finalText;
           if (!streamedText && rText) {
             streamedText = rText;
             input.onEvent({ type: "text.delta", text: rText });
@@ -490,7 +641,8 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
             type: "turn.complete",
             stopReason,
             resultText: finalOutput,
-            runtimeSessionId
+            runtimeSessionId,
+            ...(structuredOutput !== undefined ? { structuredOutput } : {})
           });
         }
       }
@@ -525,7 +677,8 @@ export async function runClaudeCliTurn(input: AdapterRunInput): Promise<AdapterR
         cacheWriteTokens,
         costUsd,
         ttftMs: ttftMs ?? (firstTokenAt ? firstTokenAt - startedAt : undefined),
-        durationMs: durationMs ?? Date.now() - startedAt
+        durationMs: durationMs ?? Date.now() - startedAt,
+        ...(structuredOutput !== undefined ? { structuredOutput } : {})
       });
     });
   });

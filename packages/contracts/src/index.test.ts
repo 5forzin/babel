@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   AutomationSpecSchema,
+  BABEL_STOP_REASONS,
   BootstrapManifestSchema,
   LibraryItemSchema,
   PlaybookRuleSchema,
@@ -83,4 +84,13 @@ test("BootstrapManifestSchema validates schemaVersion 2 Babel manifest", () => {
     features: { browserPane: true, terminalPane: true, remoteNodes: true }
   });
   assert.equal(parsed.appName, "Babel");
+});
+
+test("BABEL_STOP_REASONS names the stop reasons that clients branch on", () => {
+  assert.deepEqual(BABEL_STOP_REASONS, {
+    maxToolRounds: "max_tool_rounds",
+    budgetExceeded: "budget_exceeded",
+    structuredOutput: "structured_output",
+    structuredOutputMissing: "structured_output_missing"
+  });
 });

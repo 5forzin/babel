@@ -13,6 +13,7 @@ import {
 import { frontendUiPackModule } from "@babel-harness/module-pack-frontend-ui";
 import { cyberIntelModule } from "@babel-harness/module-source-cyber-intel";
 import { docsAndSinksModule } from "@babel-harness/module-source-docs-git";
+import { TurnGuardrailError, assertTurnGuardrailValues } from "@babel-harness/runtime-adapters";
 import { BabelModuleHost } from "@babel-harness/sdk";
 import { WebSocketServer, type WebSocket } from "ws";
 import { AutomationService } from "./automation-service.js";
@@ -226,7 +227,10 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         livingLibrary: true,
         remoteNodes: true,
         automations: true,
-        moduleSdk: true
+        moduleSdk: true,
+        // Turns accept outputSchema, maxBudgetUsd and maxBudgetTokens. Clients check this flag so a
+        // guardrail is never sent to a daemon that would ignore it.
+        turnGuardrails: true
       }
     };
   };
@@ -949,6 +953,18 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
       if (sessTurnMatch && req.method === "POST") {
         const sid = decodeURIComponent(sessTurnMatch[1]);
         const body = await readJsonBody(req);
+        // JSON clients commonly send null for an unset option, so null counts as absent.
+        const guardrails = {
+          outputSchema: body.outputSchema ?? undefined,
+          maxBudgetUsd: body.maxBudgetUsd ?? undefined,
+          maxBudgetTokens: body.maxBudgetTokens ?? undefined
+        };
+        try {
+          assertTurnGuardrailValues(guardrails);
+        } catch (err) {
+          if (err instanceof TurnGuardrailError) return sendJson(res, 400, { error: err.message });
+          throw err;
+        }
         if (sessions.getActiveSessionIds().includes(sid)) {
           return sendJson(res, 409, { error: `Session "${sid}" already has an active turn running.` });
         }
@@ -965,6 +981,9 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
             maxToolRounds: typeof body.maxToolRounds === "number" ? body.maxToolRounds : undefined,
             timeoutMs: typeof body.timeoutMs === "number" ? body.timeoutMs : undefined,
             allowWithFindings: body.allowWithFindings === true,
+            outputSchema: guardrails.outputSchema as Record<string, unknown> | undefined,
+            maxBudgetUsd: guardrails.maxBudgetUsd as number | undefined,
+            maxBudgetTokens: guardrails.maxBudgetTokens as number | undefined,
             signal: sse.signal,
             onEvent: sse.emit
           });

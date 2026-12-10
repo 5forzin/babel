@@ -85,6 +85,7 @@ export function openBabelDatabase(sqlitePath: string): DatabaseSync {
       tool_calls_json TEXT NOT NULL DEFAULT '[]',
       usage_json TEXT,
       handoff_json TEXT,
+      structured_output_json TEXT,
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);
@@ -253,6 +254,14 @@ export function openBabelDatabase(sqlitePath: string): DatabaseSync {
   if (!sessionCols.has("archived_at")) db.exec("ALTER TABLE sessions ADD COLUMN archived_at TEXT;");
   if (!sessionCols.has("parent_session_id")) db.exec("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT;");
   if (!sessionCols.has("session_kind")) db.exec("ALTER TABLE sessions ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'chat';");
+
+  // messages.structured_output_json holds the result accepted against a turn's output schema.
+  const messageCols = new Set(
+    (db.prepare("PRAGMA table_info(messages)").all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!messageCols.has("structured_output_json")) {
+    db.exec("ALTER TABLE messages ADD COLUMN structured_output_json TEXT;");
+  }
 
   // tool_notes.origin separates notes a user wrote ('manual') from call examples recorded
   // automatically ('auto'). Only 'manual' notes may reach a system prompt, so the column defaults

@@ -548,3 +548,312 @@ test("tool arguments recorded in one workspace never reach another workspace's s
     await provider.close();
   }
 });
+
+const answerSchema = {
+  type: "object",
+  properties: { answer: { type: "string" }, count: { type: "integer" } },
+  required: ["answer", "count"],
+  additionalProperties: false
+};
+
+const usageChunk = (promptTokens: number, completionTokens: number) => ({
+  choices: [],
+  usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens }
+});
+
+interface TurnReply {
+  status: number;
+  /** Error text of a JSON reply; absent when the daemon answered with an event stream. */
+  error?: string;
+  events: Array<Record<string, unknown>>;
+}
+
+/** Posts a turn to the HTTP API and returns its JSON error or every event of the reply stream. */
+async function postTurn(port: number, sessionId: string, payload: Record<string, unknown>): Promise<TurnReply> {
+  const res = await fetch(`http://127.0.0.1:${port}/api/sessions/${sessionId}/turns`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer turn-test-token" },
+    body: JSON.stringify(payload)
+  });
+  const text = await res.text();
+  if (!(res.headers.get("content-type") ?? "").startsWith("text/event-stream")) {
+    return { status: res.status, error: (JSON.parse(text) as { error?: string }).error, events: [] };
+  }
+  const events = text
+    .split("\n")
+    .filter((line) => line.startsWith("data: "))
+    .map((line) => JSON.parse(line.slice("data: ".length)) as Record<string, unknown>);
+  return { status: res.status, events };
+}
+
+test("a turn with an output schema returns the accepted result and stores it with the message", async () => {
+  const provider = await startMockProvider((_body, res, ordinal) => {
+    const reply = startSse(res);
+    reply.send(
+      ordinal === 1
+        ? toolCallChunk("call_1", "babel_submit_result", { answer: 42 })
+        : toolCallChunk("call_2", "babel_submit_result", { answer: "ok", count: 3 })
+    );
+    reply.end();
+  });
+  const ctx = await startDaemon(provider.baseUrl);
+  try {
+    const { sessions, learning } = ctx.daemon;
+    const session = sessions.createSession({ workspaceDir: ctx.home, modelId: ctx.modelId, permissionMode: "review" });
+    const events: Array<Record<string, unknown>> = [];
+    const { message } = await sessions.runSessionTurn({
+      sessionId: session.id,
+      prompt: "Answer in the requested shape",
+      outputSchema: answerSchema,
+      onEvent: (ev) => events.push(ev as unknown as Record<string, unknown>)
+    });
+
+    assert.equal(provider.requests.length, 2, "the rejected submission is returned to the model once");
+    const advertised = (provider.requests[0].tools as Array<{ function: { name: string; parameters: unknown } }>).find(
+      (tool) => tool.function.name === "babel_submit_result"
+    );
+    assert.deepEqual(advertised?.function.parameters, answerSchema);
+
+    assert.deepEqual(message.structuredOutput, { answer: "ok", count: 3 });
+    assert.equal(message.content, '{"answer":"ok","count":3}');
+    assert.equal(message.usage?.stopReason, "structured_output");
+    assert.deepEqual(
+      message.toolCalls.map((call) => [call.name, call.ok]),
+      [
+        ["babel_submit_result", false],
+        ["babel_submit_result", true]
+      ]
+    );
+    const completion = events.find((ev) => ev.type === "turn.complete");
+    assert.equal(completion?.stopReason, "structured_output");
+    assert.deepEqual(completion?.structuredOutput, { answer: "ok", count: 3 });
+
+    const [user, assistant] = sessions.listMessages(session.id);
+    assert.equal("structuredOutput" in user, false, "only the message that carries a result has the field");
+    assert.deepEqual(assistant.structuredOutput, { answer: "ok", count: 3 });
+
+    const forked = sessions.forkSession(session.id);
+    assert.ok(forked);
+    assert.deepEqual(
+      sessions.listMessages(forked.id).map((m) => m.structuredOutput ?? null),
+      [null, { answer: "ok", count: 3 }],
+      "a fork keeps the stored result"
+    );
+
+    assert.deepEqual(
+      learning.listToolNotes("babel_submit_result"),
+      [],
+      "a submitted result is not recorded as a learned call example"
+    );
+  } finally {
+    await ctx.cleanup();
+    await provider.close();
+  }
+});
+
+test("a token budget ends the turn with budget_exceeded and the stop reason is stored", async () => {
+  // Every reply asks for another tool call and reports 600 tokens, so only the budget can end the turn.
+  const provider = await startMockProvider((_body, res, ordinal) => {
+    const reply = startSse(res);
+    reply.send(toolCallChunk(`call_${ordinal}`, "babel_fs_list", { path: "." }));
+    reply.send(usageChunk(500, 100));
+    reply.end();
+  });
+  const ctx = await startDaemon(provider.baseUrl);
+  try {
+    const sessions = ctx.daemon.sessions;
+    const session = sessions.createSession({ workspaceDir: ctx.home, modelId: ctx.modelId, permissionMode: "review" });
+    const { message } = await sessions.runSessionTurn({
+      sessionId: session.id,
+      prompt: "List the workspace",
+      maxBudgetTokens: 1000,
+      onEvent() {}
+    });
+
+    assert.equal(provider.requests.length, 2, "600 tokens allow a second request, 1200 tokens forbid a third");
+    assert.equal(message.usage?.stopReason, "budget_exceeded");
+    assert.equal(message.usage?.inputTokens, 1000);
+    assert.equal(message.usage?.outputTokens, 200);
+    assert.deepEqual(
+      message.toolCalls.map((call) => [call.name, call.ok]),
+      [
+        ["babel_fs_list", true],
+        ["babel_fs_list", true]
+      ]
+    );
+    assert.equal(sessions.listMessages(session.id)[1].usage?.stopReason, "budget_exceeded");
+  } finally {
+    await ctx.cleanup();
+    await provider.close();
+  }
+});
+
+test("a guardrail the selected runtime cannot enforce fails the turn before the prompt is stored", async () => {
+  const provider = await startMockProvider((_body, res) => {
+    const reply = startSse(res);
+    reply.send(textChunk("ok"));
+    reply.end();
+  });
+  const ctx = await startDaemon(provider.baseUrl);
+  const port = await ctx.daemon.listen();
+  try {
+    const sessions = ctx.daemon.sessions;
+    const session = sessions.createSession({ workspaceDir: ctx.home, modelId: ctx.modelId, permissionMode: "review" });
+
+    await assert.rejects(
+      () => sessions.runSessionTurn({ sessionId: session.id, prompt: "hello", maxBudgetUsd: 0.5, onEvent() {} }),
+      /^TurnGuardrailError: USD spend caps require a runtime that reports USD cost, such as the Claude CLI\./
+    );
+    assert.deepEqual(sessions.listMessages(session.id), []);
+    assert.deepEqual(sessions.getActiveSessionIds(), []);
+
+    const reply = await postTurn(port, session.id, { prompt: "hello", maxBudgetUsd: 0.5 });
+    assert.equal(reply.status, 200);
+    assert.deepEqual(
+      reply.events.map((ev) => [ev.type, ev.code]),
+      [["error", "turn_error"]]
+    );
+    assert.match(String(reply.events[0].message), /set a token budget instead \(--max-budget-tokens \/ maxBudgetTokens\)\.$/);
+
+    assert.deepEqual(sessions.listMessages(session.id), []);
+    assert.equal(provider.requests.length, 0, "the provider is never contacted");
+  } finally {
+    await ctx.cleanup();
+    await provider.close();
+  }
+});
+
+test("POST /turns validates guardrails, runs the turn and returns the structured result", async () => {
+  const provider = await startMockProvider((body, res) => {
+    const reply = startSse(res);
+    if (lastUserPrompt(body) === "Answer in the requested shape") {
+      reply.send(toolCallChunk("call_1", "babel_submit_result", { answer: "ok", count: 3 }));
+      reply.send(usageChunk(120, 30));
+    } else {
+      reply.send(textChunk("plain reply"));
+    }
+    reply.end();
+  });
+  const ctx = await startDaemon(provider.baseUrl);
+  const port = await ctx.daemon.listen();
+  const headers = { authorization: "Bearer turn-test-token" };
+  try {
+    const sessions = ctx.daemon.sessions;
+    const session = sessions.createSession({ workspaceDir: ctx.home, modelId: ctx.modelId, permissionMode: "review" });
+
+    const boot = await fetch(`http://127.0.0.1:${port}/api/bootstrap`, { headers });
+    const { manifest } = (await boot.json()) as { manifest: { features: Record<string, boolean> } };
+    assert.equal(manifest.features.turnGuardrails, true, "clients detect guardrail support through the manifest");
+
+    const malformed: Array<[Record<string, unknown>, RegExp]> = [
+      [{ outputSchema: "not-an-object" }, /^The output schema must be a JSON object\.$/],
+      [{ outputSchema: [answerSchema] }, /^The output schema must be a JSON object\.$/],
+      [
+        { outputSchema: { type: "object", properties: { id: { type: "string", pattern: "^x" } } } },
+        /- \$\.properties\.id: Unsupported keyword "pattern"\./
+      ],
+      [{ outputSchema: { type: "array", items: { type: "string" } } }, /must declare "type": "object" at its root/],
+      [{ maxBudgetUsd: -1 }, /^The USD budget \(maxBudgetUsd\) must be a number greater than 0\.$/],
+      [{ maxBudgetUsd: "5" }, /^The USD budget \(maxBudgetUsd\) must be a number greater than 0\.$/],
+      [{ maxBudgetTokens: 1.5 }, /^The token budget \(maxBudgetTokens\) must be a positive integer\.$/],
+      [{ maxBudgetTokens: 0 }, /^The token budget \(maxBudgetTokens\) must be a positive integer\.$/]
+    ];
+    for (const [guardrails, expected] of malformed) {
+      const reply = await postTurn(port, session.id, { prompt: "hello", ...guardrails });
+      assert.equal(reply.status, 400, JSON.stringify(guardrails));
+      assert.match(reply.error ?? "", expected);
+    }
+    assert.deepEqual(sessions.listMessages(session.id), [], "a rejected request stores nothing");
+    assert.equal(provider.requests.length, 0);
+
+    // JSON clients send null for an option that is not set.
+    const unset = await postTurn(port, session.id, {
+      prompt: "hello",
+      outputSchema: null,
+      maxBudgetUsd: null,
+      maxBudgetTokens: null
+    });
+    assert.equal(unset.status, 200);
+    const plainCompletion = unset.events.find((ev) => ev.type === "turn.complete");
+    assert.equal(plainCompletion?.stopReason, "stop");
+    assert.equal("structuredOutput" in (plainCompletion ?? {}), false);
+
+    const structured = await postTurn(port, session.id, {
+      prompt: "Answer in the requested shape",
+      outputSchema: answerSchema,
+      maxBudgetTokens: 5000
+    });
+    assert.equal(structured.status, 200);
+    assert.equal(structured.events.some((ev) => ev.type === "error"), false);
+    const completion = structured.events.find((ev) => ev.type === "turn.complete");
+    assert.equal(completion?.stopReason, "structured_output");
+    assert.deepEqual(completion?.structuredOutput, { answer: "ok", count: 3 });
+    const saved = structured.events[structured.events.length - 1] as {
+      type: string;
+      message: { structuredOutput?: unknown; usage?: { stopReason?: string } };
+    };
+    assert.equal(saved.type, "message.saved");
+    assert.deepEqual(saved.message.structuredOutput, { answer: "ok", count: 3 });
+    assert.equal(saved.message.usage?.stopReason, "structured_output");
+
+    const listed = await fetch(`http://127.0.0.1:${port}/api/sessions/${session.id}/messages`, { headers });
+    const { messages } = (await listed.json()) as { messages: Array<{ role: string; structuredOutput?: unknown }> };
+    assert.deepEqual(
+      messages.map((m) => [m.role, m.structuredOutput ?? null]),
+      [
+        ["user", null],
+        ["assistant", null],
+        ["user", null],
+        ["assistant", { answer: "ok", count: 3 }]
+      ]
+    );
+  } finally {
+    await ctx.cleanup();
+    await provider.close();
+  }
+});
+
+test("buildAgentTools marks exactly the observing tools as read-only, locally and through a remote node", async () => {
+  const ctx = await startDaemon("http://127.0.0.1:9/v1");
+  try {
+    const build = (nodeId?: string) =>
+      ctx.daemon.sessions.buildAgentTools({ workspaceDir: ctx.home, permissionMode: "full", nodeId });
+    const readOnlyNames = (nodeId?: string) =>
+      build(nodeId)
+        .filter((tool) => tool.readOnly === true)
+        .map((tool) => tool.name)
+        .sort();
+
+    const observing = [
+      "babel_fs_glob",
+      "babel_fs_grep",
+      "babel_fs_list",
+      "babel_fs_read",
+      "babel_library_get",
+      "babel_library_search",
+      "babel_research",
+      "babel_terminal_read"
+    ];
+    assert.deepEqual(readOnlyNames(), observing);
+    assert.deepEqual(readOnlyNames("remote-lab-node"), observing, "tools proxied to a remote node keep their classification");
+
+    const names = build().map((tool) => tool.name);
+    for (const mutating of [
+      "babel_fs_edit",
+      "babel_fs_write",
+      "babel_shell_exec",
+      "babel_browser_navigate",
+      "babel_browser_snapshot",
+      "babel_browser_click",
+      "babel_browser_type",
+      "babel_browser_console",
+      "babel_remote_spawn",
+      "babel_spawn_agent",
+      "babel_spawn_parallel"
+    ]) {
+      assert.ok(names.includes(mutating), `${mutating} is registered and runs sequentially`);
+    }
+  } finally {
+    await ctx.cleanup();
+  }
+});

@@ -46,6 +46,10 @@ export interface ParsedCliArgs {
   stat: boolean;
   timeoutSec?: number;
   maxRounds?: number;
+  /** Raw --output-schema value: a path to a JSON Schema file or an inline JSON Schema. */
+  outputSchema?: string;
+  maxBudgetUsd?: number;
+  maxBudgetTokens?: number;
   agents: string[];
   agentsFile?: string;
   modelsList: string[];
@@ -315,6 +319,28 @@ export function parseCliArgs(rawArgv: string[]): ParsedCliArgs {
         out.maxRounds = n;
         break;
       }
+      case "--output-schema": {
+        const value = nextVal();
+        if (!value.trim()) throw new Error(`Invalid --output-schema value. Expected a file path or inline JSON.`);
+        out.outputSchema = value;
+        break;
+      }
+      case "--max-budget-usd": {
+        const amount = Number(nextVal());
+        if (!Number.isFinite(amount) || amount <= 0) {
+          throw new Error(`Invalid --max-budget-usd value. Expected an amount greater than 0.`);
+        }
+        out.maxBudgetUsd = amount;
+        break;
+      }
+      case "--max-budget-tokens": {
+        const count = Number(nextVal());
+        if (!Number.isSafeInteger(count) || count < 1) {
+          throw new Error(`Invalid --max-budget-tokens value. Expected a positive integer.`);
+        }
+        out.maxBudgetTokens = count;
+        break;
+      }
       case "--agent":
       case "-a":
         out.agents.push(nextVal());
@@ -360,6 +386,14 @@ export function parseCliArgs(rawArgv: string[]): ParsedCliArgs {
 
   if (out.json && out.streamJson) {
     throw new Error(`Cannot combine --json and --stream-json. Pick one output format.`);
+  }
+
+  const usesGuardrail =
+    out.outputSchema !== undefined || out.maxBudgetUsd !== undefined || out.maxBudgetTokens !== undefined;
+  if (usesGuardrail && out.command !== "run") {
+    throw new Error(
+      `--output-schema, --max-budget-usd and --max-budget-tokens are only supported by "babel run".`
+    );
   }
 
   if (!explicitCommand && out.positionals.length > 0) {

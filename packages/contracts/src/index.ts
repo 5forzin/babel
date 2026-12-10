@@ -426,8 +426,23 @@ export type NormalizedAgentEvent =
   | { type: "subagent.progress"; taskId: string; nodeId: string; nodeName: string; status: "running" | "done" | "error"; detail: string }
   | { type: "diff.preview"; filePath: string; additions: number; deletions: number; unifiedDiff: string }
   | { type: "usage.update"; inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number; costUsd?: number; ttftMs?: number; durationMs?: number; contextWindow?: number }
-  | { type: "turn.complete"; stopReason: string; resultText?: string; runtimeSessionId?: string }
+  | { type: "turn.complete"; stopReason: string; resultText?: string; runtimeSessionId?: string; structuredOutput?: unknown }
   | { type: "error"; code: string; message: string; recoverable: boolean };
+
+/**
+ * Stop reasons assigned by Babel itself. Any other `stopReason` is passed through unchanged from
+ * the model provider.
+ */
+export const BABEL_STOP_REASONS = {
+  /** The tool-round limit was reached before the model finished. */
+  maxToolRounds: "max_tool_rounds",
+  /** A token or USD budget was reached and the turn was stopped. */
+  budgetExceeded: "budget_exceeded",
+  /** A result satisfying the requested output schema was accepted. */
+  structuredOutput: "structured_output",
+  /** An output schema was requested but the turn ended without an accepted result. */
+  structuredOutputMissing: "structured_output_missing"
+} as const;
 
 export interface WorkspaceGitInfo {
   path: string;

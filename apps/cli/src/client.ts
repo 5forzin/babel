@@ -104,6 +104,9 @@ export interface BabelClient {
       maxToolRounds?: number;
       timeoutMs?: number;
       allowWithFindings?: boolean;
+      outputSchema?: Record<string, unknown>;
+      maxBudgetUsd?: number;
+      maxBudgetTokens?: number;
     },
     onEvent: (ev: NormalizedAgentEvent | { type: "message.saved"; message: MessageRecord }) => void,
     signal?: AbortSignal

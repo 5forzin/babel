@@ -8,7 +8,15 @@ import type {
   PermissionMode,
   RuntimeId
 } from "@babel-harness/contracts";
-import { createWorkspaceTools, runAgentTurn, type AgentToolSpec } from "@babel-harness/runtime-adapters";
+import {
+  CLAUDE_CLI_STRUCTURED_OUTPUT_TOOL,
+  SUBMIT_RESULT_TOOL_NAME,
+  assertTurnGuardrails,
+  createWorkspaceTools,
+  resolveGuardrailRuntimeKind,
+  runAgentTurn,
+  type AgentToolSpec
+} from "@babel-harness/runtime-adapters";
 import type { BabelModuleHost } from "@babel-harness/sdk";
 import { evaluateSendPolicy } from "@babel-harness/secret-guard";
 import type { BrowserBridge } from "./browser-bridge.js";
@@ -150,7 +158,21 @@ export interface MessageRecord {
     stopReason?: string;
   } | null;
   handoff: HandoffPacket | null;
+  /** Result accepted against the turn's output schema; absent when none was requested or accepted. */
+  structuredOutput?: unknown;
   createdAt: string;
+}
+
+/** Tools whose arguments are a turn's structured result rather than a reusable call pattern. */
+const RESULT_SUBMISSION_TOOLS: ReadonlySet<string> = new Set([SUBMIT_RESULT_TOOL_NAME, CLAUDE_CLI_STRUCTURED_OUTPUT_TOOL]);
+
+function readStoredStructuredOutput(raw: unknown): { structuredOutput?: unknown } {
+  if (typeof raw !== "string" || !raw) return {};
+  try {
+    return { structuredOutput: JSON.parse(raw) as unknown };
+  } catch {
+    return {};
+  }
 }
 
 export class SessionService {
@@ -255,6 +277,7 @@ export class SessionService {
       })(),
       usage: r.usage_json ? (JSON.parse(String(r.usage_json)) as MessageRecord["usage"]) : null,
       handoff: r.handoff_json ? (JSON.parse(String(r.handoff_json)) as HandoffPacket) : null,
+      ...readStoredStructuredOutput(r.structured_output_json),
       createdAt: String(r.created_at)
     }));
   }
@@ -409,8 +432,8 @@ export class SessionService {
       .all(id) as Array<Record<string, unknown>>;
 
     const insertMsg = this.db.prepare(`
-      INSERT INTO messages (id, session_id, role, content, thinking, model_id, runtime, tool_calls_json, usage_json, handoff_json, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO messages (id, session_id, role, content, thinking, model_id, runtime, tool_calls_json, usage_json, handoff_json, structured_output_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const m of msgs) {
       insertMsg.run(
@@ -424,6 +447,7 @@ export class SessionService {
         String(m.tool_calls_json || "[]"),
         m.usage_json ? String(m.usage_json) : null,
         m.handoff_json ? String(m.handoff_json) : null,
+        m.structured_output_json ? String(m.structured_output_json) : null,
         String(m.created_at)
       );
     }
@@ -494,6 +518,7 @@ export class SessionService {
           name: spec.name,
           description: `${spec.description} (Executes remotely on Babel Node "${targetNodeId}")`,
           inputSchema: spec.inputSchema,
+          readOnly: spec.readOnly,
           execute: async (args) => {
             const node = this.nodeHub.getNode(targetNodeId);
             const taskId = `rt_${crypto.randomBytes(4).toString("hex")}`;
@@ -554,6 +579,7 @@ export class SessionService {
       {
         name: "babel_library_search",
         description: "Search the user's Living Component & Pattern Library via SQLite FTS5.",
+        readOnly: true,
         inputSchema: {
           type: "object",
           properties: {
@@ -584,6 +610,7 @@ export class SessionService {
       {
         name: "babel_library_get",
         description: "Fetch the full source code and usage notes of a specific item from Babel's Living Library.",
+        readOnly: true,
         inputSchema: {
           type: "object",
           properties: { id: { type: "string", description: "Library item ID returned by babel_library_search" } },
@@ -602,6 +629,7 @@ export class SessionService {
         name: "babel_research",
         description:
           "Search enabled Knowledge Source modules in parallel (NVD CVEs, GitHub Security Advisories, CISA KEV, configured security forums, local docs, RSS feeds).",
+        readOnly: true,
         inputSchema: {
           type: "object",
           properties: {
@@ -691,6 +719,7 @@ export class SessionService {
       {
         name: "babel_terminal_read",
         description: "Read recent output from Babel's active Integrated Terminal tab.",
+        readOnly: true,
         inputSchema: {
           type: "object",
           properties: { maxChars: { type: "number" } }
@@ -916,6 +945,8 @@ export class SessionService {
         name: modTool.name,
         description: modTool.description,
         inputSchema: modTool.inputSchema,
+        // Module tools run external code, so they always execute one at a time, whatever they declare.
+        readOnly: false,
         execute: async (args) => {
           const res = await modTool.execute(args, {
             workspaceDir: options.workspaceDir,
@@ -1011,6 +1042,12 @@ export class SessionService {
     timeoutMs?: number;
     subagentDepth?: number;
     allowWithFindings?: boolean;
+    /** JSON Schema (supported subset, object root) that the final answer must satisfy. */
+    outputSchema?: Record<string, unknown>;
+    /** Spend cap in USD; only the Claude CLI runtime can enforce it. */
+    maxBudgetUsd?: number;
+    /** Cap on the turn's total tokens; enforced by the HTTP runtimes. */
+    maxBudgetTokens?: number;
     signal?: AbortSignal;
     onEvent: (event: NormalizedAgentEvent) => void;
   }): Promise<{ message: MessageRecord }> {
@@ -1030,6 +1067,13 @@ export class SessionService {
     if (!policy.allowed || (policy.requiresConfirmation && !input.allowWithFindings)) {
       throw new Error(policy.reason || "Prompt blocked by Secret Guard.");
     }
+
+    // A guardrail the selected runtime cannot enforce is refused before anything is persisted.
+    assertTurnGuardrails(resolveGuardrailRuntimeKind(resolved.runtime, resolved.protocol), {
+      outputSchema: input.outputSchema,
+      maxBudgetUsd: input.maxBudgetUsd,
+      maxBudgetTokens: input.maxBudgetTokens
+    });
 
     const history = this.listMessages(session.id)
       .filter((m) => m.role === "user" || m.role === "assistant")
@@ -1082,7 +1126,7 @@ export class SessionService {
           found.durationMs = ev.durationMs;
           found.outputSummary = ev.outputSummary;
         }
-        if (ev.ok && found?.inputSummary) {
+        if (ev.ok && found?.inputSummary && !RESULT_SUBMISSION_TOOLS.has(ev.name)) {
           this.learning.recordSuccessfulToolExample(ev.name, found.inputSummary);
         }
       }
@@ -1139,6 +1183,9 @@ export class SessionService {
         customHeaders: resolved.provider?.customHeaders,
         caCertPath: resolved.provider?.caCertPath ?? undefined,
         allowInsecureTls: resolved.provider?.allowInsecureTls,
+        outputSchema: input.outputSchema,
+        maxBudgetUsd: input.maxBudgetUsd,
+        maxBudgetTokens: input.maxBudgetTokens,
         signal: ctrl.signal,
         onEvent: wrappedEvent
       });
@@ -1173,7 +1220,9 @@ export class SessionService {
           durationMs: result.durationMs,
           costUsd: result.costUsd,
           stopReason: result.stopReason
-        }
+        },
+        undefined,
+        result.structuredOutput
       );
 
       return { message: assistantMsg };
@@ -1632,14 +1681,15 @@ export class SessionService {
     runtime: RuntimeId,
     toolCalls: StoredToolCall[],
     usage: MessageRecord["usage"],
-    createdAtOverride?: string
+    createdAtOverride?: string,
+    structuredOutput?: unknown
   ): MessageRecord {
     const id = `msg_${crypto.randomBytes(6).toString("hex")}`;
     const savedAt = new Date().toISOString();
     this.db
       .prepare(`
-        INSERT INTO messages (id, session_id, role, content, thinking, model_id, runtime, tool_calls_json, usage_json, created_at)
-        VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO messages (id, session_id, role, content, thinking, model_id, runtime, tool_calls_json, usage_json, structured_output_json, created_at)
+        VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         id,
@@ -1650,6 +1700,7 @@ export class SessionService {
         runtime,
         JSON.stringify(toolCalls),
         JSON.stringify(usage),
+        structuredOutput === undefined ? null : JSON.stringify(structuredOutput),
         createdAtOverride ?? savedAt
       );
     this.db.prepare("UPDATE sessions SET updated_at = ? WHERE id = ?").run(savedAt, sessionId);

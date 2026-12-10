@@ -43,6 +43,32 @@ async function waitFor(condition: () => boolean, timeoutMs: number): Promise<boo
   return condition();
 }
 
+test("createWorkspaceTools marks only the observing tools as read-only", () => {
+  const ws = createWorkspace();
+  try {
+    const flags = (options?: { allowWrite?: boolean; allowExec?: boolean }): Record<string, boolean> =>
+      Object.fromEntries(createWorkspaceTools(ws.dir, options).map((tool) => [tool.name, tool.readOnly === true]));
+
+    assert.deepEqual(flags({ allowWrite: true, allowExec: true }), {
+      babel_fs_list: true,
+      babel_fs_glob: true,
+      babel_fs_grep: true,
+      babel_fs_read: true,
+      babel_fs_edit: false,
+      babel_fs_write: false,
+      babel_shell_exec: false
+    });
+    assert.deepEqual(flags(), {
+      babel_fs_list: true,
+      babel_fs_glob: true,
+      babel_fs_grep: true,
+      babel_fs_read: true
+    });
+  } finally {
+    ws.cleanup();
+  }
+});
+
 test("babel_fs_edit writes $ substitution patterns literally", async () => {
   const ws = createWorkspace();
   try {
