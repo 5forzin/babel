@@ -26,6 +26,15 @@ import {
   type UserProfile
 } from "../lib/api";
 import {
+  checkpointAvailabilityAfter,
+  checkpointAvailabilityFrom,
+  checkpointAvailabilityUnknown,
+  createCheckpointAvailability,
+  describeRestore,
+  draftAfterUndo,
+  type CheckpointAvailability
+} from "../lib/checkpoints";
+import {
   applyPermissionEvent,
   createPermissionState,
   pendingPermissionsFor,
@@ -195,6 +204,8 @@ interface BabelStore {
   showMetrics: boolean;
 
   composerDraft: string;
+  /** Counts the times the composer was asked to take the keyboard focus. */
+  composerFocusRequests: number;
   guardResult: GuardState | null;
   errorBanner: string | null;
   toastMessage: string | null;
@@ -203,6 +214,8 @@ interface BabelStore {
   dualReview: DualReviewState;
   /** Tool calls that wait for approval, per session, whichever client started their turn. */
   permissions: PermissionState;
+  /** What undo and redo of the workspace files can do for the viewed conversation. */
+  checkpoints: CheckpointAvailability;
 
   libraryItems: LibraryItem[];
   playbooks: PlaybookRule[];
@@ -283,6 +296,12 @@ interface BabelStore {
   handoffToModel: (targetModelId: string) => Promise<void>;
   /** Replaces what the viewed conversation replays to its model by a summary. */
   compactActiveSession: () => Promise<void>;
+  /** Asks the daemon what undo and redo can do for the viewed conversation. */
+  refreshCheckpoints: () => Promise<void>;
+  /** Reverts the workspace files to how they were before the latest turn that changed them. */
+  undoActiveSession: () => Promise<void>;
+  /** Applies the file changes of the turn that was undone last again. */
+  redoActiveSession: () => Promise<void>;
 
   refreshLibrary: (q?: string) => Promise<void>;
   saveCodeToLibrary: (input: { title: string; code: string; language: string; tags?: string[] }) => Promise<void>;
@@ -305,6 +324,10 @@ const initialStreaming: StreamingState = {
   toolCalls: [],
   subagents: []
 };
+
+// Counts the questions about checkpoints put to the daemon. An answer is dropped when a later
+// question, an undo or a redo has overtaken it.
+let checkpointQuestions = 0;
 
 export const useBabelStore = create<BabelStore>((set, get) => ({
   initialized: false,
@@ -354,6 +377,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
   showMetrics: false,
 
   composerDraft: "",
+  composerFocusRequests: 0,
   guardResult: null,
   errorBanner: null,
   toastMessage: null,
@@ -361,6 +385,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
   streaming: initialStreaming,
   dualReview: { active: false, reviewerModelId: "", text: "", error: null },
   permissions: createPermissionState(),
+  checkpoints: createCheckpointAvailability(),
 
   libraryItems: [],
   playbooks: [],
@@ -467,6 +492,8 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
                 }));
                 const viewed = get().activeSessionId;
                 if (viewed) void get().syncPendingPermissions(viewed);
+                // An undo, a redo or a turn may have ended while the socket was down.
+                void get().refreshCheckpoints();
               } else if (msg.type === "turn.state" && msg.sessionId) {
                 const sid = msg.sessionId;
                 set((s) => ({
@@ -484,6 +511,8 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
                 }
               } else if (msg.type === "sessions.changed") {
                 void babelApi.listSessions().then(({ sessions: latest }) => set({ sessions: latest })).catch(() => {});
+                // Sent after every turn, undo and redo, whichever client asked for it.
+                if (!msg.sessionId || msg.sessionId === get().activeSessionId) void get().refreshCheckpoints();
               }
             } catch {
               /* ignore malformed event */
@@ -732,6 +761,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
       navIndex: nextHist.length - 1,
       errorBanner: null
     });
+    void get().refreshCheckpoints();
   },
 
   selectSession: async (id) => {
@@ -765,6 +795,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
     }));
     void get().refreshWorkspace();
     void get().syncPendingPermissions(resolvedSession.id);
+    void get().refreshCheckpoints();
   },
 
   renameSession: async (id, title) => {
@@ -1024,6 +1055,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
       set({ sessions, messages, streaming: initialStreaming });
       void get().refreshWorkspace();
       void get().refreshPlaybooks();
+      void get().refreshCheckpoints();
     } catch (err) {
       set({
         streaming: initialStreaming,
@@ -1031,6 +1063,7 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
       });
       // A stream that broke says nothing about the turn: the daemon's list does.
       void get().syncPendingPermissions(sid);
+      void get().refreshCheckpoints();
     }
   },
 
@@ -1140,6 +1173,73 @@ export const useBabelStore = create<BabelStore>((set, get) => ({
       get().showToast(`Compacted ${compactedMessages} ${compactedMessages === 1 ? "message" : "messages"} into a summary`);
     } catch (err) {
       get().showToast(err instanceof Error ? err.message : String(err));
+    }
+  },
+
+  refreshCheckpoints: async () => {
+    const sid = get().activeSessionId;
+    const question = ++checkpointQuestions;
+    if (!sid) {
+      set({ checkpoints: createCheckpointAvailability() });
+      return;
+    }
+    let answer: CheckpointAvailability;
+    try {
+      answer = checkpointAvailabilityFrom(sid, await babelApi.getCheckpoints(sid));
+    } catch {
+      answer = checkpointAvailabilityUnknown(sid);
+    }
+    // Another conversation may have been opened while the request ran.
+    if (question === checkpointQuestions && get().activeSessionId === sid) set({ checkpoints: answer });
+  },
+
+  undoActiveSession: async () => {
+    const sid = get().activeSessionId;
+    if (!sid) return;
+    const before = get().checkpoints;
+    // Neither action is offered while the files are being restored.
+    checkpointQuestions += 1;
+    set({ checkpoints: createCheckpointAvailability() });
+    try {
+      const result = await babelApi.undoSession(sid);
+      const state = get();
+      const viewed = state.activeSessionId === sid;
+      // The prompt of the reverted turn goes back into the composer, to be edited or sent again,
+      // unless something is being written there or another conversation was opened meanwhile.
+      const composerDraft = viewed ? draftAfterUndo(state.composerDraft, result.restoredPrompt) : state.composerDraft;
+      const promptRestored = composerDraft !== state.composerDraft;
+      if (viewed) checkpointQuestions += 1;
+      set({
+        composerDraft,
+        ...(promptRestored ? { composerFocusRequests: state.composerFocusRequests + 1 } : {}),
+        ...(viewed ? { checkpoints: checkpointAvailabilityAfter(before, sid, result) } : {})
+      });
+      state.showToast(describeRestore("undo", result.changedFiles, promptRestored));
+      void state.refreshWorkspace();
+    } catch (err) {
+      // What a failed restore reports has to stay readable, which a toast does not.
+      set({ errorBanner: err instanceof Error ? err.message : String(err) });
+      void get().refreshCheckpoints();
+    }
+  },
+
+  redoActiveSession: async () => {
+    const sid = get().activeSessionId;
+    if (!sid) return;
+    const before = get().checkpoints;
+    checkpointQuestions += 1;
+    set({ checkpoints: createCheckpointAvailability() });
+    try {
+      const result = await babelApi.redoSession(sid);
+      if (get().activeSessionId === sid) {
+        checkpointQuestions += 1;
+        set({ checkpoints: checkpointAvailabilityAfter(before, sid, result) });
+      }
+      get().showToast(describeRestore("redo", result.changedFiles));
+      void get().refreshWorkspace();
+    } catch (err) {
+      set({ errorBanner: err instanceof Error ? err.message : String(err) });
+      void get().refreshCheckpoints();
     }
   },
 

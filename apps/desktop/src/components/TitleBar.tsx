@@ -1,5 +1,6 @@
-import { ArrowRightLeft, FoldVertical, MoreVertical, Pencil, Scale, Trash2 } from "lucide-react";
+import { ArrowRightLeft, FoldVertical, MoreVertical, Pencil, Redo2, Scale, Trash2, Undo2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { checkpointActionEnabled, checkpointActionTitle } from "../lib/checkpoints";
 import { useBabelStore } from "../store/useBabelStore";
 import { IconArchive, IconArchiveRestore, IconOverview, IconPlus, IconSidebarLeft, IconSidebarRight } from "./BabelIcons";
 import { BabelLogo } from "./BabelLogo";
@@ -19,6 +20,8 @@ export function TitleBar() {
   const rightSidebarOpen = useBabelStore((s) => s.rightSidebarOpen);
   const overviewOpen = useBabelStore((s) => s.overviewOpen);
   const streaming = useBabelStore((s) => s.streaming);
+  const remoteRunningSessionIds = useBabelStore((s) => s.remoteRunningSessionIds);
+  const checkpoints = useBabelStore((s) => s.checkpoints);
 
   const toggleSidebar = useBabelStore((s) => s.toggleSidebar);
   const createNewSession = useBabelStore((s) => s.createNewSession);
@@ -31,6 +34,9 @@ export function TitleBar() {
   const setActiveModal = useBabelStore((s) => s.setActiveModal);
   const runDualReview = useBabelStore((s) => s.runDualReview);
   const compactActiveSession = useBabelStore((s) => s.compactActiveSession);
+  const refreshCheckpoints = useBabelStore((s) => s.refreshCheckpoints);
+  const undoActiveSession = useBabelStore((s) => s.undoActiveSession);
+  const redoActiveSession = useBabelStore((s) => s.redoActiveSession);
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
@@ -38,6 +44,10 @@ export function TitleBar() {
   const menuRef = useRef<HTMLDivElement>(null);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  // A turn of the conversation may have been started by this window or by another client.
+  const turnRunning =
+    activeSession !== null &&
+    ((streaming.active && streaming.sessionId === activeSession.id) || remoteRunningSessionIds.includes(activeSession.id));
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -135,7 +145,11 @@ export function TitleBar() {
             <button
               type="button"
               aria-label="Conversation actions"
-              onClick={() => setMenuOpen((v) => !v)}
+              onClick={() => {
+                // The folder may have become a git repository, or stopped being one, since the daemon was asked.
+                if (!menuOpen) void refreshCheckpoints();
+                setMenuOpen((v) => !v);
+              }}
               className="flex h-7 w-7 items-center justify-center rounded-ctl text-ink-2 hover:bg-hover hover:text-ink-1"
             >
               <MoreVertical className="h-4 w-4" strokeWidth={1.6} />
@@ -176,6 +190,32 @@ export function TitleBar() {
                 >
                   <FoldVertical className="h-4 w-4 text-ink-2" />
                   <span>Compact Context</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!checkpointActionEnabled("undo", checkpoints, activeSession.id, turnRunning)}
+                  title={checkpointActionTitle("undo", checkpoints, activeSession.id, turnRunning)}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void undoActiveSession();
+                  }}
+                  className="flex h-8 w-full items-center gap-2 rounded-ctl px-2 text-[13px] text-ink-1 hover:bg-hover disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
+                >
+                  <Undo2 className="h-4 w-4 text-ink-2" />
+                  <span>Undo Changes</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!checkpointActionEnabled("redo", checkpoints, activeSession.id, turnRunning)}
+                  title={checkpointActionTitle("redo", checkpoints, activeSession.id, turnRunning)}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void redoActiveSession();
+                  }}
+                  className="flex h-8 w-full items-center gap-2 rounded-ctl px-2 text-[13px] text-ink-1 hover:bg-hover disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
+                >
+                  <Redo2 className="h-4 w-4 text-ink-2" />
+                  <span>Redo Changes</span>
                 </button>
                 <button
                   type="button"

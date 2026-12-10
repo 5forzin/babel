@@ -231,6 +231,19 @@ export function openBabelDatabase(sqlitePath: string): DatabaseSync {
       duration_ms INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_auto_runs_auto ON automation_runs(automation_id, started_at DESC);
+
+    CREATE TABLE IF NOT EXISTS session_checkpoints (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      seq INTEGER NOT NULL,
+      stack TEXT NOT NULL CHECK (stack IN ('undo', 'redo')),
+      ref_name TEXT NOT NULL,
+      tree_sha TEXT NOT NULL,
+      prompt_text TEXT NOT NULL DEFAULT '',
+      repo_root TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE (session_id, seq)
+    );
   `);
 
   const now = new Date().toISOString();
@@ -258,6 +271,10 @@ export function openBabelDatabase(sqlitePath: string): DatabaseSync {
   // NULL replays from the first message. compaction_summary stands in for what lies below the floor.
   if (!sessionCols.has("history_floor_message_id")) db.exec("ALTER TABLE sessions ADD COLUMN history_floor_message_id TEXT;");
   if (!sessionCols.has("compaction_summary")) db.exec("ALTER TABLE sessions ADD COLUMN compaction_summary TEXT;");
+  // workspace_reverted_notice holds the one line the next turn tells the model after an undo or a
+  // redo changed the workspace files; NULL when nothing is pending. The checkpoints themselves are
+  // the rows of session_checkpoints.
+  if (!sessionCols.has("workspace_reverted_notice")) db.exec("ALTER TABLE sessions ADD COLUMN workspace_reverted_notice TEXT;");
 
   // messages.structured_output_json holds the result accepted against a turn's output schema.
   const messageCols = new Set(

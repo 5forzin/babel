@@ -85,6 +85,7 @@ interface SparkParticle {
 
 export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
   const composerDraft = useBabelStore((s) => s.composerDraft);
+  const composerFocusRequests = useBabelStore((s) => s.composerFocusRequests);
   const guardResult = useBabelStore((s) => s.guardResult);
   const streamingActive = useBabelStore((s) => s.streaming.active);
   const effort = useBabelStore((s) => s.effort);
@@ -113,6 +114,19 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
     el.style.height = "auto";
     el.style.height = `${Math.min(208, Math.max(40, el.scrollHeight))}px`;
   }, [composerDraft]);
+
+  // Puts the caret behind a draft that was set from outside, such as the prompt of an undone turn.
+  // A request made before this composer was mounted is not meant for it.
+  const answeredFocusRequests = useRef(composerFocusRequests);
+  useEffect(() => {
+    if (answeredFocusRequests.current === composerFocusRequests) return;
+    answeredFocusRequests.current = composerFocusRequests;
+    const el = textareaRef.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+    el.scrollTop = el.scrollHeight;
+  }, [composerFocusRequests]);
 
   // Typing-reactive drifting sparks on Max effort (inspired by React Bits PromptBar)
   useEffect(() => {

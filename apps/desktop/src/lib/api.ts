@@ -96,6 +96,37 @@ export interface SessionCompaction {
   summaryPreview: string;
 }
 
+/**
+ * What undo and redo can do for a session right now. Checkpoints of the workspace files exist for
+ * local git repositories only; `supported` is false, with the reason, for any other session.
+ */
+export interface CheckpointStatus {
+  supported: boolean;
+  reason?: string;
+  /** What checkpoints do not cover, in a sentence to show next to the actions. */
+  limits: string;
+  canUndo: boolean;
+  canRedo: boolean;
+  undoCount: number;
+  redoCount: number;
+  /** Prompt of the turn the next undo reverts. */
+  latestUndoPrompt?: string;
+}
+
+/** Outcome of a redo: the files that were written or removed, and what can be done next. */
+export interface RedoResult {
+  ok: true;
+  seq: number;
+  changedFiles: string[];
+  canUndo: boolean;
+  canRedo: boolean;
+}
+
+/** Outcome of an undo, which also returns the prompt of the reverted turn. */
+export interface UndoResult extends RedoResult {
+  restoredPrompt: string;
+}
+
 export interface MessageRecord {
   id: string;
   sessionId: string;
@@ -372,6 +403,13 @@ export const babelApi = {
    */
   compactSession: (id: string) =>
     apiJson<SessionCompaction>(`/api/sessions/${encodeURIComponent(id)}/compact`, { method: "POST", body: "{}" }),
+  getCheckpoints: (id: string) => apiJson<CheckpointStatus>(`/api/sessions/${encodeURIComponent(id)}/checkpoints`),
+  /** Rejects while a turn of the session is running and when there is nothing to undo. */
+  undoSession: (id: string) =>
+    apiJson<UndoResult>(`/api/sessions/${encodeURIComponent(id)}/undo`, { method: "POST", body: "{}" }),
+  /** Rejects while a turn of the session is running and when there is nothing to redo. */
+  redoSession: (id: string) =>
+    apiJson<RedoResult>(`/api/sessions/${encodeURIComponent(id)}/redo`, { method: "POST", body: "{}" }),
 
   getWorkspace: (dir: string) => apiJson<{ git: WorkspaceGitInfo }>(`/api/workspace?dir=${encodeURIComponent(dir)}`),
   getDiff: (dir: string, file?: string | null) =>

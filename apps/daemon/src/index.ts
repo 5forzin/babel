@@ -19,6 +19,14 @@ import { BabelModuleHost } from "@babel-harness/sdk";
 import { WebSocketServer, type WebSocket } from "ws";
 import { AutomationService } from "./automation-service.js";
 import { BrowserBridge } from "./browser-bridge.js";
+import {
+  CheckpointError,
+  CheckpointService,
+  type CheckpointStatus,
+  type RedoResult,
+  type UndoResult
+} from "./checkpoint-service.js";
+export type { CheckpointStatus, RedoResult, UndoResult };
 import { CloudClientService } from "./cloud-client.js";
 import { loadDaemonConfig, type DaemonConfig } from "./config.js";
 import { LocalSecretVault } from "./crypto-vault.js";
@@ -178,6 +186,9 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
   // client of the daemon, so any of them can show a request and answer it.
   const permissions = new PermissionGateService({ broadcast: broadcastSyncEvent });
 
+  // Checkpoints of the workspace files of a session, kept in the git repository of the workspace.
+  const checkpoints = new CheckpointService(db);
+
   const sessions = new SessionService(
     db,
     providers,
@@ -190,7 +201,8 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
     projects,
     broadcastSyncEvent,
     turnBridges,
-    permissions
+    permissions,
+    checkpoints
   );
 
   const automations = new AutomationService(db, moduleHost, (spec) =>
@@ -259,7 +271,10 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         // /api/sessions/:id/permissions.
         interactivePermissions: true,
         // POST /api/sessions/:id/compact replaces the replayed history of a session by a summary.
-        sessionCompaction: true
+        sessionCompaction: true,
+        // GET /api/sessions/:id/checkpoints, POST .../undo and POST .../redo revert and reapply the
+        // file changes of a turn.
+        workspaceCheckpoints: true
       }
     };
   };
@@ -1131,6 +1146,21 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         // A session whose turn is still running is refused with 409 (SessionBusyError).
         return sendJson(res, 200, sessions.compactSession(sid));
       }
+      const sessCheckpointsMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/checkpoints$/);
+      if (sessCheckpointsMatch && req.method === "GET") {
+        const sid = decodeURIComponent(sessCheckpointsMatch[1]);
+        if (!sessions.getSession(sid)) return sendJson(res, 404, { error: "Session not found." });
+        return sendJson(res, 200, await sessions.getCheckpoints(sid));
+      }
+      const sessRestoreMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/(undo|redo)$/);
+      if (sessRestoreMatch && req.method === "POST") {
+        const sid = decodeURIComponent(sessRestoreMatch[1]);
+        if (!sessions.getSession(sid)) return sendJson(res, 404, { error: "Session not found." });
+        // Refused with 409 while a turn of the session runs (SessionBusyError), and with 400 when
+        // the session has no checkpoints or none is left on that stack (CheckpointError).
+        const restored = sessRestoreMatch[2] === "undo" ? await sessions.undoSession(sid) : await sessions.redoSession(sid);
+        return sendJson(res, 200, restored);
+      }
       const sessIdMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
       if (sessIdMatch && req.method === "PATCH") {
         const sid = decodeURIComponent(sessIdMatch[1]);
@@ -1170,6 +1200,9 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
     } catch (err) {
       if (err instanceof SessionBusyError) {
         return sendJson(res, 409, { error: err.message });
+      }
+      if (err instanceof CheckpointError) {
+        return sendJson(res, err.statusCode, { error: err.message, code: err.code });
       }
       if (err && typeof err === "object" && "name" in err && (err as { name: string }).name === "ZodError") {
         return sendJson(res, 400, { error: err instanceof Error ? err.message : "Invalid request payload." });
@@ -1241,6 +1274,7 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
     browserBridge,
     turnBridges,
     permissions,
+    checkpoints,
     async listen(): Promise<number> {
       return new Promise<number>((resolve) => {
         server.listen(config.port, config.bindHost, () => {
@@ -1291,6 +1325,8 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         server.close(() => resolve());
         server.closeAllConnections?.();
       });
+      // git still at work on a checkpoint ends before the database it records into is closed.
+      await checkpoints.close();
       db.close();
     }
   };

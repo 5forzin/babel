@@ -16,7 +16,18 @@ import type {
   RemoteNodeRecord,
   WorkspaceGitInfo
 } from "@babel-harness/contracts";
-import type { MessageRecord, SessionCompaction, SessionRecord, SwarmWorkerSpec } from "@babel-harness/daemon";
+import type {
+  CheckpointStatus,
+  MessageRecord,
+  RedoResult,
+  SessionCompaction,
+  SessionRecord,
+  SwarmWorkerSpec,
+  UndoResult
+} from "@babel-harness/daemon";
+
+/** How long an undo or a redo may take before the request is given up. */
+const RESTORE_TIMEOUT_MS = 180_000;
 
 export interface DaemonDiscovery {
   pid: number;
@@ -97,6 +108,18 @@ export interface BabelClient {
    * the session is running. `compactedMessages` is 0 when there was nothing to compact.
    */
   compactSession: (id: string) => Promise<SessionCompaction>;
+  /**
+   * What undo and redo can do for a session right now. `supported` is false, with the reason, for
+   * a session whose workspace has no checkpoints: only local git repositories have them.
+   */
+  getCheckpoints: (id: string) => Promise<CheckpointStatus>;
+  /**
+   * Reverts the workspace files of a session to how they were before its latest turn that changed
+   * any. Rejects while a turn of the session is running and when there is nothing to undo.
+   */
+  undoSession: (id: string) => Promise<UndoResult>;
+  /** Reapplies the file changes of the turn that was undone last. Rejects like `undoSession`. */
+  redoSession: (id: string) => Promise<RedoResult>;
   deleteSession: (id: string) => Promise<boolean>;
   abortSession: (id: string) => Promise<void>;
   streamTurn: (
@@ -413,6 +436,12 @@ export async function connectBabelClient(options?: {
       (await apiJson<{ session: SessionRecord }>(`/api/sessions/${encodeURIComponent(id)}/fork`, { method: "POST", body: "{}" })).session,
     compactSession: (id) =>
       apiJson<SessionCompaction>(`/api/sessions/${encodeURIComponent(id)}/compact`, { method: "POST", body: "{}" }, 30_000),
+    getCheckpoints: (id) => apiJson<CheckpointStatus>(`/api/sessions/${encodeURIComponent(id)}/checkpoints`),
+    // A restore snapshots the work tree first and then rewrites files, which takes a while in a large repository.
+    undoSession: (id) =>
+      apiJson<UndoResult>(`/api/sessions/${encodeURIComponent(id)}/undo`, { method: "POST", body: "{}" }, RESTORE_TIMEOUT_MS),
+    redoSession: (id) =>
+      apiJson<RedoResult>(`/api/sessions/${encodeURIComponent(id)}/redo`, { method: "POST", body: "{}" }, RESTORE_TIMEOUT_MS),
     deleteSession: async (id) =>
       (await apiJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" })).ok,
     abortSession: async (id) => {

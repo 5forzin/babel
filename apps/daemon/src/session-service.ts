@@ -24,6 +24,13 @@ import {
 import type { BabelModuleHost } from "@babel-harness/sdk";
 import { evaluateSendPolicy } from "@babel-harness/secret-guard";
 import type { BrowserBridge } from "./browser-bridge.js";
+import {
+  CheckpointService,
+  type CheckpointStatus,
+  type CheckpointTarget,
+  type RedoResult,
+  type UndoResult
+} from "./checkpoint-service.js";
 import { runWithConcurrency } from "./concurrency.js";
 import { getWorkspaceDiff, inspectWorkspaceGit } from "./git-service.js";
 import { discoverInstructionFiles, renderInstructionFiles } from "./instruction-discovery.js";
@@ -267,6 +274,8 @@ function readStoredStructuredOutput(raw: unknown): { structuredOutput?: unknown 
 
 export class SessionService {
   private readonly activeAborts = new Map<string, AbortController>();
+  /** Sessions whose workspace files an undo or a redo is rewriting; no turn starts meanwhile. */
+  private readonly restoringSessions = new Set<string>();
 
   constructor(
     private readonly db: DatabaseSync,
@@ -285,7 +294,9 @@ export class SessionService {
      * Decides which tool calls need approval and asks for it. A service that is given no gate
      * keeps one of its own, so the permission modes are enforced however the service was built.
      */
-    private readonly permissions: PermissionGateService = new PermissionGateService()
+    private readonly permissions: PermissionGateService = new PermissionGateService(),
+    /** Takes the checkpoints of the workspace files that undo and redo restore. */
+    private readonly checkpoints: CheckpointService = new CheckpointService(db)
   ) {}
 
   getActiveSessionIds(): string[] {
@@ -588,6 +599,9 @@ export class SessionService {
     this.abortSession(id);
     // Approvals given for the session end with it, and so does whatever it still waited for.
     this.permissions.clearSession(id);
+    // The checkpoint refs are in the git repository of the workspace; the rows go with the session.
+    const session = this.getSession(id);
+    if (session) this.checkpoints.deleteSessionRefs(session.id, session.workspaceDir);
     const ok = this.db.prepare("DELETE FROM sessions WHERE id = ?").run(id).changes > 0;
     if (ok) this.emitSync({ type: "sessions.changed", sessionId: id });
     return ok;
@@ -1390,7 +1404,7 @@ export class SessionService {
   }): Promise<{ message: MessageRecord }> {
     const session = this.getSession(input.sessionId);
     if (!session) throw new Error(`Session not found: ${input.sessionId}`);
-    if (this.activeAborts.has(session.id)) {
+    if (this.activeAborts.has(session.id) || this.restoringSessions.has(session.id)) {
       throw new SessionBusyError(session.id);
     }
 
@@ -1501,13 +1515,26 @@ export class SessionService {
       (input.interactivePermissions === true ? { sessionId: session.id, emit: wrappedEvent } : null);
     // Aborted when the turn is over, so that no request for approval outlives it.
     const turnEnded = new AbortController();
-    const toolHooks = this.createPermissionHooks({
-      sessionId: session.id,
-      permissionMode,
+    // The workspace files as they are before the turn changes any of them. Nothing is written
+    // until the checkpoint is captured; the `finally` below settles it however the turn ends.
+    const checkpoint = this.checkpoints.beginTurn({
+      ...this.checkpointTarget(session),
+      // The node of this turn, which a turn may be given apart from the one stored with the session.
       nodeId,
-      route: permissionRoute,
-      turnEnded: turnEnded.signal
+      prompt: input.prompt
     });
+    const toolHooks: ToolExecutionHooks = {
+      ...this.createPermissionHooks({
+        sessionId: session.id,
+        permissionMode,
+        nodeId,
+        route: permissionRoute,
+        turnEnded: turnEnded.signal
+      }),
+      // Runs before the first call of the turn that may change files, once the gate allowed that
+      // call. A turn that only reads therefore takes no checkpoint.
+      onBeforeFirstMutation: () => checkpoint.capture()
+    };
 
     try {
       const toolSetup = isCliRuntime
@@ -1556,6 +1583,15 @@ export class SessionService {
         throw new Error("No LLM provider is configured yet. Open Settings -> Providers or run 'babel providers add'.");
       }
 
+      // The CLI changes files with tools of its own, which never pass Babel's tool seam. Its
+      // checkpoint is taken before it starts and dropped after the turn when no file changed.
+      if (isCliRuntime && permissionMode !== "review" && input.enableTools !== false) {
+        await checkpoint.capture();
+      }
+      // After an undo or a redo the model is told once that the files changed under it. The line
+      // travels with this turn's prompt only; the stored message keeps the prompt as it was typed.
+      const workspaceNotice = this.checkpoints.pendingNotice(session.id);
+
       const result = await runAgentTurn({
         sessionId: session.id,
         runtimeSessionId: resolved.protocol === "cli" ? (session.runtimeSessionId ?? undefined) : undefined,
@@ -1563,7 +1599,7 @@ export class SessionService {
         protocol: resolved.protocol,
         modelId,
         upstreamModelId: resolved.upstreamModelId,
-        prompt: input.prompt,
+        prompt: workspaceNotice ? `${workspaceNotice}\n\n${input.prompt}` : input.prompt,
         history,
         systemContext,
         workspaceDir: session.workspaceDir,
@@ -1595,6 +1631,8 @@ export class SessionService {
         onEvent: wrappedEvent
       });
       turnCompleted = true;
+      // A turn that failed or was aborted may never have reached the model, so its notice stays due.
+      if (workspaceNotice) this.checkpoints.clearNotice(session.id, workspaceNotice);
 
       if (result.runtimeSessionId) {
         this.db.prepare("UPDATE sessions SET runtime_session_id = ?, updated_at = ? WHERE id = ?").run(
@@ -1658,6 +1696,9 @@ export class SessionService {
       if (!this.activeAborts.has(session.id)) {
         this.emitSync({ type: "turn.state", sessionId: session.id, active: false });
       }
+      // Decided before clients are told that the session changed, so that what they then read about
+      // undo and redo already counts this turn.
+      await checkpoint.finalize();
       this.emitSync({ type: "sessions.changed", sessionId: session.id });
     }
   }
@@ -2255,6 +2296,55 @@ export class SessionService {
       compactedMessages,
       summaryPreview: leadingChars(summary, SUMMARY_PREVIEW_CHARS)
     };
+  }
+
+  /** What undo and redo can do for a session right now, and what its checkpoints do not cover. */
+  async getCheckpoints(sessionId: string): Promise<CheckpointStatus> {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error("Session not found.");
+    return this.checkpoints.status(this.checkpointTarget(session));
+  }
+
+  /**
+   * Reverts the workspace files to how they were before the latest turn that changed any. The
+   * conversation stays as it is; the next turn tells the model that the files were reverted.
+   */
+  async undoSession(sessionId: string): Promise<UndoResult> {
+    return this.restoreCheckpoint(sessionId, (target) => this.checkpoints.undo(target));
+  }
+
+  /** Reapplies the file changes of the turn that was undone last. */
+  async redoSession(sessionId: string): Promise<RedoResult> {
+    return this.restoreCheckpoint(sessionId, (target) => this.checkpoints.redo(target));
+  }
+
+  private checkpointTarget(session: SessionRecord): CheckpointTarget {
+    return {
+      sessionId: session.id,
+      workspaceDir: session.workspaceDir,
+      nodeId: session.nodeId,
+      // The session of a subagent is not shown as a conversation; the turn that started the subagent
+      // takes its checkpoint before the subagent runs.
+      subagent: session.sessionKind === "subagent"
+    };
+  }
+
+  private async restoreCheckpoint<T>(sessionId: string, restore: (target: CheckpointTarget) => Promise<T>): Promise<T> {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error("Session not found.");
+    // A running turn reads and writes the very files a restore replaces.
+    if (this.activeAborts.has(session.id) || this.restoringSessions.has(session.id)) {
+      throw new SessionBusyError(session.id);
+    }
+    this.restoringSessions.add(session.id);
+    let result: T;
+    try {
+      result = await restore(this.checkpointTarget(session));
+    } finally {
+      this.restoringSessions.delete(session.id);
+    }
+    this.emitSync({ type: "sessions.changed", sessionId: session.id });
+    return result;
   }
 
   createHandoff(sessionId: string, targetModelId: string): { session: SessionRecord; packet: HandoffPacket } {

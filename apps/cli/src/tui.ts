@@ -17,6 +17,7 @@ import {
   truncateTerminal
 } from "./ansi.js";
 import type { ParsedCliArgs } from "./args.js";
+import { describeRestore, describeUnavailable, listChangedFiles, previewPrompt, promptForInputLine } from "./checkpoints.js";
 import type { BabelClient } from "./client.js";
 import { createMarkdownStream } from "./markdown.js";
 import {
@@ -53,6 +54,8 @@ const SLASH_COMMANDS = [
   "/cost",
   "/context",
   "/compact",
+  "/undo",
+  "/redo",
   "/new",
   "/status",
   "/exit"
@@ -154,6 +157,9 @@ function printTuiHelp() {
       `  ${c.accent("/worktree [sub]")}    Manage isolated agent worktrees (list | prune)\n` +
       `  ${c.accent("/cost /context")}     Inspect session token usage, prompt-cache reads and writes, and cost\n` +
       `  ${c.accent("/compact")}           Replace the conversation replayed to the model by a summary to free context\n` +
+      `  ${c.accent("/undo")}              Revert the workspace files to before the latest turn that changed them, and bring back its prompt\n` +
+      `  ${c.accent("/redo")}              Reapply the file changes of the turn undone last (both: local git repositories only;\n` +
+      `                     files ignored by git are not covered)\n` +
       `  ${c.accent("/new")}               Start a brand-new conversation\n` +
       `  ${c.accent("/status")}            Show pairing, active models, projects, and remote nodes\n` +
       `  ${c.accent("/exit")}              Exit Babel CLI\n\n`
@@ -506,6 +512,8 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
   let inBracketedPaste = false;
   let pasteBuffer: string[] = [];
   let confirmResolver: ((answer: string) => void) | null = null;
+  /** The prompt of a turn /undo reverted, to be put into the input line with the next idle prompt. */
+  let inputLinePrefill: string | null = null;
   const submissionQueue: string[] = [];
   let cachedSessionList: Array<{ id: string; title: string; updatedAt: string; modelId: string; workspaceDir: string }> = [];
 
@@ -522,6 +530,10 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
     rl.setPrompt(promptLabel());
     rl.prompt();
     permissionPrompter.restoreInput();
+    // Only an empty input line is filled: what was typed while the command ran stays as it is.
+    const prefill = inputLinePrefill;
+    inputLinePrefill = null;
+    if (prefill !== null && rl.line.length === 0) rl.write(prefill);
   };
 
   const askConfirm = (question: string): Promise<string> =>
@@ -1016,6 +1028,44 @@ export async function startInteractiveTui(client: BabelClient, args: ParsedCliAr
           (preview ? `  ${c.muted(preview)}\n` : "") +
           "\n"
       );
+      return false;
+    }
+    if (cmd === "undo" || cmd === "redo") {
+      const unavailable = describeUnavailable(cmd, await client.getCheckpoints(sessionId));
+      if (unavailable) {
+        const [reason, ...notes] = unavailable;
+        process.stdout.write(`${c.muted(reason)}\n${notes.map((note) => `  ${c.subtle(note)}\n`).join("")}\n`);
+        return false;
+      }
+      const summarize = (changedFiles: string[]): string => {
+        const files = listChangedFiles(changedFiles);
+        return (
+          `${c.success("✓")} ${describeRestore(cmd, changedFiles)}\n` +
+          (files ? `  ${c.muted(truncateTerminal(files, Math.max(40, (process.stdout.columns || 100) - 4)))}\n` : "")
+        );
+      };
+      if (cmd === "redo") {
+        const redone = await client.redoSession(sessionId);
+        process.stdout.write(
+          `${summarize(redone.changedFiles)}  ${c.subtle("The next turn tells the model that the files were restored. /undo reverts them again.")}\n\n`
+        );
+        return false;
+      }
+      const undone = await client.undoSession(sessionId);
+      // The conversation keeps the reverted turn; its prompt comes back for another attempt, unless
+      // input that was typed meanwhile is already waiting to run.
+      const prefill = isTty && submissionQueue.length === 0 ? promptForInputLine(undone.restoredPrompt) : null;
+      process.stdout.write(
+        `${summarize(undone.changedFiles)}` +
+          `  ${c.subtle("The next turn tells the model that the files were reverted. /redo applies the changes again.")}\n` +
+          `  ${c.muted("Prompt of that turn:")}\n` +
+          previewPrompt(undone.restoredPrompt)
+            .map((line) => `    ${line}\n`)
+            .join("") +
+          (prefill !== null ? `  ${c.subtle("It is in the input line: edit it, or press Enter to send it again.")}\n` : "") +
+          "\n"
+      );
+      inputLinePrefill = prefill;
       return false;
     }
     if (cmd === "spawn") {
