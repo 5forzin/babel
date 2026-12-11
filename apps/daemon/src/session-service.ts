@@ -763,7 +763,11 @@ export class SessionService {
     const baseWorkspaceTools =
       options.includeWorkspaceTools === false
         ? []
-        : createWorkspaceTools(options.workspaceDir, { allowWrite, allowExec });
+        : createWorkspaceTools(options.workspaceDir, {
+            allowWrite,
+            allowExec,
+            allowOutsideWorkspace: !targetNodeId
+          });
 
     // When targeting a remote Babel Node, transparently proxy all workspace file & shell tools
     // directly to the remote Linux/Windows machine over its WebSocket/Relay link!

@@ -1,12 +1,11 @@
-import { ArrowUp, Loader2, Mic, Plus, ShieldAlert, Square } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowUp, Loader2, Mic, MicOff, Plus, ShieldAlert, Square } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { babelApi } from "../lib/api";
 import { liveVoiceController, useLiveVoiceState } from "../lib/live-voice-controller";
 import { startDictationRecording, type DictationSession } from "../lib/voice-audio";
 import { useBabelStore } from "../store/useBabelStore";
 import { IconLiveVoice } from "./BabelIcons";
 import { EffortPicker } from "./EffortPicker";
-import { LiveVoicePanel } from "./LiveVoicePanel";
 import { ModelPicker } from "./ModelPicker";
 import { PermissionPicker } from "./PermissionPicker";
 
@@ -149,6 +148,22 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
   };
 
   const hasDraft = composerDraft.trim().length > 0;
+  const voiceMode: "user" | "ai" | "muted" | undefined = liveVoice.open
+    ? liveVoice.status === "speaking" || liveVoice.status === "acting"
+      ? "ai"
+      : liveVoice.muted
+        ? "muted"
+        : "user"
+    : undefined;
+  const voiceLevel =
+    voiceMode === "ai"
+      ? Math.max(liveVoice.status === "acting" ? 0.45 : 0, liveVoice.aiLevel)
+      : voiceMode === "user"
+        ? liveVoice.micLevel
+        : 0;
+  const voiceStyle = liveVoice.open
+    ? ({ "--voice-level": voiceLevel.toFixed(3) } as CSSProperties)
+    : undefined;
 
   useEffect(() => {
     if (autoFocus) textareaRef.current?.focus();
@@ -332,145 +347,179 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
         </div>
       )}
 
-      <LiveVoicePanel />
+      <div className="composer-voice-stage" data-voice={voiceMode} style={voiceStyle}>
+        <div className="composer-voice-aura composer-voice-aura--user" aria-hidden="true" />
+        <div className="composer-voice-aura composer-voice-aura--ai" aria-hidden="true" />
 
-      <div className="composer" data-max={isMax ? "" : undefined}>
-        <canvas ref={sparkRef} className="composer__sparks" aria-hidden="true" />
+        <div className="composer" data-max={isMax && !liveVoice.open ? "" : undefined} data-voice={voiceMode}>
+          <canvas ref={sparkRef} className="composer__sparks" aria-hidden="true" />
 
-        <textarea
-          ref={textareaRef}
-          aria-label="Message Babel"
-          rows={1}
-          value={composerDraft}
-          onChange={(e) => {
-            setComposerDraft(e.target.value);
-            if (isMax) {
-              typingRef.current.energy = Math.min(1.6, typingRef.current.energy + 0.22);
-              typingRef.current.strokes = Math.min(4, typingRef.current.strokes + 1);
-            }
-          }}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return;
-            const shouldSend =
-              sendKey === "ctrl-enter"
-                ? e.key === "Enter" && (e.ctrlKey || e.metaKey)
-                : e.key === "Enter" && !e.shiftKey;
-            if (shouldSend) {
-              e.preventDefault();
-              handleSubmit();
-            }
-          }}
-          placeholder={
-            dictationState === "recording"
-              ? "Listening... click mic or press Ctrl+Shift+M to transcribe"
-              : dictationState === "transcribing"
-                ? "Transcribing..."
-                : sendKey === "ctrl-enter"
-                  ? "Ask Babel anything... (Ctrl+Enter to send)"
-                  : "Ask Babel anything..."
-          }
-          className="relative z-10 block max-h-[208px] w-full resize-none overflow-y-auto bg-transparent px-2 py-2 text-[15px] leading-[24px] text-ink-1 placeholder:text-ink-3"
-        />
-
-        <div className="relative z-10 mt-2 flex h-8 min-w-0 items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
-            <button
-              type="button"
-              aria-label="Command palette"
-              onClick={() => setActiveModal("commands")}
-              title="Commands (Ctrl+K)"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl text-ink-2 hover:bg-hover hover:text-ink-1"
-            >
-              <Plus className="h-4 w-4 shrink-0" strokeWidth={1.6} />
-            </button>
-
-            <ModelPicker onSelectDone={focusInput} />
-            <EffortPicker onSelectDone={focusInput} />
-          </div>
-
-          <div className="flex shrink-0 items-center gap-1">
-            <PermissionPicker align="right" onSelectDone={focusInput} />
-
-            <button
-              type="button"
-              aria-label={
-                dictationState === "recording"
-                  ? "Stop dictation and transcribe"
-                  : dictationState === "transcribing"
-                    ? "Transcribing audio"
-                    : "Dictate (Ctrl+Shift+M)"
+          <textarea
+            ref={textareaRef}
+            aria-label="Message Babel"
+            rows={1}
+            value={composerDraft}
+            onChange={(e) => {
+              setComposerDraft(e.target.value);
+              if (isMax) {
+                typingRef.current.energy = Math.min(1.6, typingRef.current.energy + 0.22);
+                typingRef.current.strokes = Math.min(4, typingRef.current.strokes + 1);
               }
-              aria-pressed={dictationState === "recording"}
-              disabled={dictationState === "transcribing"}
-              onClick={() => void toggleDictation()}
-              title={
-                dictationState === "recording"
-                  ? "Stop dictation (Esc to cancel)"
+            }}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              const shouldSend =
+                sendKey === "ctrl-enter"
+                  ? e.key === "Enter" && (e.ctrlKey || e.metaKey)
+                  : e.key === "Enter" && !e.shiftKey;
+              if (shouldSend) {
+                e.preventDefault();
+                handleSubmit();
+              }
+            }}
+            placeholder={
+              liveVoice.open
+                ? liveVoice.status === "connecting"
+                  ? "Connecting Live Voice..."
+                  : liveVoice.status === "acting"
+                    ? `Working (${liveVoice.activeTool || "tool"})...`
+                    : liveVoice.status === "speaking"
+                      ? "Babel is speaking..."
+                      : liveVoice.muted
+                        ? "Microphone muted — click mic to unmute"
+                        : "Listening..."
+                : dictationState === "recording"
+                  ? "Listening... click mic or press Ctrl+Shift+M to transcribe"
                   : dictationState === "transcribing"
                     ? "Transcribing..."
-                    : "Dictate (Ctrl+Shift+M)"
-              }
-              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl transition-colors ${
-                dictationState === "recording"
-                  ? "bg-danger/15 text-danger hover:bg-danger/25"
-                  : "text-ink-2 hover:bg-hover hover:text-ink-1 disabled:opacity-60"
-              }`}
-            >
-              {dictationState === "recording" ? (
-                <span className="composer-eq" aria-hidden="true">
-                  <i />
-                  <i />
-                  <i />
-                </span>
-              ) : dictationState === "transcribing" ? (
-                <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.8} />
-              ) : (
-                <Mic className="h-4 w-4 shrink-0" strokeWidth={1.7} />
-              )}
-            </button>
+                    : sendKey === "ctrl-enter"
+                      ? "Ask Babel anything... (Ctrl+Enter to send)"
+                      : "Ask Babel anything..."
+            }
+            className="relative z-10 block max-h-[208px] w-full resize-none overflow-y-auto bg-transparent px-2 py-2 text-[15px] leading-[24px] text-ink-1 placeholder:text-ink-3"
+          />
 
-            {streamingActive ? (
+          <div className="relative z-10 mt-2 flex h-8 min-w-0 items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
               <button
                 type="button"
-                aria-label="Stop execution"
-                title="Stop execution"
-                onClick={() => void cancelActiveTurn()}
-                className="composer-action-btn composer-action-btn--stop anim-icon-swap flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
+                aria-label="Command palette"
+                onClick={() => setActiveModal("commands")}
+                title="Commands (Ctrl+K)"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl text-ink-2 hover:bg-hover hover:text-ink-1"
               >
-                <Square className="h-3 w-3 shrink-0 fill-current" />
+                <Plus className="h-4 w-4 shrink-0" strokeWidth={1.6} />
               </button>
-            ) : hasDraft ? (
-              <button
-                type="button"
-                aria-label="Send message"
-                title={sendKey === "ctrl-enter" ? "Send (Ctrl+Enter)" : "Send (Enter)"}
-                onClick={handleSubmit}
-                className="composer-action-btn composer-action-btn--send anim-icon-swap flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
-              >
-                <ArrowUp className="h-4 w-4 shrink-0" strokeWidth={2.2} />
-              </button>
-            ) : (
-              <button
-                type="button"
-                aria-label={liveVoice.open ? "End Live Voice" : "Start Live Voice"}
-                aria-pressed={liveVoice.open}
-                title={liveVoice.open ? "End Live Voice" : "Start Live Voice"}
-                onClick={toggleLiveVoice}
-                className={`composer-action-btn anim-icon-swap flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
-                  liveVoice.open ? "composer-action-btn--voice-active" : "composer-action-btn--voice"
-                }`}
-              >
-                {liveVoice.open ? (
-                  <span className="composer-eq" aria-hidden="true">
-                    <i />
-                    <i />
-                    <i />
-                  </span>
-                ) : (
-                  <IconLiveVoice size={17} />
-                )}
-              </button>
-            )}
+
+              <ModelPicker onSelectDone={focusInput} />
+              <EffortPicker onSelectDone={focusInput} />
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1">
+              <PermissionPicker align="right" onSelectDone={focusInput} />
+
+              {liveVoice.open ? (
+                <button
+                  type="button"
+                  aria-label={liveVoice.muted ? "Unmute microphone" : "Mute microphone"}
+                  aria-pressed={liveVoice.muted}
+                  onClick={() => liveVoiceController.toggleMute()}
+                  title={liveVoice.muted ? "Unmute microphone" : "Mute microphone"}
+                  className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl transition-colors ${
+                    liveVoice.muted
+                      ? "bg-danger/15 text-danger hover:bg-danger/25"
+                      : "text-blue-400 hover:bg-hover hover:text-blue-300"
+                  }`}
+                >
+                  {liveVoice.muted ? (
+                    <MicOff className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+                  ) : (
+                    <Mic className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+                  )}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  aria-label={
+                    dictationState === "recording"
+                      ? "Stop dictation and transcribe"
+                      : dictationState === "transcribing"
+                        ? "Transcribing audio"
+                        : "Dictate (Ctrl+Shift+M)"
+                  }
+                  aria-pressed={dictationState === "recording"}
+                  disabled={dictationState === "transcribing"}
+                  onClick={() => void toggleDictation()}
+                  title={
+                    dictationState === "recording"
+                      ? "Stop dictation (Esc to cancel)"
+                      : dictationState === "transcribing"
+                        ? "Transcribing..."
+                        : "Dictate (Ctrl+Shift+M)"
+                  }
+                  className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl transition-colors ${
+                    dictationState === "recording"
+                      ? "bg-danger/15 text-danger hover:bg-danger/25"
+                      : "text-ink-2 hover:bg-hover hover:text-ink-1 disabled:opacity-60"
+                  }`}
+                >
+                  {dictationState === "recording" ? (
+                    <span className="composer-eq" aria-hidden="true">
+                      <i />
+                      <i />
+                      <i />
+                    </span>
+                  ) : dictationState === "transcribing" ? (
+                    <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.8} />
+                  ) : (
+                    <Mic className="h-4 w-4 shrink-0" strokeWidth={1.7} />
+                  )}
+                </button>
+              )}
+
+              {streamingActive ? (
+                <button
+                  type="button"
+                  aria-label="Stop execution"
+                  title="Stop execution"
+                  onClick={() => void cancelActiveTurn()}
+                  className="composer-action-btn composer-action-btn--stop anim-icon-swap flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
+                >
+                  <Square className="h-3 w-3 shrink-0 fill-current" />
+                </button>
+              ) : hasDraft ? (
+                <button
+                  type="button"
+                  aria-label="Send message"
+                  title={sendKey === "ctrl-enter" ? "Send (Ctrl+Enter)" : "Send (Enter)"}
+                  onClick={handleSubmit}
+                  className="composer-action-btn composer-action-btn--send anim-icon-swap flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
+                >
+                  <ArrowUp className="h-4 w-4 shrink-0" strokeWidth={2.2} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  aria-label={liveVoice.open ? "End Live Voice" : "Start Live Voice"}
+                  aria-pressed={liveVoice.open}
+                  title={liveVoice.open ? "End Live Voice" : "Start Live Voice"}
+                  onClick={toggleLiveVoice}
+                  className={`composer-action-btn anim-icon-swap flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
+                    liveVoice.open ? "composer-action-btn--voice-active" : "composer-action-btn--voice"
+                  }`}
+                >
+                  {liveVoice.open ? (
+                    <span className="composer-eq" aria-hidden="true">
+                      <i />
+                      <i />
+                      <i />
+                    </span>
+                  ) : (
+                    <IconLiveVoice size={17} />
+                  )}
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>

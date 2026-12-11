@@ -3,11 +3,12 @@ import { useBabelStore } from "../store/useBabelStore";
 import { getWsBase } from "./api";
 import { LiveVoiceClient } from "./voice-audio";
 
-export type LiveVoiceStatus = "idle" | "connecting" | "listening" | "speaking" | "error";
+export type LiveVoiceStatus = "idle" | "connecting" | "listening" | "acting" | "speaking" | "error";
 
 export interface LiveVoiceSnapshot {
   open: boolean;
   status: LiveVoiceStatus;
+  activeTool: string | null;
   errorText: string | null;
   muted: boolean;
   saveToChat: boolean;
@@ -23,6 +24,7 @@ export interface LiveVoiceSnapshot {
 const INITIAL_SNAPSHOT: LiveVoiceSnapshot = {
   open: false,
   status: "idle",
+  activeTool: null,
   errorText: null,
   muted: false,
   saveToChat: true,
@@ -52,6 +54,8 @@ class LiveVoiceController {
   private turnUser = "";
   private turnAi = "";
   private turnCompleted = false;
+  private toolRunning = false;
+  private aiSpeaking = false;
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -85,6 +89,31 @@ class LiveVoiceController {
     }
   }
 
+  private failAndClose(msg: string): void {
+    const store = useBabelStore.getState();
+    this.sessionSeq += 1;
+    this.teardownClient();
+    this.toolRunning = false;
+    this.aiSpeaking = false;
+    store.setLiveVoiceOpen(false);
+    store.showToast(msg);
+    if (/plus|pro|sign in/i.test(msg)) {
+      store.openSettings("account");
+    }
+    this.emit({
+      open: false,
+      status: "idle",
+      activeTool: null,
+      errorText: msg,
+      muted: false,
+      elapsedSec: 0,
+      userCaption: "",
+      aiCaption: "",
+      micLevel: 0,
+      aiLevel: 0
+    });
+  }
+
   /** Starts (or restarts) a Live Voice session. Call directly from a click handler to unlock audio. */
   start(overrides?: { voice?: string; model?: string }): void {
     const store = useBabelStore.getState();
@@ -109,11 +138,14 @@ class LiveVoiceController {
     this.turnUser = "";
     this.turnAi = "";
     this.turnCompleted = false;
+    this.toolRunning = false;
+    this.aiSpeaking = false;
 
     store.setLiveVoiceOpen(true);
     this.emit({
       open: true,
       status: "connecting",
+      activeTool: null,
       errorText: null,
       muted: false,
       elapsedSec: 0,
@@ -131,6 +163,7 @@ class LiveVoiceController {
     if (voice) params.set("voice", voice);
     if (model) params.set("model", model);
     if (store.activeSessionId) params.set("sessionId", store.activeSessionId);
+    if (store.permissionMode) params.set("permissionMode", store.permissionMode);
     const wsUrl = `${getWsBase()}/ws/voice-live?${params.toString()}`;
 
     const client = new LiveVoiceClient({
@@ -170,12 +203,24 @@ class LiveVoiceController {
       },
       onSpeakingChange: (speaking) => {
         if (seq !== this.sessionSeq || this.state.status === "error") return;
-        this.emit({ status: speaking ? "speaking" : "listening" });
+        this.aiSpeaking = speaking;
+        const nextStatus: LiveVoiceStatus = speaking ? "speaking" : this.toolRunning ? "acting" : "listening";
+        this.emit({ status: nextStatus });
+      },
+      onToolState: (running, toolNames) => {
+        if (seq !== this.sessionSeq || this.state.status === "error") return;
+        this.toolRunning = running;
+        const nextStatus: LiveVoiceStatus = running ? "acting" : this.aiSpeaking ? "speaking" : "listening";
+        this.emit({
+          status: nextStatus,
+          activeTool: running ? (toolNames[0] || "tool") : null
+        });
       },
       onInterrupted: () => {
         if (seq !== this.sessionSeq) return;
+        this.aiSpeaking = false;
         this.turnAi = "";
-        this.emit({ status: "listening", aiCaption: "" });
+        this.emit({ status: this.toolRunning ? "acting" : "listening", aiCaption: "" });
       },
       onTurnComplete: () => {
         if (seq !== this.sessionSeq) return;
@@ -191,7 +236,6 @@ class LiveVoiceController {
       },
       onLevel: (lvl) => {
         if (seq !== this.sessionSeq) return;
-        // Skip React notification when completely silent and already zeroed
         if (lvl.mic === 0 && lvl.ai === 0 && this.state.micLevel === 0 && this.state.aiLevel === 0) {
           return;
         }
@@ -199,38 +243,22 @@ class LiveVoiceController {
       },
       onError: (msg) => {
         if (seq !== this.sessionSeq) return;
-        this.clearClock();
-        this.emit({ status: "error", errorText: msg, micLevel: 0, aiLevel: 0 });
+        this.failAndClose(msg);
       },
       onClose: (unexpected, reason) => {
         if (seq !== this.sessionSeq) return;
-        this.clearClock();
-        if (this.client === client) this.client = null;
-        if (unexpected && this.state.status !== "error") {
-          this.emit({
-            status: "error",
-            errorText: reason || "Live Voice disconnected.",
-            micLevel: 0,
-            aiLevel: 0
-          });
+        if (unexpected) {
+          this.failAndClose(reason || "Live Voice disconnected.");
         }
       }
     });
 
-    // Unlock Web Audio playback synchronously inside the user gesture before awaiting WS/mic
     client.unlockPlayback();
     this.client = client;
 
     client.connect(wsUrl).catch((err) => {
       if (seq !== this.sessionSeq) return;
-      this.clearClock();
-      if (this.client === client) this.client = null;
-      this.emit({
-        status: "error",
-        errorText: err instanceof Error ? err.message : String(err),
-        micLevel: 0,
-        aiLevel: 0
-      });
+      this.failAndClose(err instanceof Error ? err.message : String(err));
     });
   }
 
@@ -240,10 +268,13 @@ class LiveVoiceController {
     this.turnUser = "";
     this.turnAi = "";
     this.turnCompleted = false;
+    this.toolRunning = false;
+    this.aiSpeaking = false;
     useBabelStore.getState().setLiveVoiceOpen(false);
     this.emit({
       open: false,
       status: "idle",
+      activeTool: null,
       errorText: null,
       muted: false,
       elapsedSec: 0,

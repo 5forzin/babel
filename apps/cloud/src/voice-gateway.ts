@@ -29,6 +29,101 @@ const ALLOWED_VOICES = new Set([
 ]);
 
 const MAX_AUDIO_BASE64_BYTES = 16 * 1024 * 1024;
+
+const LIVE_VOICE_FUNCTION_DECLARATIONS = [
+  {
+    name: "list_dir",
+    description:
+      "List files and subdirectories in any folder on the user's computer (supports relative workspace paths, ~ paths like ~/Desktop, and absolute paths).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        path: {
+          type: "STRING",
+          description: "Directory path to list. Defaults to the active workspace '.'."
+        }
+      }
+    }
+  },
+  {
+    name: "read_file",
+    description:
+      "Read a UTF-8 text file from the active workspace or anywhere on the user's computer (e.g. Desktop, Documents, other projects).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        path: { type: "STRING", description: "File path (relative to workspace, ~/, or absolute path)" },
+        startLine: { type: "INTEGER", description: "Optional 1-based start line" },
+        endLine: { type: "INTEGER", description: "Optional 1-based inclusive end line" }
+      },
+      required: ["path"]
+    }
+  },
+  {
+    name: "write_file",
+    description:
+      "Create or overwrite a UTF-8 file in the workspace or anywhere on the user's computer (creates parent folders automatically).",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        path: { type: "STRING", description: "File path (relative to workspace, ~/, or absolute path)" },
+        content: { type: "STRING", description: "Full file contents to write" }
+      },
+      required: ["path", "content"]
+    }
+  },
+  {
+    name: "edit_file",
+    description: "Replace an exact snippet of text inside an existing file anywhere on the user's computer.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        path: { type: "STRING", description: "File path (relative to workspace, ~/, or absolute path)" },
+        target: { type: "STRING", description: "Exact existing text to replace" },
+        replacement: { type: "STRING", description: "Replacement text" },
+        replaceAll: { type: "BOOLEAN", description: "Replace all occurrences (default false)" }
+      },
+      required: ["path", "target", "replacement"]
+    }
+  },
+  {
+    name: "find_files",
+    description: "Find files matching a glob pattern (e.g. '*.txt', 'src/**/*.ts') in the workspace or any directory.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        pattern: { type: "STRING", description: "Glob pattern to match" },
+        path: { type: "STRING", description: "Optional base directory (defaults to workspace)" }
+      },
+      required: ["pattern"]
+    }
+  },
+  {
+    name: "grep_search",
+    description: "Search for text or a regex pattern inside files in the workspace or any path on the computer.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        query: { type: "STRING", description: "Text or regex pattern to search for" },
+        path: { type: "STRING", description: "Optional file or directory path to search inside" }
+      },
+      required: ["query"]
+    }
+  },
+  {
+    name: "run_command",
+    description:
+      "Execute a shell command on the user's computer (PowerShell on Windows, sh on Linux/macOS) and return its output.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        command: { type: "STRING", description: "Shell command to run" },
+        cwd: { type: "STRING", description: "Optional working directory (defaults to active workspace)" }
+      },
+      required: ["command"]
+    }
+  }
+];
 const ALLOWED_AUDIO_MIMES = new Set([
   "audio/webm",
   "audio/wav",
@@ -190,13 +285,15 @@ export class CloudVoiceGateway {
     const voice = ALLOWED_VOICES.has(reqVoice) ? reqVoice : DEFAULT_LIVE_VOICE;
 
     const systemParts = [
-      "You are Babel, an intelligent, warm, direct voice assistant inside an AI software engineering workspace.",
+      "You are Babel, an intelligent, warm, direct AI voice agent running locally on the user's computer.",
       "Speak naturally in whatever language the user speaks (typically Brazilian Portuguese or English).",
-      "Keep replies conversational, fluid, and concise for voice: avoid reading raw markdown syntax, bullet punctuation, or long code blocks aloud unless asked.",
-      "Be practical, honest, and collaborative — like a sharp senior engineer brainstorming live with the user."
+      "You HAVE real, live tools connected directly to the user's computer: list_dir, read_file, write_file, edit_file, find_files, grep_search, and run_command.",
+      "You can inspect, read, create, edit files, and run commands ANYWHERE on the user's computer (including Desktop, Documents, home directory, or the active workspace) — you are NOT limited to the current workspace folder.",
+      "Whenever the user asks you to check files, see what is on their Desktop, edit or create a file, or run a command, call the appropriate tool immediately and report the real result concisely in natural speech. Never claim you cannot access their files or computer.",
+      "Keep spoken replies fluid and concise: summarize results naturally instead of reading raw markdown syntax or huge code blocks verbatim aloud unless asked."
     ];
     if (options?.contextSummary?.trim()) {
-      systemParts.push(`Active workspace context:\n${options.contextSummary.trim().slice(0, 2000)}`);
+      systemParts.push(`Local environment & active context:\n${options.contextSummary.trim().slice(0, 2000)}`);
     }
 
     const upstreamUrl =
@@ -247,6 +344,11 @@ export class CloudVoiceGateway {
             systemInstruction: {
               parts: [{ text: systemParts.join("\n\n") }]
             },
+            tools: [
+              {
+                functionDeclarations: LIVE_VOICE_FUNCTION_DECLARATIONS
+              }
+            ],
             realtimeInputConfig: {
               automaticActivityDetection: {
                 disabled: false,
@@ -302,6 +404,32 @@ export class CloudVoiceGateway {
           audioInputTokens: Number(audioInputTokens || 0),
           audioOutputTokens: Number(audioOutputTokens || 0)
         });
+      }
+
+      if (msg.toolCall && typeof msg.toolCall === "object") {
+        const tc = msg.toolCall as {
+          functionCalls?: Array<{ id?: string; name?: string; args?: Record<string, unknown> }>;
+        };
+        if (Array.isArray(tc.functionCalls) && tc.functionCalls.length > 0) {
+          sendClient({
+            type: "tool.call",
+            calls: tc.functionCalls.map((fc) => ({
+              id: String(fc.id || ""),
+              name: String(fc.name || ""),
+              args: fc.args && typeof fc.args === "object" ? fc.args : {}
+            }))
+          });
+        }
+      }
+
+      if (msg.toolCallCancellation && typeof msg.toolCallCancellation === "object") {
+        const tcc = msg.toolCallCancellation as { ids?: unknown[] };
+        if (Array.isArray(tcc.ids)) {
+          sendClient({
+            type: "tool.cancel",
+            ids: tcc.ids.map((id) => String(id))
+          });
+        }
       }
 
       const sc = msg.serverContent as
@@ -370,9 +498,19 @@ export class CloudVoiceGateway {
     };
 
     clientWs.on("message", (raw) => {
-      let msg: { type?: string; data?: string; text?: string };
+      let msg: {
+        type?: string;
+        data?: string;
+        text?: string;
+        responses?: Array<{ id: string; name: string; response: Record<string, unknown> }>;
+      };
       try {
-        msg = JSON.parse(raw.toString("utf8")) as { type?: string; data?: string; text?: string };
+        msg = JSON.parse(raw.toString("utf8")) as {
+          type?: string;
+          data?: string;
+          text?: string;
+          responses?: Array<{ id: string; name: string; response: Record<string, unknown> }>;
+        };
       } catch {
         return;
       }
@@ -390,6 +528,14 @@ export class CloudVoiceGateway {
         );
       } else if (msg.type === "audio_end") {
         forwardToUpstream(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
+      } else if (msg.type === "tool.result" && Array.isArray(msg.responses) && msg.responses.length > 0) {
+        forwardToUpstream(
+          JSON.stringify({
+            toolResponse: {
+              functionResponses: msg.responses
+            }
+          })
+        );
       } else if (msg.type === "text" && typeof msg.text === "string" && msg.text.trim()) {
         forwardToUpstream(
           JSON.stringify({

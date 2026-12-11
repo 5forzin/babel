@@ -1,17 +1,32 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { killProcessTree } from "./cli-adapters.js";
 import { applyLiteralEdit, buildEditDiff, renderUnifiedDiff } from "./text-edit.js";
 import type { AgentToolResult, AgentToolSpec } from "./types.js";
 import { GLOB_MAX_LIMIT, GREP_MAX_LIMIT, globWorkspace, grepWorkspace } from "./workspace-search.js";
 
-function resolveInsideWorkspace(workspaceDir: string, relativePath: string): string {
-  const root = path.resolve(workspaceDir);
-  const candidate = path.resolve(root, relativePath);
+function expandHomePath(inputPath: string): string {
+  const trimmed = inputPath.trim();
+  if (trimmed === "~") return os.homedir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+function isInsideDir(root: string, candidate: string): boolean {
   const rel = path.relative(root, candidate);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
-    throw new Error(`Path "${relativePath}" is outside workspace "${root}".`);
+  return !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function resolveToolPath(workspaceDir: string, inputPath: string, allowOutsideWorkspace: boolean): string {
+  const root = path.resolve(workspaceDir);
+  const expanded = allowOutsideWorkspace ? expandHomePath(inputPath) : inputPath;
+  const candidate = path.resolve(root, expanded);
+  if (!allowOutsideWorkspace && !isInsideDir(root, candidate)) {
+    throw new Error(`Path "${inputPath}" is outside workspace "${root}".`);
   }
   return candidate;
 }
@@ -184,24 +199,30 @@ function runShellCommand(
 
 export function createWorkspaceTools(
   workspaceDir: string,
-  options?: { allowWrite?: boolean; allowExec?: boolean }
+  options?: { allowWrite?: boolean; allowExec?: boolean; allowOutsideWorkspace?: boolean }
 ): AgentToolSpec[] {
   const root = path.resolve(workspaceDir);
+  const allowOutside = options?.allowOutsideWorkspace === true;
+  const pathScopeHint = allowOutside
+    ? "Relative path inside workspace, or any absolute / ~ path on this machine (e.g. ~/Desktop)."
+    : "Relative path inside workspace";
 
   const tools: AgentToolSpec[] = [
     {
       name: "babel_fs_list",
-      description: "List files and directories inside the active workspace.",
+      description: allowOutside
+        ? "List files and directories inside the active workspace or any directory on this machine (supports absolute and ~ paths)."
+        : "List files and directories inside the active workspace.",
       readOnly: true,
       inputSchema: {
         type: "object",
         properties: {
-          path: { type: "string", description: "Relative subdirectory path (defaults to '.')" }
+          path: { type: "string", description: `${pathScopeHint} (defaults to '.')` }
         }
       },
       async execute(args) {
         const sub = typeof args.path === "string" && args.path.trim() ? args.path.trim() : ".";
-        const target = resolveInsideWorkspace(root, sub);
+        const target = resolveToolPath(root, sub, allowOutside);
         if (!fs.existsSync(target)) return { ok: false, output: `Not found: ${sub}` };
         const entries = fs
           .readdirSync(target, { withFileTypes: true })
@@ -213,21 +234,25 @@ export function createWorkspaceTools(
     },
     {
       name: "babel_fs_glob",
-      description:
-        "Find files matching a glob pattern (e.g. 'src/**/*.ts' or '*.json') inside the workspace, ignoring case. Inside a git repository the listing covers tracked and untracked files and leaves out files excluded by .gitignore, unless the pattern starts with an ignored directory. Results are sorted, and a listing cut short by a limit ends with an explicit truncation notice.",
+      description: allowOutside
+        ? "Find files matching a glob pattern (e.g. 'src/**/*.ts' or '*.txt') inside the workspace or a specified directory on this machine, ignoring case. Inside a git repository the listing covers tracked and untracked files and leaves out files excluded by .gitignore, unless the pattern starts with an ignored directory."
+        : "Find files matching a glob pattern (e.g. 'src/**/*.ts' or '*.json') inside the workspace, ignoring case. Inside a git repository the listing covers tracked and untracked files and leaves out files excluded by .gitignore, unless the pattern starts with an ignored directory. Results are sorted, and a listing cut short by a limit ends with an explicit truncation notice.",
       readOnly: true,
       inputSchema: {
         type: "object",
         properties: {
-          pattern: { type: "string", description: "Glob pattern relative to workspace root" },
+          pattern: { type: "string", description: "Glob pattern relative to the target directory" },
+          path: { type: "string", description: `Optional base directory (${pathScopeHint})` },
           limit: { type: "number", description: `Max matching files (default 80, max ${GLOB_MAX_LIMIT})` }
         },
         required: ["pattern"]
       },
       async execute(args, ctx) {
         const pattern = typeof args.pattern === "string" && args.pattern.trim() ? args.pattern.trim() : "**/*";
+        const baseSub = typeof args.path === "string" && args.path.trim() ? args.path.trim() : ".";
+        const searchRoot = resolveToolPath(root, baseSub, allowOutside);
         return globWorkspace({
-          root,
+          root: searchRoot,
           pattern,
           limit: readSearchLimit(args.limit, 80, GLOB_MAX_LIMIT),
           signal: ctx?.signal
@@ -236,14 +261,15 @@ export function createWorkspaceTools(
     },
     {
       name: "babel_fs_grep",
-      description:
-        "Search for a text or regex pattern across files in the active workspace, one line at a time and ignoring case. Inside a git repository the search covers tracked and untracked files and skips files excluded by .gitignore, unless path points at an ignored file or directory. A search cut short by a limit ends with an explicit truncation notice.",
+      description: allowOutside
+        ? "Search for a text or regex pattern across files in the active workspace or any path on this machine, one line at a time and ignoring case."
+        : "Search for a text or regex pattern across files in the active workspace, one line at a time and ignoring case. Inside a git repository the search covers tracked and untracked files and skips files excluded by .gitignore, unless path points at an ignored file or directory. A search cut short by a limit ends with an explicit truncation notice.",
       readOnly: true,
       inputSchema: {
         type: "object",
         properties: {
           query: { type: "string", description: "Literal substring or regex pattern to search for" },
-          path: { type: "string", description: "Optional relative subdirectory or file to scope search" },
+          path: { type: "string", description: `Optional subdirectory or file to scope search (${pathScopeHint})` },
           regex: { type: "boolean", description: "Treat query as regular expression (default false)" },
           limit: { type: "number", description: `Max matching lines (default 60, max ${GREP_MAX_LIMIT})` }
         },
@@ -253,9 +279,15 @@ export function createWorkspaceTools(
         const query = typeof args.query === "string" ? args.query : "";
         if (!query) return { ok: false, output: "Missing query argument." };
         const sub = typeof args.path === "string" && args.path.trim() ? args.path.trim() : ".";
+        const target = resolveToolPath(root, sub, allowOutside);
+        const searchRoot = isInsideDir(root, target)
+          ? root
+          : fs.existsSync(target) && fs.statSync(target).isFile()
+            ? path.dirname(target)
+            : target;
         return grepWorkspace({
-          root,
-          target: resolveInsideWorkspace(root, sub),
+          root: searchRoot,
+          target,
           displayPath: sub,
           query,
           regex: args.regex === true,
@@ -266,13 +298,14 @@ export function createWorkspaceTools(
     },
     {
       name: "babel_fs_read",
-      description:
-        "Read a UTF-8 file inside the active workspace, optionally sliced by line range. Output that exceeds maxChars ends with an explicit truncation notice stating the file's total size.",
+      description: allowOutside
+        ? "Read a UTF-8 file inside the active workspace or anywhere on this machine (supports absolute and ~ paths), optionally sliced by line range."
+        : "Read a UTF-8 file inside the active workspace, optionally sliced by line range. Output that exceeds maxChars ends with an explicit truncation notice stating the file's total size.",
       readOnly: true,
       inputSchema: {
         type: "object",
         properties: {
-          path: { type: "string", description: "Relative file path inside workspace" },
+          path: { type: "string", description: pathScopeHint },
           startLine: { type: "number", description: "Optional 1-based start line" },
           endLine: { type: "number", description: "Optional 1-based inclusive end line" },
           maxChars: { type: "number", description: "Optional max characters to read (default 24000, max 64000)" }
@@ -282,7 +315,7 @@ export function createWorkspaceTools(
       async execute(args) {
         const rel = typeof args.path === "string" ? args.path.trim() : "";
         if (!rel) return { ok: false, output: "Missing path argument." };
-        const target = resolveInsideWorkspace(root, rel);
+        const target = resolveToolPath(root, rel, allowOutside);
         if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
           return { ok: false, output: `File not found: ${rel}` };
         }
@@ -364,12 +397,13 @@ export function createWorkspaceTools(
     tools.push(
       {
         name: "babel_fs_edit",
-        description:
-          "Replace an exact target snippet inside an existing workspace file. The target is matched as literal text and must occur exactly once unless replaceAll is true; CRLF/LF differences are ignored and the file's line endings are preserved. Returns a contextual diff of the change.",
+        description: allowOutside
+          ? "Replace an exact target snippet inside an existing file in the workspace or anywhere on this machine (supports absolute and ~ paths). The target is matched as literal text and must occur exactly once unless replaceAll is true; CRLF/LF differences are ignored and line endings are preserved."
+          : "Replace an exact target snippet inside an existing workspace file. The target is matched as literal text and must occur exactly once unless replaceAll is true; CRLF/LF differences are ignored and the file's line endings are preserved. Returns a contextual diff of the change.",
         inputSchema: {
           type: "object",
           properties: {
-            path: { type: "string", description: "Relative file path inside workspace" },
+            path: { type: "string", description: pathScopeHint },
             target: { type: "string", description: "Exact existing text to replace" },
             replacement: { type: "string", description: "Replacement text" },
             replaceAll: {
@@ -384,7 +418,7 @@ export function createWorkspaceTools(
           const targetText = typeof args.target === "string" ? args.target : "";
           const replacement = typeof args.replacement === "string" ? args.replacement : "";
           if (!rel || !targetText) return { ok: false, output: "Both path and target are required." };
-          const abs = resolveInsideWorkspace(root, rel);
+          const abs = resolveToolPath(root, rel, allowOutside);
           if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
             return { ok: false, output: `File not found: ${rel}` };
           }
@@ -436,11 +470,13 @@ export function createWorkspaceTools(
       },
       {
         name: "babel_fs_write",
-        description: "Create or overwrite a UTF-8 file inside the active workspace.",
+        description: allowOutside
+          ? "Create or overwrite a UTF-8 file inside the workspace or anywhere on this machine (supports absolute and ~ paths)."
+          : "Create or overwrite a UTF-8 file inside the active workspace.",
         inputSchema: {
           type: "object",
           properties: {
-            path: { type: "string", description: "Relative file path inside workspace" },
+            path: { type: "string", description: pathScopeHint },
             content: { type: "string", description: "Full file contents" }
           },
           required: ["path", "content"]
@@ -449,7 +485,7 @@ export function createWorkspaceTools(
           const rel = typeof args.path === "string" ? args.path.trim() : "";
           const content = typeof args.content === "string" ? args.content : "";
           if (!rel) return { ok: false, output: "Missing path argument." };
-          const target = resolveInsideWorkspace(root, rel);
+          const target = resolveToolPath(root, rel, allowOutside);
           fs.mkdirSync(path.dirname(target), { recursive: true });
           fs.writeFileSync(target, content, "utf8");
           return { ok: true, output: `Wrote ${content.length} chars to ${rel}` };
@@ -461,12 +497,14 @@ export function createWorkspaceTools(
   if (options?.allowExec) {
     tools.push({
       name: "babel_shell_exec",
-      description:
-        "Execute a scoped shell command (e.g. tests, build, typecheck, git status) inside the active workspace. Runs through PowerShell (powershell.exe -NoProfile -NonInteractive -Command) on Windows hosts and /bin/sh -c on POSIX hosts. Long output keeps its head and tail with an explicit omission marker.",
+      description: allowOutside
+        ? "Execute a shell command on this machine (defaults to workspaceDir, or pass cwd to run in another directory such as ~/Desktop). Runs through PowerShell (powershell.exe -NoProfile -NonInteractive -Command) on Windows hosts and /bin/sh -c on POSIX hosts."
+        : "Execute a scoped shell command (e.g. tests, build, typecheck, git status) inside the active workspace. Runs through PowerShell (powershell.exe -NoProfile -NonInteractive -Command) on Windows hosts and /bin/sh -c on POSIX hosts. Long output keeps its head and tail with an explicit omission marker.",
       inputSchema: {
         type: "object",
         properties: {
-          command: { type: "string", description: "Shell command to execute inside workspaceDir" },
+          command: { type: "string", description: "Shell command to execute" },
+          cwd: { type: "string", description: `Optional working directory (${pathScopeHint})` },
           timeoutMs: { type: "number", description: "Optional timeout in ms (default 60000, max 180000)" }
         },
         required: ["command"]
@@ -474,11 +512,13 @@ export function createWorkspaceTools(
       async execute(args, ctx) {
         const command = typeof args.command === "string" ? args.command.trim() : "";
         if (!command) return { ok: false, output: "Missing command argument." };
+        const cwdArg = typeof args.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : ".";
+        const execCwd = resolveToolPath(root, cwdArg, allowOutside);
         const timeout =
           typeof args.timeoutMs === "number"
             ? Math.min(SHELL_MAX_TIMEOUT_MS, Math.max(1000, args.timeoutMs))
             : SHELL_DEFAULT_TIMEOUT_MS;
-        return runShellCommand(command, root, timeout, ctx?.signal);
+        return runShellCommand(command, execCwd, timeout, ctx?.signal);
       }
     });
   }

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -15,7 +16,7 @@ import {
 import { frontendUiPackModule } from "@babel-harness/module-pack-frontend-ui";
 import { cyberIntelModule } from "@babel-harness/module-source-cyber-intel";
 import { docsAndSinksModule } from "@babel-harness/module-source-docs-git";
-import { TurnGuardrailError, assertTurnGuardrailValues } from "@babel-harness/runtime-adapters";
+import { TurnGuardrailError, assertTurnGuardrailValues, createWorkspaceTools } from "@babel-harness/runtime-adapters";
 import { BabelModuleHost } from "@babel-harness/sdk";
 import { WebSocketServer, type WebSocket } from "ws";
 import { AutomationService } from "./automation-service.js";
@@ -1287,25 +1288,82 @@ export async function createBabelDaemon(overrides?: Partial<DaemonConfig>) {
         const voice = url.searchParams.get("voice") || undefined;
         const model = url.searchParams.get("model") || undefined;
         const sessionId = url.searchParams.get("sessionId") || undefined;
-        let contextSummary: string | undefined;
-        if (sessionId) {
-          const sess = sessions.getSession(sessionId);
-          if (sess) {
-            const recent = sessions
-              .listMessages(sessionId)
-              .filter((m) => m.role === "user" || m.role === "assistant")
-              .slice(-4)
-              .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content.slice(0, 320)}`)
-              .join("\n");
-            contextSummary = [
-              `Workspace: ${sess.workspaceDir}${sess.gitBranch ? ` (branch: ${sess.gitBranch})` : ""}`,
-              recent ? `Recent chat:\n${recent}` : ""
-            ]
-              .filter(Boolean)
-              .join("\n");
+        const requestedMode = url.searchParams.get("permissionMode") || "";
+        const profile = getProfile();
+        const sess = sessionId ? sessions.getSession(sessionId) : null;
+        const workspaceDir = sess?.workspaceDir || profile.defaultWorkspaceDir || config.defaultWorkspaceDir;
+        const validModes: PermissionMode[] = ["review", "ask", "auto", "full"];
+        const permissionMode: PermissionMode = validModes.includes(requestedMode as PermissionMode)
+          ? (requestedMode as PermissionMode)
+          : sess?.permissionMode || profile.permissionMode || "ask";
+
+        const recent =
+          sess && sessionId
+            ? sessions
+                .listMessages(sessionId)
+                .filter((m) => m.role === "user" || m.role === "assistant")
+                .slice(-4)
+                .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.content.slice(0, 320)}`)
+                .join("\n")
+            : "";
+
+        const homeDir = os.homedir();
+        const desktopDir = path.join(homeDir, "Desktop");
+        const contextSummary = [
+          `OS: ${process.platform} (${os.arch()})`,
+          `User home: ${homeDir}`,
+          `Desktop: ${desktopDir}`,
+          `Workspace: ${workspaceDir}${sess?.gitBranch ? ` (branch: ${sess.gitBranch})` : ""}`,
+          `Agent permission mode: ${permissionMode}${permissionMode === "full" ? " (Turbo — full automatic execution)" : ""}`,
+          recent ? `Recent chat:\n${recent}` : ""
+        ]
+          .filter(Boolean)
+          .join("\n");
+
+        const toolList = createWorkspaceTools(workspaceDir, {
+          allowWrite: true,
+          allowExec: true,
+          allowOutsideWorkspace: true
+        });
+        const toolByBabelName = new Map(toolList.map((t) => [t.name, t]));
+        const VOICE_TOOL_MAP: Record<string, string> = {
+          list_dir: "babel_fs_list",
+          read_file: "babel_fs_read",
+          write_file: "babel_fs_write",
+          edit_file: "babel_fs_edit",
+          find_files: "babel_fs_glob",
+          grep_search: "babel_fs_grep",
+          run_command: "babel_shell_exec"
+        };
+
+        voiceService.attachLiveSession(ws, {
+          voice,
+          model,
+          contextSummary,
+          executeTool: async (call, signal) => {
+            const babelToolName = VOICE_TOOL_MAP[call.name];
+            const spec = babelToolName ? toolByBabelName.get(babelToolName) : undefined;
+            if (!spec) {
+              return { ok: false, output: `Unknown tool: ${call.name}` };
+            }
+            if (!spec.readOnly) {
+              const decision = await permissions.authorize({
+                sessionId: sessionId || "voice-live",
+                permissionMode,
+                interactive: Boolean(sessionId),
+                toolName: spec.name,
+                args: call.args,
+                requestedBy: "Live Voice",
+                signal
+              });
+              if (!decision.allow) {
+                return { ok: false, output: decision.reason };
+              }
+            }
+            const res = await spec.execute(call.args, { signal });
+            return { ok: res.ok, output: res.output };
           }
-        }
-        voiceService.attachLiveSession(ws, { voice, model, contextSummary });
+        });
       });
       return;
     }

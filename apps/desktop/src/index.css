@@ -483,32 +483,110 @@
     background-color: var(--cta-primary-hover);
   }
 
-  /* Studio Live Voice panel subtle ambient state styling */
-  .live-voice-card {
+  /* Minimalist centered ambient Live Voice aura on Composer (Blue = User's turn, Rainbow = AI's turn) */
+  .composer-voice-stage {
     position: relative;
-    transition: border-color 260ms ease, box-shadow 260ms ease;
+    isolation: isolate;
+    width: 100%;
   }
-  .live-voice-card[data-state="listening"] {
-    border-color: color-mix(in oklch, var(--status-success) 32%, var(--border-strong));
-    box-shadow: 0 8px 28px -12px color-mix(in oklch, var(--status-success) 22%, transparent), var(--shadow-capsule);
+  .composer-voice-stage > .composer {
+    position: relative;
+    z-index: 2;
+    transition: box-shadow 360ms ease, border-color 360ms ease;
   }
-  .live-voice-card[data-state="speaking"] {
-    border-color: color-mix(in srgb, var(--spark-color, #b39dff) 42%, var(--border-strong));
-    box-shadow: 0 8px 28px -12px rgba(179, 157, 255, 0.25), var(--shadow-capsule);
+  .composer-voice-aura {
+    position: absolute;
+    pointer-events: none;
+    inset: -52px -10px -14px -10px;
+    z-index: 0;
+    border-radius: 26px;
+    opacity: 0;
+    transform: scale(0.98);
+    transition: opacity 420ms ease, transform 420ms var(--ease-out-snappy);
   }
-  .live-voice-card[data-state="error"] {
-    border-color: color-mix(in oklch, var(--status-danger) 42%, var(--border-strong));
+  /* Centered rich electric blue bloom (User speaking / listening) */
+  .composer-voice-aura--user {
+    background:
+      radial-gradient(62% 70% at 50% 66%, rgba(56, 130, 246, 0.34) 0%, rgba(37, 99, 235, 0.16) 44%, transparent 76%),
+      radial-gradient(48% 54% at 50% 100%, rgba(96, 165, 250, 0.24) 0%, transparent 74%);
+    filter: blur(18px);
   }
-  .live-voice-idle-bar {
-    animation: live-idle-breathe 2.2s ease-in-out infinite;
+  /* Centered iridescent rainbow aurora (AI speaking / running tools — no yellow/orange) */
+  .composer-voice-aura--ai {
+    background:
+      radial-gradient(40% 68% at 36% 68%, rgba(56, 189, 248, 0.34) 0%, transparent 72%),
+      radial-gradient(42% 72% at 50% 64%, rgba(139, 92, 246, 0.36) 0%, transparent 72%),
+      radial-gradient(40% 68% at 64% 68%, rgba(236, 72, 153, 0.32) 0%, transparent 72%),
+      radial-gradient(54% 55% at 50% 100%, rgba(129, 140, 248, 0.26) 0%, transparent 76%);
+    filter: blur(20px);
+    animation: voice-aurora-breathe 4.4s ease-in-out infinite;
   }
-  .live-voice-idle-bar:nth-child(2n) { animation-delay: 240ms; }
-  .live-voice-idle-bar:nth-child(3n) { animation-delay: 480ms; }
+  .composer-voice-stage[data-voice="user"] .composer-voice-aura--user {
+    opacity: calc(0.76 + var(--voice-level, 0) * 0.42);
+    transform: scale(calc(1 + var(--voice-level, 0) * 0.035));
+  }
+  .composer-voice-stage[data-voice="ai"] .composer-voice-aura--ai {
+    opacity: calc(0.8 + var(--voice-level, 0) * 0.4);
+    transform: scale(calc(1 + var(--voice-level, 0) * 0.04));
+  }
+  .composer-voice-stage[data-voice="muted"] .composer-voice-aura--user {
+    opacity: 0.22;
+    transform: scale(0.99);
+  }
+
+  /* Centered outer/inner luminous rim directly on the Composer card */
+  .composer[data-voice="user"] {
+    box-shadow:
+      inset 0 1px 0 0 rgba(147, 197, 253, 0.45),
+      inset 0 -1px 0 0 rgba(59, 130, 246, 0.24),
+      0 0 0 1px rgba(59, 130, 246, 0.48),
+      0 0 0 4px rgba(37, 99, 235, 0.14),
+      0 14px 36px rgba(15, 42, 95, 0.46);
+  }
+  .composer[data-voice="user"]::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    pointer-events: none;
+    background:
+      radial-gradient(64% 95% at 50% 0%, rgba(59, 130, 246, 0.18), transparent 72%),
+      radial-gradient(64% 95% at 50% 100%, rgba(37, 99, 235, 0.14), transparent 72%);
+  }
+
+  .composer[data-voice="ai"] {
+    box-shadow:
+      inset 0 1px 0 0 rgba(196, 181, 253, 0.48),
+      inset 0 -1px 0 0 rgba(236, 72, 153, 0.24),
+      0 0 0 1px rgba(167, 139, 250, 0.56),
+      0 0 0 4px rgba(139, 92, 246, 0.15),
+      0 14px 38px rgba(45, 22, 90, 0.48);
+  }
+  .composer[data-voice="ai"]::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    pointer-events: none;
+    background:
+      radial-gradient(48% 95% at 38% 0%, rgba(56, 189, 248, 0.18), transparent 72%),
+      radial-gradient(50% 100% at 50% 50%, rgba(139, 92, 246, 0.16), transparent 74%),
+      radial-gradient(48% 95% at 62% 100%, rgba(236, 72, 153, 0.16), transparent 72%);
+  }
+
+  .composer[data-voice="muted"] {
+    box-shadow:
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.12),
+      0 0 0 1px rgba(148, 163, 184, 0.28),
+      0 12px 30px rgba(0, 0, 0, 0.35);
+  }
 }
 
-@keyframes live-idle-breathe {
-  0%, 100% { opacity: 0.55; }
-  50% { opacity: 0.95; }
+@keyframes voice-aurora-breathe {
+  0%, 100% { filter: blur(20px) hue-rotate(-8deg); }
+  50% { filter: blur(22px) hue-rotate(14deg); }
 }
 
 @keyframes msg-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }

@@ -78,6 +78,19 @@ export interface TranscribeResult {
   };
 }
 
+export interface LiveVoiceToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export interface LiveVoiceToolResult {
+  ok: boolean;
+  output: string;
+}
+
+const MAX_VOICE_TOOL_OUTPUT_CHARS = 12_000;
+
 interface VoiceSettingsRow {
   dictation_model: string;
   live_model: string;
@@ -227,7 +240,12 @@ export class VoiceService {
 
   attachLiveSession(
     clientWs: WebSocket,
-    options?: { voice?: string; model?: string; contextSummary?: string }
+    options?: {
+      voice?: string;
+      model?: string;
+      contextSummary?: string;
+      executeTool?: (call: LiveVoiceToolCall, signal: AbortSignal) => Promise<LiveVoiceToolResult>;
+    }
   ): void {
     const sendClient = (payload: Record<string, unknown>) => {
       if (clientWs.readyState === WebSocket.OPEN) {
@@ -281,10 +299,19 @@ export class VoiceService {
     this.liveUpstreamSockets.add(upstream);
 
     const pendingClientMessages: string[] = [];
+    const activeToolAborts = new Map<string, AbortController>();
     let sawReady = false;
     let sawError = false;
 
     const cleanup = () => {
+      for (const ac of activeToolAborts.values()) {
+        try {
+          ac.abort();
+        } catch {
+          /* ignore */
+        }
+      }
+      activeToolAborts.clear();
       this.liveUpstreamSockets.delete(upstream);
       if (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING) {
         try {
@@ -293,6 +320,50 @@ export class VoiceService {
           /* ignore */
         }
       }
+    };
+
+    const runToolCalls = async (calls: LiveVoiceToolCall[]) => {
+      sendClient({
+        type: "tool.start",
+        calls: calls.map((c) => ({ id: c.id, name: c.name }))
+      });
+
+      const responses: Array<{ id: string; name: string; response: Record<string, unknown> }> = [];
+      for (const call of calls) {
+        const ac = new AbortController();
+        activeToolAborts.set(call.id, ac);
+        try {
+          const result = options?.executeTool
+            ? await options.executeTool(call, ac.signal)
+            : { ok: false, output: "Local tool execution is not available in this session." };
+          const clipped =
+            result.output.length > MAX_VOICE_TOOL_OUTPUT_CHARS
+              ? `${result.output.slice(0, MAX_VOICE_TOOL_OUTPUT_CHARS)}\n[... output truncated for voice ...]`
+              : result.output;
+          responses.push({
+            id: call.id,
+            name: call.name,
+            response: result.ok ? { ok: true, result: clipped } : { ok: false, error: clipped }
+          });
+        } catch (err) {
+          responses.push({
+            id: call.id,
+            name: call.name,
+            response: { ok: false, error: err instanceof Error ? err.message : String(err) }
+          });
+        } finally {
+          activeToolAborts.delete(call.id);
+        }
+      }
+
+      if (upstream.readyState === WebSocket.OPEN && responses.length > 0) {
+        try {
+          upstream.send(JSON.stringify({ type: "tool.result", responses }));
+        } catch {
+          /* ignore */
+        }
+      }
+      sendClient({ type: "tool.done" });
     };
 
     upstream.on("open", () => {
@@ -306,6 +377,31 @@ export class VoiceService {
       const text = raw.toString("utf8");
       if (text.includes('"type":"ready"')) sawReady = true;
       if (text.includes('"type":"error"')) sawError = true;
+
+      if (text.includes('"type":"tool.call"') || text.includes('"type":"tool.cancel"')) {
+        try {
+          const parsed = JSON.parse(text) as {
+            type?: string;
+            calls?: LiveVoiceToolCall[];
+            ids?: string[];
+          };
+          if (parsed.type === "tool.call" && Array.isArray(parsed.calls) && parsed.calls.length > 0) {
+            void runToolCalls(parsed.calls);
+            return;
+          }
+          if (parsed.type === "tool.cancel" && Array.isArray(parsed.ids)) {
+            for (const id of parsed.ids) {
+              activeToolAborts.get(id)?.abort();
+              activeToolAborts.delete(id);
+            }
+            sendClient({ type: "tool.done" });
+            return;
+          }
+        } catch {
+          /* fall through */
+        }
+      }
+
       if (clientWs.readyState === WebSocket.OPEN) {
         try {
           clientWs.send(text);

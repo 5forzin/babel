@@ -218,6 +218,7 @@ export interface LiveVoiceCallbacks {
   onInputTranscript: (delta: string) => void;
   onOutputTranscript: (delta: string) => void;
   onSpeakingChange: (speaking: boolean) => void;
+  onToolState?: (running: boolean, toolNames: string[]) => void;
   onInterrupted: () => void;
   onTurnComplete: () => void;
   onUsage?: (usage: LiveVoiceUsage) => void;
@@ -556,6 +557,17 @@ export class LiveVoiceClient {
         break;
       case "turn.complete":
         this.callbacks.onTurnComplete();
+        break;
+      case "tool.start": {
+        const calls = Array.isArray(msg.calls) ? (msg.calls as Array<{ name?: string }>) : [];
+        this.callbacks.onToolState?.(
+          true,
+          calls.map((c) => String(c.name || "")).filter(Boolean)
+        );
+        break;
+      }
+      case "tool.done":
+        this.callbacks.onToolState?.(false, []);
         break;
       case "usage":
         this.callbacks.onUsage?.({
