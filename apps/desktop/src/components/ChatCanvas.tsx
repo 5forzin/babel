@@ -426,7 +426,7 @@ export function ChatCanvas() {
 
   if (isEmpty) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-8 pb-16">
+      <div className="flex flex-1 flex-col items-center justify-center-safe overflow-y-auto px-8 pb-16">
         <div className="w-full max-w-[720px]">
           {errorBanner && (
             <div role="alert" className="mb-6 flex items-center justify-between rounded-card bg-surface-2 px-4 py-3 text-[13px] text-danger shadow-capsule">
@@ -531,9 +531,8 @@ export function ChatCanvas() {
         </div>
       </div>
 
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-col items-center">
-        <div className="h-10 w-full bg-gradient-to-t from-surface-1 to-transparent" />
-        <div className="pointer-events-auto w-full bg-surface-1 px-8 pb-5">
+      <div className="chat-composer-dock pointer-events-none absolute inset-x-0 bottom-0">
+        <div className="pointer-events-auto w-full px-8 pb-5">
           <div className="mx-auto w-full max-w-[720px]">
             <Composer />
           </div>

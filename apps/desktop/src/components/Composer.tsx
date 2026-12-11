@@ -348,8 +348,12 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
       )}
 
       <div className="composer-voice-stage" data-voice={voiceMode} style={voiceStyle}>
-        <div className="composer-voice-aura composer-voice-aura--user" aria-hidden="true" />
-        <div className="composer-voice-aura composer-voice-aura--ai" aria-hidden="true" />
+        <div className="composer-voice-aura composer-voice-aura--user" aria-hidden="true">
+          <div className="composer-voice-rim" />
+        </div>
+        <div className="composer-voice-aura composer-voice-aura--ai" aria-hidden="true">
+          <div className="composer-voice-rim" />
+        </div>
 
         <div className="composer" data-max={isMax && !liveVoice.open ? "" : undefined} data-voice={voiceMode}>
           <canvas ref={sparkRef} className="composer__sparks" aria-hidden="true" />

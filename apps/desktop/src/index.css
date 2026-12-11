@@ -483,110 +483,162 @@
     background-color: var(--cta-primary-hover);
   }
 
-  /* Minimalist centered ambient Live Voice aura on Composer (Blue = User's turn, Rainbow = AI's turn) */
+  /* One continuous backdrop behind the entire dock, never a mask on its children. */
+  .chat-composer-dock {
+    padding-top: 64px;
+    background: linear-gradient(to bottom, transparent,
+      color-mix(in srgb, var(--bg-surface-1) 12%, transparent) 16px,
+      color-mix(in srgb, var(--bg-surface-1) 76%, transparent) 44px,
+      var(--bg-surface-1) 64px);
+  }
+
   .composer-voice-stage {
     position: relative;
     isolation: isolate;
     width: 100%;
+    --energy: var(--voice-level, 0);
+    --exposure: 1;
   }
-  .composer-voice-stage > .composer {
-    position: relative;
-    z-index: 2;
-    transition: box-shadow 360ms ease, border-color 360ms ease;
+  [data-theme="light"] .composer-voice-stage { --exposure: .62; }
+  .composer-voice-stage > .composer[data-voice] {
+    box-shadow: 0 0 0 1px #94a3b847, 0 6px 16px #02061714;
   }
+
+  /* Separate turn fades from the faster audio envelope. */
   .composer-voice-aura {
     position: absolute;
+    inset: 0;
+    z-index: 1;
     pointer-events: none;
-    inset: -52px -10px -14px -10px;
-    z-index: 0;
-    border-radius: 26px;
+    border-radius: 16px;
     opacity: 0;
-    transform: scale(0.98);
-    transition: opacity 420ms ease, transform 420ms var(--ease-out-snappy);
+    transition: opacity 540ms ease-in-out;
   }
-  /* Centered rich electric blue bloom (User speaking / listening) */
-  .composer-voice-aura--user {
-    background:
-      radial-gradient(62% 70% at 50% 66%, rgba(56, 130, 246, 0.34) 0%, rgba(37, 99, 235, 0.16) 44%, transparent 76%),
-      radial-gradient(48% 54% at 50% 100%, rgba(96, 165, 250, 0.24) 0%, transparent 74%);
-    filter: blur(18px);
-  }
-  /* Centered iridescent rainbow aurora (AI speaking / running tools — no yellow/orange) */
-  .composer-voice-aura--ai {
-    background:
-      radial-gradient(40% 68% at 36% 68%, rgba(56, 189, 248, 0.34) 0%, transparent 72%),
-      radial-gradient(42% 72% at 50% 64%, rgba(139, 92, 246, 0.36) 0%, transparent 72%),
-      radial-gradient(40% 68% at 64% 68%, rgba(236, 72, 153, 0.32) 0%, transparent 72%),
-      radial-gradient(54% 55% at 50% 100%, rgba(129, 140, 248, 0.26) 0%, transparent 76%);
-    filter: blur(20px);
-    animation: voice-aurora-breathe 4.4s ease-in-out infinite;
-  }
-  .composer-voice-stage[data-voice="user"] .composer-voice-aura--user {
-    opacity: calc(0.76 + var(--voice-level, 0) * 0.42);
-    transform: scale(calc(1 + var(--voice-level, 0) * 0.035));
-  }
+  .composer-voice-stage[data-voice="user"] .composer-voice-aura--user,
   .composer-voice-stage[data-voice="ai"] .composer-voice-aura--ai {
-    opacity: calc(0.8 + var(--voice-level, 0) * 0.4);
-    transform: scale(calc(1 + var(--voice-level, 0) * 0.04));
+    opacity: 1;
   }
-  .composer-voice-stage[data-voice="muted"] .composer-voice-aura--user {
-    opacity: 0.22;
-    transform: scale(0.99);
+  .composer-voice-aura--user {
+    --core: #76caff;
+    --beam: #2385ff;
+    --field: #174bff;
+    --fringe: #253aff;
+  }
+  .composer-voice-aura--ai {
+    --core: #63faff;
+    --beam: #268aff;
+    --field: #8144ff;
+    --fringe: #ff409f;
   }
 
-  /* Centered outer/inner luminous rim directly on the Composer card */
-  .composer[data-voice="user"] {
-    box-shadow:
-      inset 0 1px 0 0 rgba(147, 197, 253, 0.45),
-      inset 0 -1px 0 0 rgba(59, 130, 246, 0.24),
-      0 0 0 1px rgba(59, 130, 246, 0.48),
-      0 0 0 4px rgba(37, 99, 235, 0.14),
-      0 14px 36px rgba(15, 42, 95, 0.46);
+  /* Pin each lobe to its own edge even when the textarea expands. The short
+     inward tail is masked out before the first line of text or button row. */
+  .composer-voice-aura::before,
+  .composer-voice-aura::after {
+    content: "";
+    position: absolute;
+    inset-inline: 0;
+    transform-origin: 50% var(--edge);
+    background:
+      radial-gradient(19% 4px at 50% var(--edge), var(--core), transparent 95%),
+      radial-gradient(32% 13px at 50% var(--edge), var(--beam), transparent 94%),
+      radial-gradient(42% var(--depth) at 50% var(--edge), var(--field),
+        color-mix(in srgb, var(--field) 42%, transparent) 38%, transparent 92%),
+      radial-gradient(50% var(--depth) at 50% var(--edge), var(--fringe),
+        color-mix(in srgb, var(--fringe) 60%, transparent) 32%,
+        color-mix(in srgb, var(--fringe) 16%, transparent) 64%, transparent);
+    transition: opacity 140ms ease-out, transform 200ms ease-out;
   }
-  .composer[data-voice="user"]::after {
+  .composer-voice-aura::before {
+    --depth: 70px;
+    --edge: 70px;
+    height: 82px;
+    top: -70px;
+    mask-image: linear-gradient(black 69px, #0003 72px, transparent);
+    opacity: calc((.49 + .34 * var(--energy)) * var(--exposure));
+    transform: scaleY(calc(.84 + .32 * var(--energy)));
+  }
+  .composer-voice-aura::after {
+    --depth: 18px;
+    --edge: 10px;
+    height: 28px;
+    bottom: -18px;
+    mask-image: linear-gradient(transparent, #0002 8px, black 11px);
+    opacity: calc((.31 + .22 * var(--energy)) * var(--exposure));
+    transform: scaleY(calc(.82 + .26 * var(--energy)));
+  }
+
+  /* A static, feathered grain tile breaks up low-alpha display quantization. */
+  .composer-voice-stage::after {
+    content: "";
+    position: absolute;
+    z-index: 2;
+    pointer-events: none;
+    top: -80px;
+    inset-inline: 0;
+    height: 80px;
+    background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='96' height='96'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.88' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Cpath filter='url(%23n)' opacity='.8' d='M0 0h96v96H0z'/%3E%3C/svg%3E");
+    mask-image: radial-gradient(50% 80px at 50% 100%, black, transparent);
+    opacity: 0;
+    transition: opacity 540ms ease;
+  }
+  .composer-voice-stage:is([data-voice="user"], [data-voice="ai"])::after { opacity: .055; }
+
+  /* Only the spectrum stretches, not the one-pixel glass aperture. */
+  .composer-voice-rim {
+    position: absolute;
+    inset: -1px;
+    border-radius: 17px;
+    overflow: clip;
+    padding: 1px;
+    mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+    mask-composite: exclude;
+    opacity: calc(.78 + .22 * var(--energy));
+    transition: opacity 120ms ease-out;
+  }
+  .composer-voice-rim::before {
     content: "";
     position: absolute;
     inset: 0;
-    z-index: -1;
-    border-radius: inherit;
-    pointer-events: none;
     background:
-      radial-gradient(64% 95% at 50% 0%, rgba(59, 130, 246, 0.18), transparent 72%),
-      radial-gradient(64% 95% at 50% 100%, rgba(37, 99, 235, 0.14), transparent 72%);
+      radial-gradient(15% 20px at 50% 0%, white, transparent),
+      radial-gradient(50% 145% at 50% 50%, var(--core) 9%, var(--beam) 35%,
+        var(--field) 63%, var(--fringe) 86%, transparent 115%),
+      linear-gradient(var(--field), var(--fringe));
   }
-
-  .composer[data-voice="ai"] {
-    box-shadow:
-      inset 0 1px 0 0 rgba(196, 181, 253, 0.48),
-      inset 0 -1px 0 0 rgba(236, 72, 153, 0.24),
-      0 0 0 1px rgba(167, 139, 250, 0.56),
-      0 0 0 4px rgba(139, 92, 246, 0.15),
-      0 14px 38px rgba(45, 22, 90, 0.48);
-  }
-  .composer[data-voice="ai"]::after {
+  .composer-voice-rim::after {
     content: "";
     position: absolute;
     inset: 0;
-    z-index: -1;
-    border-radius: inherit;
-    pointer-events: none;
-    background:
-      radial-gradient(48% 95% at 38% 0%, rgba(56, 189, 248, 0.18), transparent 72%),
-      radial-gradient(50% 100% at 50% 50%, rgba(139, 92, 246, 0.16), transparent 74%),
-      radial-gradient(48% 95% at 62% 100%, rgba(236, 72, 153, 0.16), transparent 72%);
+    background: radial-gradient(26% 7px at 50% 0%, white, transparent);
+    opacity: var(--energy);
+    transition: opacity 100ms ease-out;
   }
-
-  .composer[data-voice="muted"] {
-    box-shadow:
-      inset 0 1px 0 0 rgba(255, 255, 255, 0.12),
-      0 0 0 1px rgba(148, 163, 184, 0.28),
-      0 12px 30px rgba(0, 0, 0, 0.35);
+  @media (prefers-reduced-motion: no-preference) {
+    .composer-voice-stage[data-voice="user"] .composer-voice-aura--user .composer-voice-rim::after {
+      animation: voice-refraction 720ms ease-in-out infinite alternate;
+    }
+    .composer-voice-stage[data-voice="user"] .composer-voice-aura--user::before,
+    .composer-voice-stage[data-voice="ai"] .composer-voice-aura--ai::before {
+      animation: voice-breathe 3.6s ease-in-out infinite alternate;
+    }
+    .composer-voice-stage[data-voice="ai"] .composer-voice-aura--ai .composer-voice-rim::before {
+      animation: voice-refraction 2.8s ease-in-out infinite alternate;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .composer-voice-stage { --energy: 0; }
+    .composer-voice-aura, .composer-voice-stage::after { transition: none; }
   }
 }
 
-@keyframes voice-aurora-breathe {
-  0%, 100% { filter: blur(20px) hue-rotate(-8deg); }
-  50% { filter: blur(22px) hue-rotate(14deg); }
+@keyframes voice-breathe {
+  from { scale: .86 .91; }
+  to { scale: 1 1; }
+}
+@keyframes voice-refraction {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(1.42); }
 }
 
 @keyframes msg-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
