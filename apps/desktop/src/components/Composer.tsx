@@ -1,8 +1,10 @@
-import { ArrowUp, AudioLines, Loader2, Mic, Plus, ShieldAlert, Square } from "lucide-react";
+import { ArrowUp, Loader2, Mic, Plus, ShieldAlert, Square } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { babelApi } from "../lib/api";
+import { liveVoiceController, useLiveVoiceState } from "../lib/live-voice-controller";
 import { startDictationRecording, type DictationSession } from "../lib/voice-audio";
 import { useBabelStore } from "../store/useBabelStore";
+import { IconLiveVoice } from "./BabelIcons";
 import { EffortPicker } from "./EffortPicker";
 import { LiveVoicePanel } from "./LiveVoicePanel";
 import { ModelPicker } from "./ModelPicker";
@@ -35,10 +37,9 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
   const redactDraftSecrets = useBabelStore((s) => s.redactDraftSecrets);
   const dismissGuard = useBabelStore((s) => s.dismissGuard);
   const voiceConfig = useBabelStore((s) => s.voiceConfig);
-  const liveVoiceOpen = useBabelStore((s) => s.liveVoiceOpen);
-  const setLiveVoiceOpen = useBabelStore((s) => s.setLiveVoiceOpen);
   const openSettings = useBabelStore((s) => s.openSettings);
   const showToast = useBabelStore((s) => s.showToast);
+  const liveVoice = useLiveVoiceState();
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const sparkRef = useRef<HTMLCanvasElement>(null);
@@ -106,8 +107,8 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
       openSettings("account");
       return;
     }
-    if (liveVoiceOpen) {
-      setLiveVoiceOpen(false);
+    if (liveVoice.open) {
+      liveVoiceController.stop();
     }
 
     try {
@@ -118,7 +119,7 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
       showToast(err instanceof Error ? err.message : "Could not access microphone");
       setDictationState("idle");
     }
-  }, [dictationState, liveVoiceOpen, openSettings, setComposerDraft, setLiveVoiceOpen, showToast, voiceConfig]);
+  }, [dictationState, liveVoice.open, openSettings, setComposerDraft, showToast, voiceConfig]);
 
   // Global shortcut Ctrl+Shift+M to toggle dictation cleanly, Escape to cancel active recording
   useEffect(() => {
@@ -139,22 +140,15 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
   }, [dictationState, showToast, toggleDictation]);
 
   const toggleLiveVoice = () => {
-    if (!liveVoiceOpen && voiceConfig && !voiceConfig.included) {
-      showToast(
-        voiceConfig.signedIn
-          ? "Live Voice is included with Babel Plus & Pro"
-          : "Sign in to Babel Cloud (Plus or Pro) to use Live Voice"
-      );
-      openSettings("account");
-      return;
-    }
     if (dictationState === "recording") {
       dictationRef.current?.cancel();
       dictationRef.current = null;
       setDictationState("idle");
     }
-    setLiveVoiceOpen(!liveVoiceOpen);
+    liveVoiceController.toggle();
   };
+
+  const hasDraft = composerDraft.trim().length > 0;
 
   useEffect(() => {
     if (autoFocus) textareaRef.current?.focus();
@@ -435,39 +429,46 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
               )}
             </button>
 
-            <button
-              type="button"
-              aria-label={liveVoiceOpen ? "Close Live Voice" : "Start Live Voice conversation"}
-              aria-pressed={liveVoiceOpen}
-              onClick={toggleLiveVoice}
-              title={liveVoiceOpen ? "End Live Voice" : "Live Voice (real-time conversation)"}
-              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl transition-colors ${
-                liveVoiceOpen
-                  ? "bg-spark/18 text-spark hover:bg-spark/25"
-                  : "text-ink-2 hover:bg-hover hover:text-ink-1"
-              }`}
-            >
-              <AudioLines className="h-4 w-4 shrink-0" strokeWidth={1.75} />
-            </button>
-
             {streamingActive ? (
               <button
                 type="button"
                 aria-label="Stop execution"
+                title="Stop execution"
                 onClick={() => void cancelActiveTurn()}
-                className="anim-icon-swap flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl bg-cta-bg text-cta-fg hover:bg-cta-hover"
+                className="composer-action-btn composer-action-btn--stop anim-icon-swap flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
               >
                 <Square className="h-3 w-3 shrink-0 fill-current" />
+              </button>
+            ) : hasDraft ? (
+              <button
+                type="button"
+                aria-label="Send message"
+                title={sendKey === "ctrl-enter" ? "Send (Ctrl+Enter)" : "Send (Enter)"}
+                onClick={handleSubmit}
+                className="composer-action-btn composer-action-btn--send anim-icon-swap flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
+              >
+                <ArrowUp className="h-4 w-4 shrink-0" strokeWidth={2.2} />
               </button>
             ) : (
               <button
                 type="button"
-                aria-label="Send message"
-                disabled={!composerDraft.trim()}
-                onClick={handleSubmit}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl bg-cta-bg text-cta-fg hover:bg-cta-hover disabled:cursor-not-allowed disabled:bg-active disabled:text-ink-3"
+                aria-label={liveVoice.open ? "End Live Voice" : "Start Live Voice"}
+                aria-pressed={liveVoice.open}
+                title={liveVoice.open ? "End Live Voice" : "Start Live Voice"}
+                onClick={toggleLiveVoice}
+                className={`composer-action-btn anim-icon-swap flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
+                  liveVoice.open ? "composer-action-btn--voice-active" : "composer-action-btn--voice"
+                }`}
               >
-                <ArrowUp className="h-4 w-4 shrink-0" strokeWidth={2} />
+                {liveVoice.open ? (
+                  <span className="composer-eq" aria-hidden="true">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                ) : (
+                  <IconLiveVoice size={17} />
+                )}
               </button>
             )}
           </div>

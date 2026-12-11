@@ -434,6 +434,81 @@
 
   .diff-add { background-color: color-mix(in oklch, var(--status-success) 12%, transparent); color: var(--status-success); }
   .diff-del { background-color: color-mix(in oklch, var(--status-danger) 12%, transparent); color: var(--status-danger); }
+
+  /* Unified circular primary action button in Composer (Live Voice <-> Blue Send <-> Stop) */
+  .composer-action-btn {
+    transition:
+      background-color 180ms var(--ease-out-snappy),
+      color 180ms var(--ease-out-snappy),
+      transform 140ms var(--ease-out-snappy),
+      box-shadow 200ms ease;
+  }
+  .composer-action-btn:active {
+    transform: scale(0.93);
+  }
+  .composer-action-btn--voice {
+    background-color: #f4f5f7;
+    color: #0d0e11;
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.28);
+  }
+  .composer-action-btn--voice:hover {
+    background-color: #ffffff;
+  }
+  [data-theme="light"] .composer-action-btn--voice {
+    background-color: #111318;
+    color: #ffffff;
+    box-shadow: 0 1px 6px rgba(17, 19, 24, 0.18);
+  }
+  [data-theme="light"] .composer-action-btn--voice:hover {
+    background-color: #000000;
+  }
+  .composer-action-btn--voice-active {
+    background-color: #ffffff;
+    color: #0d0e11;
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--spark-color, #b39dff) 65%, transparent), 0 2px 12px rgba(179, 157, 255, 0.35);
+  }
+  .composer-action-btn--send {
+    background-color: #4b82f6;
+    color: #ffffff;
+    box-shadow: 0 1px 10px rgba(75, 130, 246, 0.36);
+  }
+  .composer-action-btn--send:hover {
+    background-color: #3b73ee;
+  }
+  .composer-action-btn--stop {
+    background-color: var(--cta-primary-bg);
+    color: var(--cta-primary-fg);
+  }
+  .composer-action-btn--stop:hover {
+    background-color: var(--cta-primary-hover);
+  }
+
+  /* Studio Live Voice panel subtle ambient state styling */
+  .live-voice-card {
+    position: relative;
+    transition: border-color 260ms ease, box-shadow 260ms ease;
+  }
+  .live-voice-card[data-state="listening"] {
+    border-color: color-mix(in oklch, var(--status-success) 32%, var(--border-strong));
+    box-shadow: 0 8px 28px -12px color-mix(in oklch, var(--status-success) 22%, transparent), var(--shadow-capsule);
+  }
+  .live-voice-card[data-state="speaking"] {
+    border-color: color-mix(in srgb, var(--spark-color, #b39dff) 42%, var(--border-strong));
+    box-shadow: 0 8px 28px -12px rgba(179, 157, 255, 0.25), var(--shadow-capsule);
+  }
+  .live-voice-card[data-state="error"] {
+    border-color: color-mix(in oklch, var(--status-danger) 42%, var(--border-strong));
+  }
+  .live-voice-idle-bar {
+    animation: live-idle-breathe 2.2s ease-in-out infinite;
+  }
+  .live-voice-idle-bar:nth-child(2n) { animation-delay: 240ms; }
+  .live-voice-idle-bar:nth-child(3n) { animation-delay: 480ms; }
+}
+
+@keyframes live-idle-breathe {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 0.95; }
 }
 
 @keyframes msg-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }

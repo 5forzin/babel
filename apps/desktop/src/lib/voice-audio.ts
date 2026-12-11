@@ -1,7 +1,8 @@
 /**
  * High-quality Web Audio engine for Babel Dictation (Opus capture) and
- * Gemini Live full-duplex voice conversations (16kHz PCM capture via off-thread
- * AudioWorklet + gapless 24kHz PCM playback with instant barge-in flush).
+ * full-duplex Live Voice conversations (16kHz PCM capture via off-thread
+ * AudioWorklet with automatic ScriptProcessor fallback + gapless 24kHz PCM
+ * playback resampled onto the native hardware AudioContext + instant barge-in).
  */
 
 export interface DictationClip {
@@ -34,6 +35,22 @@ function base64ToBytes(b64: string): Uint8Array {
   return bytes;
 }
 
+export function formatMicrophoneError(err: unknown): string {
+  if (err && typeof err === "object" && "name" in err) {
+    const name = String((err as { name?: string }).name || "");
+    if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+      return "Microphone permission denied. Allow microphone access in system settings and try again.";
+    }
+    if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+      return "No microphone found. Connect a microphone and try again.";
+    }
+    if (name === "NotReadableError" || name === "TrackStartError") {
+      return "Microphone is busy in another application. Close the other app and retry.";
+    }
+  }
+  return err instanceof Error ? err.message : "Could not access microphone.";
+}
+
 function pickDictationMimeType(): string {
   if (typeof MediaRecorder === "undefined") return "audio/webm";
   const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
@@ -47,14 +64,19 @@ export async function startDictationRecording(): Promise<DictationSession> {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error("Microphone capture is unavailable in this environment.");
   }
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-      channelCount: 1
-    }
-  });
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1
+      }
+    });
+  } catch (err) {
+    throw new Error(formatMicrophoneError(err));
+  }
 
   const mimeType = pickDictationMimeType();
   const recorder = new MediaRecorder(stream, {
@@ -127,9 +149,9 @@ export async function startDictationRecording(): Promise<DictationSession> {
 }
 
 /**
- * Off-main-thread AudioWorklet that smoothly resamples hardware mic audio
- * (typically 48kHz on Windows) to 16kHz 16-bit mono PCM in low-latency ~80ms
- * frames while computing RMS level for live waveform feedback.
+ * Off-main-thread AudioWorklet that resamples hardware mic audio
+ * (typically 48kHz on Windows) to 16kHz 16-bit mono PCM in low-latency 80ms
+ * frames while computing RMS level for smooth waveform feedback.
  */
 const PCM16_CAPTURE_WORKLET = `
 class BabelPcm16Processor extends AudioWorkletProcessor {
@@ -201,8 +223,10 @@ export interface LiveVoiceCallbacks {
   onUsage?: (usage: LiveVoiceUsage) => void;
   onLevel: (levels: { mic: number; ai: number }) => void;
   onError: (message: string) => void;
-  onClose: () => void;
+  onClose: (unexpected: boolean, reason?: string) => void;
 }
+
+const HANDSHAKE_TIMEOUT_MS = 16_000;
 
 export class LiveVoiceClient {
   private ws: WebSocket | null = null;
@@ -219,65 +243,143 @@ export class LiveVoiceClient {
 
   private muted = false;
   private closed = false;
+  private userEnded = false;
+  private serverReady = false;
+  private receivedError = false;
   private speaking = false;
-  private micLevel = 0;
+  private rawMicLevel = 0;
+  private smoothMicLevel = 0;
+  private smoothAiLevel = 0;
   private levelRaf = 0;
+  private readyTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly callbacks: LiveVoiceCallbacks) {}
 
+  /**
+   * Initialize and unlock the playback AudioContext synchronously inside a user
+   * click handler before awaiting getUserMedia or WebSocket handshakes.
+   */
+  unlockPlayback(): void {
+    if (this.playCtx || this.closed) return;
+    try {
+      // Always use hardware native sample rate so Windows WASAPI/Bluetooth drivers
+      // never fail or stall; 24kHz PCM buffers are cleanly resampled by Web Audio.
+      this.playCtx = new AudioContext();
+      this.playAnalyser = this.playCtx.createAnalyser();
+      this.playAnalyser.fftSize = 256;
+      this.playAnalyser.smoothingTimeConstant = 0.72;
+      this.playAnalyser.connect(this.playCtx.destination);
+      if (this.playCtx.state === "suspended") {
+        void this.playCtx.resume().catch(() => {});
+      }
+    } catch {
+      /* will retry inside connect */
+    }
+  }
+
   async connect(wsUrl: string): Promise<void> {
+    if (this.closed) return;
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error("Microphone capture is unavailable in this environment.");
     }
 
-    // 1. Acquire microphone with hardware AEC + noise suppression for speaker-safe barge-in
-    this.stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-        channelCount: 1
-      }
-    });
+    // 1. Ensure playback AudioContext is initialized and resumed
+    this.unlockPlayback();
+    if (this.playCtx?.state === "suspended") {
+      await this.playCtx.resume().catch(() => {});
+    }
+    if (this.closed) {
+      this.cleanupResources();
+      return;
+    }
 
-    // 2. Initialize dedicated 24kHz playback context (native Gemini Live output sample rate)
-    this.playCtx = new AudioContext({ sampleRate: 24_000 });
-    this.playAnalyser = this.playCtx.createAnalyser();
-    this.playAnalyser.fftSize = 256;
-    this.playAnalyser.smoothingTimeConstant = 0.72;
-    this.playAnalyser.connect(this.playCtx.destination);
-    if (this.playCtx.state === "suspended") {
-      await this.playCtx.resume();
+    // 2. Acquire microphone with hardware AEC + NS + AGC for speaker-safe barge-in
+    try {
+      this.stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1
+        }
+      });
+    } catch (err) {
+      this.cleanupResources();
+      throw new Error(formatMicrophoneError(err));
+    }
+    if (this.closed) {
+      this.cleanupResources();
+      return;
     }
 
     // 3. Connect WebSocket to Babel daemon relay (/ws/voice-live)
     await new Promise<void>((resolve, reject) => {
+      if (this.closed) {
+        reject(new Error("Voice session cancelled."));
+        return;
+      }
       const ws = new WebSocket(wsUrl);
       this.ws = ws;
       let settled = false;
 
+      const openTimer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
+            ws.close();
+          } catch {
+            /* ignore */
+          }
+          reject(new Error("Timed out connecting to local Babel daemon."));
+        }
+      }, 10_000);
+
       ws.onopen = () => {
+        clearTimeout(openTimer);
+        if (this.closed) {
+          try {
+            ws.close();
+          } catch {
+            /* ignore */
+          }
+          if (!settled) {
+            settled = true;
+            reject(new Error("Voice session cancelled."));
+          }
+          return;
+        }
         if (!settled) {
           settled = true;
           resolve();
         }
       };
       ws.onerror = () => {
+        clearTimeout(openTimer);
         if (!settled) {
           settled = true;
           reject(new Error("Could not connect to Babel Live Voice relay."));
-        } else {
+        } else if (!this.userEnded && !this.receivedError) {
+          this.receivedError = true;
           this.callbacks.onError("Voice connection interrupted.");
         }
       };
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
+        clearTimeout(openTimer);
+        const reason = ev.reason || "";
         if (!settled) {
           settled = true;
-          reject(new Error("Voice session closed before connecting."));
+          reject(new Error(reason || "Voice session closed before connecting."));
           return;
         }
         if (!this.closed) {
-          this.disconnect();
+          const unexpected = !this.userEnded;
+          if (unexpected && !this.receivedError) {
+            this.receivedError = true;
+            this.callbacks.onError(
+              reason || (this.serverReady ? "Live Voice connection closed." : "Could not establish Live Voice session.")
+            );
+          }
+          this.finalizeClose(unexpected, reason);
         }
       };
       ws.onmessage = (ev) => {
@@ -285,63 +387,104 @@ export class LiveVoiceClient {
       };
     });
 
-    // 4. Start off-thread PCM16 capture graph
+    if (this.closed) {
+      this.cleanupResources();
+      return;
+    }
+
+    // 4. Guard against stalled upstream handshake (if { type: "ready" } never arrives)
+    this.readyTimer = setTimeout(() => {
+      if (!this.closed && !this.serverReady) {
+        this.receivedError = true;
+        this.callbacks.onError("Live Voice timed out waiting for server ready. Try reconnecting.");
+        this.finalizeClose(true, "Handshake timeout");
+      }
+    }, HANDSHAKE_TIMEOUT_MS);
+
+    // 5. Start low-latency PCM16 capture (AudioWorklet with resilient fallback)
     await this.startCaptureGraph();
+    if (this.closed) {
+      this.cleanupResources();
+      return;
+    }
     this.startLevelLoop();
   }
 
   private async startCaptureGraph(): Promise<void> {
-    if (!this.stream) return;
+    if (!this.stream || this.closed) return;
     this.captureCtx = new AudioContext();
     if (this.captureCtx.state === "suspended") {
-      await this.captureCtx.resume();
+      await this.captureCtx.resume().catch(() => {});
     }
+    if (this.closed || !this.stream || !this.captureCtx) return;
+
     const source = this.captureCtx.createMediaStreamSource(this.stream);
+    const muteSink = this.captureCtx.createGain();
+    muteSink.gain.value = 0;
 
+    // Prefer off-main-thread AudioWorklet, but seamlessly fall back if sandbox/driver rejects Blob module
     if (this.captureCtx.audioWorklet) {
-      const blob = new Blob([PCM16_CAPTURE_WORKLET], { type: "application/javascript" });
-      this.workletBlobUrl = URL.createObjectURL(blob);
-      await this.captureCtx.audioWorklet.addModule(this.workletBlobUrl);
-      this.workletNode = new AudioWorkletNode(this.captureCtx, "babel-pcm16-processor");
-      this.workletNode.port.onmessage = (ev: MessageEvent<{ pcm: ArrayBuffer; rms: number }>) => {
-        if (this.closed) return;
-        const { pcm, rms } = ev.data;
-        this.micLevel = this.muted ? 0 : Math.min(1, rms * 4.5);
-        if (!this.muted && this.ws?.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({ type: "audio", data: arrayBufferToBase64(pcm) }));
+      try {
+        const blob = new Blob([PCM16_CAPTURE_WORKLET], { type: "application/javascript" });
+        this.workletBlobUrl = URL.createObjectURL(blob);
+        await this.captureCtx.audioWorklet.addModule(this.workletBlobUrl);
+        if (this.closed || !this.captureCtx) return;
+
+        this.workletNode = new AudioWorkletNode(this.captureCtx, "babel-pcm16-processor");
+        this.workletNode.port.onmessage = (ev: MessageEvent<{ pcm: ArrayBuffer; rms: number }>) => {
+          if (this.closed) return;
+          const { pcm, rms } = ev.data;
+          this.rawMicLevel = this.muted ? 0 : Math.min(1, rms * 5.2);
+          // Only stream PCM frames once upstream Gemini Live setupComplete ("ready") has arrived
+          if (!this.muted && this.serverReady && this.ws?.readyState === WebSocket.OPEN) {
+            this.ws.send(JSON.stringify({ type: "audio", data: arrayBufferToBase64(pcm) }));
+          }
+        };
+        source.connect(this.workletNode);
+        this.workletNode.connect(muteSink);
+        muteSink.connect(this.captureCtx.destination);
+        return;
+      } catch {
+        if (this.workletBlobUrl) {
+          URL.revokeObjectURL(this.workletBlobUrl);
+          this.workletBlobUrl = null;
         }
-      };
-      source.connect(this.workletNode);
-      // Connect through a silent gain node so Chromium always pulls frames without echoing mic audio
-      const muteSink = this.captureCtx.createGain();
-      muteSink.gain.value = 0;
-      this.workletNode.connect(muteSink);
-      muteSink.connect(this.captureCtx.destination);
-      return;
+        try {
+          this.workletNode?.disconnect();
+        } catch {
+          /* ignore */
+        }
+        this.workletNode = null;
+      }
     }
 
-    // Fallback for environments without AudioWorklet
+    if (this.closed || !this.captureCtx) return;
+
+    // Resilient fallback using ScriptProcessorNode with linear interpolation resampling to 16kHz
     const proc = this.captureCtx.createScriptProcessor(4096, 1, 1);
     this.fallbackNode = proc;
     const ratio = this.captureCtx.sampleRate / 16_000;
     proc.onaudioprocess = (ev) => {
       if (this.closed) return;
       const input = ev.inputBuffer.getChannelData(0);
-      const outLen = Math.floor(input.length / ratio);
+      const outLen = Math.max(1, Math.floor((input.length - 1) / ratio));
       const pcm = new Int16Array(outLen);
       let sum = 0;
       for (let i = 0; i < outLen; i += 1) {
-        const s = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)] ?? 0));
+        const pos = i * ratio;
+        const idx = Math.floor(pos);
+        const frac = pos - idx;
+        const a = input[idx] ?? 0;
+        const b = input[idx + 1] ?? a;
+        const s = Math.max(-1, Math.min(1, a + (b - a) * frac));
         sum += s * s;
         pcm[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
       }
-      this.micLevel = this.muted ? 0 : Math.min(1, Math.sqrt(sum / Math.max(1, outLen)) * 4.5);
-      if (!this.muted && this.ws?.readyState === WebSocket.OPEN) {
+      this.rawMicLevel = this.muted ? 0 : Math.min(1, Math.sqrt(sum / outLen) * 5.2);
+      if (!this.muted && this.serverReady && this.ws?.readyState === WebSocket.OPEN) {
         this.ws.send(JSON.stringify({ type: "audio", data: arrayBufferToBase64(pcm.buffer) }));
       }
     };
-    const muteSink = this.captureCtx.createGain();
-    muteSink.gain.value = 0;
     source.connect(proc);
     proc.connect(muteSink);
     muteSink.connect(this.captureCtx.destination);
@@ -351,7 +494,7 @@ export class LiveVoiceClient {
     const freqBuf = new Uint8Array(this.playAnalyser?.frequencyBinCount ?? 64);
     const tick = () => {
       if (this.closed) return;
-      let aiLevel = 0;
+      let rawAi = 0;
       if (this.playAnalyser && this.activeSources.size > 0) {
         this.playAnalyser.getByteTimeDomainData(freqBuf);
         let sum = 0;
@@ -359,15 +502,24 @@ export class LiveVoiceClient {
           const v = (freqBuf[i] - 128) / 128;
           sum += v * v;
         }
-        aiLevel = Math.min(1, Math.sqrt(sum / freqBuf.length) * 3.8);
+        rawAi = Math.min(1, Math.sqrt(sum / freqBuf.length) * 4.4);
       }
-      this.callbacks.onLevel({ mic: this.micLevel, ai: aiLevel });
+      // Smooth attack/release envelope for natural reactive motion
+      const micTarget = this.muted ? 0 : this.rawMicLevel;
+      this.smoothMicLevel += (micTarget - this.smoothMicLevel) * (micTarget > this.smoothMicLevel ? 0.42 : 0.16);
+      this.smoothAiLevel += (rawAi - this.smoothAiLevel) * (rawAi > this.smoothAiLevel ? 0.45 : 0.18);
+
+      this.callbacks.onLevel({
+        mic: this.smoothMicLevel < 0.005 ? 0 : this.smoothMicLevel,
+        ai: this.smoothAiLevel < 0.005 ? 0 : this.smoothAiLevel
+      });
       this.levelRaf = requestAnimationFrame(tick);
     };
     this.levelRaf = requestAnimationFrame(tick);
   }
 
   private handleServerMessage(raw: string): void {
+    if (this.closed) return;
     let msg: Record<string, unknown>;
     try {
       msg = JSON.parse(raw) as Record<string, unknown>;
@@ -377,6 +529,11 @@ export class LiveVoiceClient {
 
     switch (msg.type) {
       case "ready":
+        this.serverReady = true;
+        if (this.readyTimer) {
+          clearTimeout(this.readyTimer);
+          this.readyTimer = null;
+        }
         this.callbacks.onReady({
           model: String(msg.model || ""),
           voice: String(msg.voice || "")
@@ -410,7 +567,19 @@ export class LiveVoiceClient {
         });
         break;
       case "error":
+        this.receivedError = true;
+        if (this.readyTimer) {
+          clearTimeout(this.readyTimer);
+          this.readyTimer = null;
+        }
         this.callbacks.onError(String(msg.message || "Live Voice error."));
+        break;
+      case "closed":
+        if (!this.userEnded && !this.receivedError) {
+          const reason = typeof msg.reason === "string" && msg.reason.trim() ? msg.reason.trim() : "";
+          this.receivedError = true;
+          this.callbacks.onError(reason || "Live Voice session ended unexpectedly.");
+        }
         break;
       default:
         break;
@@ -421,7 +590,7 @@ export class LiveVoiceClient {
     const ctx = this.playCtx;
     const target = this.playAnalyser;
     if (!ctx || !target || this.closed) return;
-    if (ctx.state === "suspended") void ctx.resume();
+    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
 
     const bytes = base64ToBytes(base64Pcm);
     const sampleCount = Math.floor(bytes.byteLength / 2);
@@ -441,9 +610,9 @@ export class LiveVoiceClient {
     source.connect(target);
 
     const now = ctx.currentTime;
-    if (this.nextPlayTime < now + 0.01) {
-      // Slight 35ms cushion on first chunk prevents start-of-turn pops/underruns
-      this.nextPlayTime = now + 0.035;
+    if (this.nextPlayTime < now + 0.012) {
+      // Small 40ms jitter buffer on turn start prevents audible pops/underruns
+      this.nextPlayTime = now + 0.04;
     }
     const startAt = this.nextPlayTime;
     this.nextPlayTime += audioBuffer.duration;
@@ -486,23 +655,28 @@ export class LiveVoiceClient {
   setMuted(muted: boolean): void {
     this.muted = muted;
     if (muted) {
-      this.micLevel = 0;
-      if (this.ws?.readyState === WebSocket.OPEN) {
+      this.rawMicLevel = 0;
+      if (this.serverReady && this.ws?.readyState === WebSocket.OPEN) {
         this.ws.send(JSON.stringify({ type: "audio_end" }));
       }
     }
   }
 
   sendText(text: string): void {
-    if (this.ws?.readyState === WebSocket.OPEN && text.trim()) {
+    if (this.serverReady && this.ws?.readyState === WebSocket.OPEN && text.trim()) {
       this.ws.send(JSON.stringify({ type: "text", text: text.trim() }));
     }
   }
 
-  disconnect(): void {
-    if (this.closed) return;
-    this.closed = true;
-    if (this.levelRaf) cancelAnimationFrame(this.levelRaf);
+  private cleanupResources(): void {
+    if (this.readyTimer) {
+      clearTimeout(this.readyTimer);
+      this.readyTimer = null;
+    }
+    if (this.levelRaf) {
+      cancelAnimationFrame(this.levelRaf);
+      this.levelRaf = 0;
+    }
     this.flushPlayback();
 
     try {
@@ -510,11 +684,15 @@ export class LiveVoiceClient {
     } catch {
       /* ignore */
     }
+    this.workletNode = null;
+
     try {
       this.fallbackNode?.disconnect();
     } catch {
       /* ignore */
     }
+    this.fallbackNode = null;
+
     if (this.workletBlobUrl) {
       URL.revokeObjectURL(this.workletBlobUrl);
       this.workletBlobUrl = null;
@@ -526,6 +704,7 @@ export class LiveVoiceClient {
     if (this.playCtx) {
       void this.playCtx.close().catch(() => {});
       this.playCtx = null;
+      this.playAnalyser = null;
     }
     if (this.stream) {
       for (const track of this.stream.getTracks()) {
@@ -539,14 +718,29 @@ export class LiveVoiceClient {
     }
     if (this.ws) {
       try {
+        this.ws.onopen = null;
+        this.ws.onmessage = null;
+        this.ws.onerror = null;
+        this.ws.onclose = null;
         if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
-          this.ws.close();
+          this.ws.close(1000, "Ended by user");
         }
       } catch {
         /* ignore */
       }
       this.ws = null;
     }
-    this.callbacks.onClose();
+  }
+
+  private finalizeClose(unexpected: boolean, reason?: string): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.cleanupResources();
+    this.callbacks.onClose(unexpected, reason);
+  }
+
+  disconnect(): void {
+    this.userEnded = true;
+    this.finalizeClose(false);
   }
 }

@@ -205,3 +205,26 @@ export function IconPlus({ size = 15, className, ...props }: IconProps) {
     </svg>
   );
 }
+
+/** Live Voice waveform bars with top-right 4-point sparkle */
+export function IconLiveVoice({ size = 17, className, ...props }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 20 20"
+      fill="none"
+      aria-hidden="true"
+      className={`shrink-0 ${className ?? ""}`.trim()}
+      {...props}
+    >
+      <rect x="3.4" y="8.4" width="2.1" height="5.2" rx="1.05" fill="currentColor" />
+      <rect x="7.3" y="5.6" width="2.1" height="10.2" rx="1.05" fill="currentColor" />
+      <rect x="11.2" y="9.1" width="2.1" height="5.6" rx="1.05" fill="currentColor" />
+      <path
+        d="M14.8 3.2L15.48 5.22L17.5 5.9L15.48 6.58L14.8 8.6L14.12 6.58L12.1 5.9L14.12 5.22L14.8 3.2Z"
+        fill="currentColor"
+      />
+    </svg>
+  );
+}

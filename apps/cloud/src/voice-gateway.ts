@@ -209,7 +209,18 @@ export class CloudVoiceGateway {
     let setupComplete = false;
     const pendingClientMessages: string[] = [];
 
+    const pingTimer = setInterval(() => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        try {
+          clientWs.ping();
+        } catch {
+          /* ignore */
+        }
+      }
+    }, 20_000);
+
     const cleanup = () => {
+      clearInterval(pingTimer);
       this.upstreamSockets.delete(upstream);
       if (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING) {
         try {
@@ -235,6 +246,13 @@ export class CloudVoiceGateway {
             },
             systemInstruction: {
               parts: [{ text: systemParts.join("\n\n") }]
+            },
+            realtimeInputConfig: {
+              automaticActivityDetection: {
+                disabled: false,
+                prefixPaddingMs: 120,
+                silenceDurationMs: 600
+              }
             },
             inputAudioTranscription: {},
             outputAudioTranscription: {},
@@ -328,10 +346,14 @@ export class CloudVoiceGateway {
     });
 
     upstream.on("close", (code, reason) => {
+      clearInterval(pingTimer);
       this.upstreamSockets.delete(upstream);
       const reasonText = reason?.toString("utf8") || "";
-      if (!setupComplete && reasonText) {
-        sendClient({ type: "error", message: reasonText });
+      if (!setupComplete) {
+        sendClient({
+          type: "error",
+          message: reasonText || `Live Voice could not start (upstream code ${code}).`
+        });
       }
       sendClient({ type: "closed", code, reason: reasonText });
       if (clientWs.readyState === WebSocket.OPEN) {

@@ -281,6 +281,8 @@ export class VoiceService {
     this.liveUpstreamSockets.add(upstream);
 
     const pendingClientMessages: string[] = [];
+    let sawReady = false;
+    let sawError = false;
 
     const cleanup = () => {
       this.liveUpstreamSockets.delete(upstream);
@@ -301,9 +303,12 @@ export class VoiceService {
     });
 
     upstream.on("message", (raw) => {
+      const text = raw.toString("utf8");
+      if (text.includes('"type":"ready"')) sawReady = true;
+      if (text.includes('"type":"error"')) sawError = true;
       if (clientWs.readyState === WebSocket.OPEN) {
         try {
-          clientWs.send(raw.toString("utf8"));
+          clientWs.send(text);
         } catch {
           /* ignore broken client */
         }
@@ -311,7 +316,8 @@ export class VoiceService {
     });
 
     upstream.on("error", (err) => {
-      sendClient({ type: "error", message: `Babel Cloud Live Voice connection error: ${err.message}` });
+      sawError = true;
+      sendClient({ type: "error", message: `Could not reach Babel Cloud Live Voice: ${err.message}` });
       cleanup();
       if (clientWs.readyState === WebSocket.OPEN) clientWs.close(1011, "Upstream error");
     });
@@ -319,6 +325,12 @@ export class VoiceService {
     upstream.on("close", (code, reason) => {
       this.liveUpstreamSockets.delete(upstream);
       const reasonText = reason?.toString("utf8") || "";
+      if (!sawReady && !sawError) {
+        sendClient({
+          type: "error",
+          message: reasonText || `Babel Cloud closed Live Voice before connecting (code ${code}).`
+        });
+      }
       sendClient({ type: "closed", code, reason: reasonText });
       if (clientWs.readyState === WebSocket.OPEN) {
         clientWs.close(1000, reasonText.slice(0, 120));
