@@ -226,7 +226,11 @@ class LiveVoiceController {
         if (seq !== this.sessionSeq) return;
         const u = this.turnUser.trim();
         const a = this.turnAi.trim();
+        // Tool-call turns emit turnComplete before the spoken follow-up reply arrives; wait for the spoken reply.
+        if (this.toolRunning || (!a && u)) return;
         this.turnCompleted = true;
+        this.turnUser = "";
+        this.turnAi = "";
         if (this.state.saveToChat && (u || a)) {
           void useBabelStore
             .getState()
