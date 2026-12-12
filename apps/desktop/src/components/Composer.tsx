@@ -508,12 +508,15 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
                   aria-pressed={liveVoice.open}
                   title={liveVoice.open ? "End Live Voice" : "Start Live Voice"}
                   onClick={toggleLiveVoice}
+                  data-connecting={voiceMode === "user" && liveVoice.status === "connecting" ? "" : undefined}
                   className={`composer-action-btn anim-icon-swap flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
                     liveVoice.open ? "composer-action-btn--voice-active" : "composer-action-btn--voice"
                   }`}
                 >
                   {liveVoice.open ? (
-                    <span className="composer-eq" aria-hidden="true">
+                    <span className="composer-live-wave" aria-hidden="true">
+                      <i />
+                      <i />
                       <i />
                       <i />
                       <i />

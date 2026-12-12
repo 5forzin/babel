@@ -463,9 +463,73 @@
     background-color: #000000;
   }
   .composer-action-btn--voice-active {
-    background-color: #ffffff;
-    color: #0d0e11;
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--spark-color, #b39dff) 65%, transparent), 0 2px 12px rgba(179, 157, 255, 0.35);
+    --halo: #428aff;
+    position: relative;
+    background: linear-gradient(#ffffff20, transparent 65%), #072e78;
+    color: #a6e3ff;
+    box-shadow: inset 0 1px #ffffff40, 0 0 0 1px var(--halo),
+      0 0 12px color-mix(in srgb, var(--halo) 38%, transparent);
+  }
+  .composer-action-btn--voice-active[data-connecting] {
+    --halo: #769acf;
+    background-color: #243d60;
+    color: #c6dcff;
+  }
+  .composer[data-voice="ai"] .composer-action-btn--voice-active {
+    --halo: #a48aff;
+    background-color: #281859;
+    color: #74f5ff;
+  }
+  .composer[data-voice="muted"] .composer-action-btn--voice-active {
+    --halo: #818998;
+    background-color: #30343d;
+    color: #c3c9d4;
+    box-shadow: inset 0 1px #ffffff20, 0 0 0 1px var(--halo);
+  }
+  .composer-live-wave {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .composer-live-wave i {
+    width: 2px;
+    height: 6px;
+    border-radius: 2px;
+    background: currentColor;
+    transition: color 420ms ease;
+  }
+  .composer-live-wave i:nth-child(even) { height: 11px; animation-delay: -120ms; }
+  .composer-live-wave i:nth-child(3) { height: 15px; animation-delay: -240ms; }
+  .composer[data-voice="ai"] .composer-live-wave i:nth-child(even) { color: #afa0ff; }
+  .composer[data-voice="ai"] .composer-live-wave i:nth-child(3) { color: #ff9de7; }
+  .composer[data-voice="muted"] .composer-live-wave i { height: 3px; }
+
+  /* Crossfade to a soft stop glyph without changing the button's hit area. */
+  .composer-action-btn--voice-active::after {
+    content: "";
+    position: absolute;
+    inset: 11px;
+    border-radius: 3px;
+    background: #ffe1ec;
+    opacity: 0;
+  }
+  .composer-action-btn--voice-active:is(:hover, :focus-visible) .composer-live-wave { opacity: 0; }
+  .composer-action-btn--voice-active:is(:hover, :focus-visible)::after { opacity: 1; }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .composer-live-wave, .composer-action-btn--voice-active::after { transition: opacity 180ms ease; }
+    /* Separate the audio envelope from the center-out breathing cycle. */
+    .composer-live-wave {
+      transform: scaleY(calc(1 + .46 * var(--voice-level, 0)));
+      transition: transform 135ms cubic-bezier(.2,.75,.3,1), opacity 180ms ease;
+    }
+    .composer[data-voice]:not([data-voice="muted"]) .composer-live-wave i {
+      animation-name: live-wave-breathe;
+      animation-duration: 1.8s;
+      animation-timing-function: cubic-bezier(.45,0,.25,1);
+      animation-iteration-count: infinite;
+    }
+    [data-connecting] .composer-live-wave { animation: live-wave-connect 1.4s ease-in-out infinite; }
   }
   .composer-action-btn--send {
     background-color: #4b82f6;
@@ -632,6 +696,14 @@
   }
 }
 
+@keyframes live-wave-breathe {
+  0%, 100% { transform: scaleY(.72); }
+  48% { transform: scaleY(1); }
+}
+@keyframes live-wave-connect {
+  0%, 100% { scale: 1 .42; }
+  50% { scale: 1 .88; }
+}
 @keyframes voice-breathe {
   from { scale: .86 .91; }
   to { scale: 1 1; }
