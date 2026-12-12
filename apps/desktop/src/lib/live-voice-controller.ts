@@ -11,6 +11,7 @@ export interface LiveVoiceSnapshot {
   activeTool: string | null;
   errorText: string | null;
   muted: boolean;
+  outputMuted: boolean;
   saveToChat: boolean;
   elapsedSec: number;
   voice: string;
@@ -27,6 +28,7 @@ const INITIAL_SNAPSHOT: LiveVoiceSnapshot = {
   activeTool: null,
   errorText: null,
   muted: false,
+  outputMuted: false,
   saveToChat: true,
   elapsedSec: 0,
   voice: "Aoede",
@@ -106,6 +108,7 @@ class LiveVoiceController {
       activeTool: null,
       errorText: msg,
       muted: false,
+      outputMuted: false,
       elapsedSec: 0,
       userCaption: "",
       aiCaption: "",
@@ -148,6 +151,7 @@ class LiveVoiceController {
       activeTool: null,
       errorText: null,
       muted: false,
+      outputMuted: false,
       elapsedSec: 0,
       voice,
       model,
@@ -281,6 +285,7 @@ class LiveVoiceController {
       activeTool: null,
       errorText: null,
       muted: false,
+      outputMuted: false,
       elapsedSec: 0,
       userCaption: "",
       aiCaption: "",
@@ -301,6 +306,12 @@ class LiveVoiceController {
     const next = !this.state.muted;
     this.client?.setMuted(next);
     this.emit({ muted: next, ...(next ? { micLevel: 0 } : {}) });
+  }
+
+  toggleOutputMute(): void {
+    const next = !this.state.outputMuted;
+    this.client?.setOutputMuted(next);
+    this.emit({ outputMuted: next });
   }
 
   setSaveToChat(save: boolean): void {

@@ -1,4 +1,4 @@
-import { ArrowUp, Loader2, Mic, MicOff, Plus, ShieldAlert, Square } from "lucide-react";
+import { ArrowUp, Loader2, Mic, MicOff, Plus, ShieldAlert, Square, Volume2, VolumeX, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { babelApi } from "../lib/api";
 import { liveVoiceController, useLiveVoiceState } from "../lib/live-voice-controller";
@@ -313,9 +313,9 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
   };
 
   return (
-    <div className="w-full space-y-2">
+    <div className="w-full">
       {guardResult && (
-        <div role="alert" className="anim-msg-in rounded-float bg-surface-2 p-4 text-[13px] leading-[20px] shadow-capsule">
+        <div role="alert" className="mb-2 anim-msg-in rounded-float bg-surface-2 p-4 text-[13px] leading-[20px] shadow-capsule">
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-start gap-2">
               <ShieldAlert className="mt-[2px] h-4 w-4 shrink-0 text-danger" strokeWidth={1.6} />
@@ -346,6 +346,49 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
           </div>
         </div>
       )}
+
+      <div className="composer-live-slot" inert={!liveVoice.open} data-open={liveVoice.open}>
+        <div className="composer-live-tab" role="group" aria-label="Live Voice">
+          <div className="flex items-center gap-2">
+            <span
+              className="composer-live-wave"
+              aria-hidden="true"
+              data-voice={liveVoice.status === "connecting" ? "connecting" : voiceMode}
+              style={voiceStyle}
+            >
+              <i /><i /><i /><i /><i />
+            </span>
+            <span className="text-[14px] font-semibold">Babel</span>
+            <span className="text-[13px] tabular-nums text-ink-2" role="timer">
+              {Math.floor(liveVoice.elapsedSec / 60)}:{String(liveVoice.elapsedSec % 60).padStart(2, "0")}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              aria-label="Mute microphone"
+              aria-pressed={liveVoice.muted}
+              title={liveVoice.muted ? "Unmute microphone" : "Mute microphone"}
+              onClick={() => liveVoiceController.toggleMute()}
+            >
+              {liveVoice.muted ? <MicOff size={15} /> : <Mic size={15} />}
+            </button>
+            <button
+              type="button"
+              aria-label="Mute model audio"
+              aria-pressed={liveVoice.outputMuted}
+              title={liveVoice.outputMuted ? "Unmute model audio" : "Mute model audio"}
+              onClick={() => liveVoiceController.toggleOutputMute()}
+            >
+              {liveVoice.outputMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
+            </button>
+            <span aria-hidden="true" className="mx-1 h-[18px] w-px bg-current/12" />
+            <button type="button" className="composer-live-end" aria-label="End Live Voice" onClick={() => liveVoiceController.stop()}>
+              <X size={14} strokeWidth={2.4} /> End
+            </button>
+          </div>
+        </div>
+      </div>
 
       <div className="composer-voice-stage" data-voice={voiceMode} style={voiceStyle}>
         <div className="composer-voice-aura composer-voice-aura--user" aria-hidden="true">
@@ -422,26 +465,7 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
             <div className="flex shrink-0 items-center gap-1">
               <PermissionPicker align="right" onSelectDone={focusInput} />
 
-              {liveVoice.open ? (
-                <button
-                  type="button"
-                  aria-label={liveVoice.muted ? "Unmute microphone" : "Mute microphone"}
-                  aria-pressed={liveVoice.muted}
-                  onClick={() => liveVoiceController.toggleMute()}
-                  title={liveVoice.muted ? "Unmute microphone" : "Mute microphone"}
-                  className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-ctl transition-colors ${
-                    liveVoice.muted
-                      ? "bg-danger/15 text-danger hover:bg-danger/25"
-                      : "text-blue-400 hover:bg-hover hover:text-blue-300"
-                  }`}
-                >
-                  {liveVoice.muted ? (
-                    <MicOff className="h-4 w-4 shrink-0" strokeWidth={1.75} />
-                  ) : (
-                    <Mic className="h-4 w-4 shrink-0" strokeWidth={1.75} />
-                  )}
-                </button>
-              ) : (
+              {!liveVoice.open && (
                 <button
                   type="button"
                   aria-label={
@@ -501,29 +525,15 @@ export function Composer({ autoFocus = false }: { autoFocus?: boolean }) {
                 >
                   <ArrowUp className="h-4 w-4 shrink-0" strokeWidth={2.2} />
                 </button>
-              ) : (
+              ) : !liveVoice.open && (
                 <button
                   type="button"
-                  aria-label={liveVoice.open ? "End Live Voice" : "Start Live Voice"}
-                  aria-pressed={liveVoice.open}
-                  title={liveVoice.open ? "End Live Voice" : "Start Live Voice"}
+                  aria-label="Start Live Voice"
+                  title="Start Live Voice"
                   onClick={toggleLiveVoice}
-                  data-connecting={voiceMode === "user" && liveVoice.status === "connecting" ? "" : undefined}
-                  className={`composer-action-btn anim-icon-swap flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
-                    liveVoice.open ? "composer-action-btn--voice-active" : "composer-action-btn--voice"
-                  }`}
+                  className="composer-action-btn composer-action-btn--voice anim-icon-swap flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
                 >
-                  {liveVoice.open ? (
-                    <span className="composer-live-wave" aria-hidden="true">
-                      <i />
-                      <i />
-                      <i />
-                      <i />
-                      <i />
-                    </span>
-                  ) : (
-                    <IconLiveVoice size={17} />
-                  )}
+                  <IconLiveVoice size={17} />
                 </button>
               )}
             </div>

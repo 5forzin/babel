@@ -238,6 +238,8 @@ export class LiveVoiceClient {
   private workletBlobUrl: string | null = null;
 
   private playCtx: AudioContext | null = null;
+  private playGain: GainNode | null = null;
+  private outputMuted = false;
   private playAnalyser: AnalyserNode | null = null;
   private activeSources = new Set<AudioBufferSourceNode>();
   private nextPlayTime = 0;
@@ -269,7 +271,10 @@ export class LiveVoiceClient {
       this.playAnalyser = this.playCtx.createAnalyser();
       this.playAnalyser.fftSize = 256;
       this.playAnalyser.smoothingTimeConstant = 0.72;
-      this.playAnalyser.connect(this.playCtx.destination);
+      this.playGain = this.playCtx.createGain();
+      this.playGain.gain.value = this.outputMuted ? 0 : 1;
+      this.playAnalyser.connect(this.playGain);
+      this.playGain.connect(this.playCtx.destination);
       if (this.playCtx.state === "suspended") {
         void this.playCtx.resume().catch(() => {});
       }
@@ -664,6 +669,20 @@ export class LiveVoiceClient {
     }
   }
 
+  setOutputMuted(muted: boolean): void {
+    this.outputMuted = muted;
+    const gain = this.playGain?.gain;
+    if (!gain || !this.playCtx) return;
+    const target = muted ? 0 : 1;
+    try {
+      const now = this.playCtx.currentTime;
+      gain.cancelScheduledValues(now);
+      gain.setTargetAtTime(target, now, 0.015);
+    } catch {
+      gain.value = target;
+    }
+  }
+
   setMuted(muted: boolean): void {
     this.muted = muted;
     if (muted) {
@@ -713,6 +732,12 @@ export class LiveVoiceClient {
       void this.captureCtx.close().catch(() => {});
       this.captureCtx = null;
     }
+    try {
+      this.playGain?.disconnect();
+    } catch {
+      /* ignore */
+    }
+    this.playGain = null;
     if (this.playCtx) {
       void this.playCtx.close().catch(() => {});
       this.playCtx = null;
